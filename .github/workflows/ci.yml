@@ -1,0 +1,28 @@
+name: NimML CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [portable, avx2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.4.0'
+      - run: nim --version
+      - name: Portable suite
+        if: matrix.profile == 'portable'
+        run: nimble test -y
+      - name: AVX2/FMA suite
+        if: matrix.profile == 'avx2'
+        run: |
+          grep -qw avx2 /proc/cpuinfo
+          grep -qw fma /proc/cpuinfo
+          nimble testSimd -y

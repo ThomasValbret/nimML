@@ -1,0 +1,77 @@
+## Container séquentiel + agrégation des paramètres.
+import std/strutils
+import ../core/tensor
+import ../ops/nn_layers
+
+type
+  Model* = ref object
+    layers*: seq[Layer]
+    name*: string
+
+# ------------------------------------------------- construction
+proc sequential*(layers: varargs[Layer]): Model =
+  Model(layers: @layers, name: "Sequential")
+
+proc sequential*(name: string): Model = Model(layers: @[], name: name)
+
+proc add*(m: Model, l: Layer) = m.layers.add(l)
+
+proc `$`*(m: Model): string =
+  "Model(" & m.name & ", " & $m.layers.len & " layers)"
+
+# ------------------------------------------------- modes
+proc train*(m: Model) =
+  for l in m.layers: l.training = true
+
+proc eval*(m: Model) =
+  for l in m.layers: l.training = false
+
+proc isTraining*(m: Model): bool =
+  for l in m.layers:
+    if not l.training: return false
+  true
+
+# ------------------------------------------------- forward / backward
+proc forward*(m: Model, x: Tensor): Tensor =
+  result = x
+  for l in m.layers:
+    result = forward(l, result)
+
+proc backward*(m: Model, gy: Tensor): Tensor =
+  result = gy
+  for i in countdown(m.layers.len - 1, 0):
+    result = backward(m.layers[i], result)
+
+# ------------------------------------------------- paramètres
+proc params*(m: Model): seq[Tensor] =
+  for l in m.layers:
+    for p in l.params:
+      result.add(p)
+
+proc grads*(m: Model): seq[Tensor] =
+  for l in m.layers:
+    for g in l.grads:
+      result.add(g)
+
+proc numParams*(m: Model): int =
+  for l in m.layers:
+    for p in l.params:
+      result += p.numel
+
+proc numParams*(l: Layer): int =
+  for p in l.params: result += p.numel
+
+proc zeroModelGrads*(m: Model) =
+  for l in m.layers:
+    zeroLayerGrads(l)
+
+# ------------------------------------------------- résumé
+proc summary*(m: Model) =
+  echo "Model: ", m.name, "  (", m.layers.len, " layers, ",
+       m.numParams, " params)"
+  echo "-".repeat(60)
+  for i, l in m.layers:
+    echo "  [", i, "] ", alignLeft(l.name, 16),
+         " params=", numParams(l)
+  echo "-".repeat(60)
+  echo "Total params: ", m.numParams

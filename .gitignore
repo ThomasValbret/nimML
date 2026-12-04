@@ -1,0 +1,5 @@
+/build/
+/nimcache/
+/tests/nimcache/
+*.exe
+*.safetensors

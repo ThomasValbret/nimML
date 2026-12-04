@@ -1,0 +1,108 @@
+## Interface dataset + implémentations concrètes.
+import ../core/tensor
+import ./rng
+
+type
+  Dataset* = ref object of RootObj
+    n*: int
+    desc*: string
+
+  TensorDataset* = ref object of Dataset
+    xs, ys: Tensor
+
+  Subset* = ref object of Dataset
+    parent*: Dataset
+    indices*: seq[int]
+
+  Concat* = ref object of Dataset
+    parts*: seq[Dataset]
+    offsets: seq[int]
+
+  TransformFn* = proc(x: Tensor): Tensor {.gcsafe, closure.}
+
+  MappedDataset* = ref object of Dataset
+    parent*: Dataset
+    fnx*, fny*: TransformFn
+
+method len*(ds: Dataset): int {.base.} = ds.n
+method get*(ds: Dataset, i: int): tuple[x, y: Tensor] {.base.} =
+  raise newException(ValueError, "get: méthode abstraite")
+
+# -------------------------------------------------------- TensorDataset
+proc tensorDataset*(x, y: Tensor, desc = ""): TensorDataset =
+  doAssert x.shape.len >= 1 and x.shape[0] == y.shape[0]
+  TensorDataset(n: x.shape[0], desc: desc, xs: x, ys: y)
+
+method len*(ds: TensorDataset): int = ds.n
+
+method get*(ds: TensorDataset, i: int): tuple[x, y: Tensor] =
+  doAssert i >= 0 and i < ds.n
+  let xSl = ds.xs.slice(0, i, i + 1)
+  let ySl = ds.ys.slice(0, i, i + 1)
+  # Vue → copie car les couches consomment shape = per-sample.
+  var x = empty(xSl.shape[1..^1])
+  x.copyInto(xSl.contiguous)
+  var y = empty(ySl.shape[1..^1])
+  y.copyInto(ySl.contiguous)
+  (x, y)
+
+# -------------------------------------------------------- Subset
+proc subset*(parent: Dataset, indices: seq[int]): Subset =
+  for i in indices: doAssert i >= 0 and i < parent.len
+  Subset(n: indices.len, parent: parent, indices: indices,
+         desc: parent.desc & "[subset]")
+
+method len*(ds: Subset): int = ds.n
+method get*(ds: Subset, i: int): tuple[x, y: Tensor] =
+  ds.parent.get(ds.indices[i])
+
+# -------------------------------------------------------- Concat
+proc concatDatasets*(parts: seq[Dataset]): Concat =
+  result = Concat(parts: parts, offsets: newSeq[int](parts.len))
+  for i, p in parts:
+    result.offsets[i] = result.n
+    result.n += p.len
+  result.desc = "Concat[" & $parts.len & "]"
+
+method get*(ds: Concat, i: int): tuple[x, y: Tensor] =
+  doAssert i >= 0 and i < ds.n
+  var k = ds.offsets.len - 1
+  while k > 0 and ds.offsets[k] > i: dec k
+  ds.parts[k].get(i - ds.offsets[k])
+
+# -------------------------------------------------------- Mapped
+proc mapped*(parent: Dataset, fnx: TransformFn, fny: TransformFn = nil): MappedDataset =
+  MappedDataset(n: parent.len, parent: parent, fnx: fnx, fny: fny,
+                desc: parent.desc & "[map]")
+
+method len*(ds: MappedDataset): int = ds.n
+
+method get*(ds: MappedDataset, i: int): tuple[x, y: Tensor] =
+  result = ds.parent.get(i)
+  if not ds.fnx.isNil: result.x = ds.fnx(result.x)
+  if not ds.fny.isNil: result.y = ds.fny(result.y)
+
+# -------------------------------------------------------- Split
+proc trainTestSplit*(ds: Dataset, testFrac: float32,
+                     rng: Rng = nil): tuple[train, test: Subset] =
+  var idx = newSeq[int](ds.len)
+  for i in 0..<idx.len: idx[i] = i
+  if not rng.isNil: shuffle(rng, idx)
+  let nTest = int(float64(ds.len) * float64(testFrac))
+  let testI = idx[0 ..< nTest]
+  let trainI = idx[nTest .. ^1]
+  (subset(ds, trainI), subset(ds, testI))
+
+# -------------------------------------------------------- class counts
+proc classCounts*(ds: Dataset): seq[int] =
+  var maxC = 0
+  for i in 0..<ds.len:
+    let (_, y) = ds.get(i)
+    for k in 0..<y.numel:
+      let c = int(y.basePtr[k])
+      if c > maxC: maxC = c
+  result = newSeq[int](maxC + 1)
+  for i in 0..<ds.len:
+    let (_, y) = ds.get(i)
+    for k in 0..<y.numel:
+      result[int(y.basePtr[k])] += 1

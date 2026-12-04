@@ -1,0 +1,121 @@
+## PCG32 (O'Neill 2014). Ultra-rapide (~1.5 ns/tirage), reproductible,
+## état 128 bits. Un Rng par thread pour éviter les contentions.
+import std/[math, times]
+import ../core/[alloc, tensor]
+
+type
+  RngState* = object
+    state*: uint64
+    inc*: uint64
+
+  Rng* = ref object
+    st*: RngState
+    spareGauss*: Scalar
+    hasSpareGauss*: bool
+
+const PCG_DEFAULT_MULT = 6364136223846793005'u64
+const PCG_INC_DEFAULT = 1442695040888963407'u64
+
+# -------------------------------------------------------------- PCG32 pas
+proc nextU32*(r: Rng): uint32 {.inline.} =
+  let old = r.st.state
+  r.st.state = old * PCG_DEFAULT_MULT + r.st.inc
+  let xorshifted = uint32(((old shr 18) xor old) shr 27)
+  let rot = uint32(old shr 59)
+  (xorshifted shr rot) or (xorshifted shl ((0'u32 - rot) and 31'u32))
+
+# -------------------------------------------------------------- état
+proc init*(r: Rng, initState, initSeq: uint64) =
+  r.st.state = 0
+  r.st.inc = (initSeq shl 1) or 1'u64
+  discard r.nextU32()
+  r.st.state += initState
+  discard r.nextU32()
+
+proc newRng*(seed: uint64): Rng =
+  result = Rng(st: RngState(state: 0, inc: PCG_INC_DEFAULT))
+  result.init(seed, 54'u64)
+
+proc nextF32*(r: Rng): Scalar {.inline.} =
+  ## uniforme [0, 1)
+  Scalar(nextU32(r)) * (1.0'f32 / 4294967296.0'f32)
+
+proc uniform*(r: Rng, lo, hi: float): Scalar {.inline.} =
+  Scalar(lo) + (Scalar(hi) - Scalar(lo)) * nextF32(r)
+
+proc normal*(r: Rng): Scalar =
+  ## Box-Muller, conserve le second tirage.
+  if r.hasSpareGauss:
+    r.hasSpareGauss = false
+    return r.spareGauss
+  var u1 = nextF32(r)
+  let u2 = nextF32(r)
+  if u1 < 1e-7'f32: u1 = 1e-7'f32
+  let mag = sqrt(-2.0'f32 * Scalar(ln(float64(u1))))
+  let z0 = mag * Scalar(cos(2.0 * PI * float64(u2)))
+  let z1 = mag * Scalar(sin(2.0 * PI * float64(u2)))
+  r.spareGauss = z1
+  r.hasSpareGauss = true
+  z0
+
+# -------------------------------------------------------------- shuffle
+proc shuffle*(r: Rng, s: var seq[int]) =
+  ## Fisher-Yates : mélange uniforme O(n).
+  for i in countdown(s.len - 1, 1):
+    let j = int(nextU32(r) mod uint32(i + 1))
+    swap(s[i], s[j])
+
+proc choice*(r: Rng, n: int): int {.inline.} =
+  int(nextU32(r) mod uint32(n))
+
+# -------------------------------------------------------------- global thread-local
+var seedOverride {.threadvar.}: uint64
+var haveSeedOverride {.threadvar.}: bool
+var tlRng {.threadvar.}: Rng
+
+proc currentThreadId(): uint64 =
+  when compileOption("threads"):
+    uint64(getThreadId())
+  else:
+    0'u64
+
+proc setGlobalSeed*(seed: uint64) =
+  ## Force la graine utilisée par `globalRng()` dans le thread courant.
+  ## Les threads créés APRÈS héritent de cette graine + leur threadId.
+  seedOverride = seed
+  haveSeedOverride = true
+  if not tlRng.isNil: tlRng = nil
+
+proc globalRng*(): Rng =
+  ## RNG thread-local. Seedé par `setGlobalSeed` ou par (horloge + threadId).
+  if tlRng.isNil:
+    let base = if haveSeedOverride: seedOverride
+               else:
+                 let t = getTime()
+                 (uint64(t.toUnix) * 1_000_000_000'u64 + uint64(t.nanosecond)) xor
+                   (currentThreadId() shl 32)
+    tlRng = newRng(base)
+  tlRng
+
+# -------------------------------------------------------------- tenseurs
+proc normalInto*(r: Rng, t: Tensor, mean = 0.0, std = 1.0) =
+  let n = t.numel
+  let p = t.basePtr
+  let m = Scalar(mean)
+  let s = Scalar(std)
+  for i in 0..<n:
+    p[i] = m + s * r.normal()
+
+proc uniformInto*(r: Rng, t: Tensor, lo = 0.0, hi = 1.0) =
+  let n = t.numel
+  let p = t.basePtr
+  let a = Scalar(lo)
+  let b = Scalar(hi)
+  for i in 0..<n:
+    p[i] = a + (b - a) * r.nextF32()
+
+proc randomNormalInPlace*(t: Tensor, mean = 0.0, std = 1.0) =
+  normalInto(globalRng(), t, mean, std)
+
+proc randomUniformInPlace*(t: Tensor, lo = 0.0, hi = 1.0) =
+  uniformInto(globalRng(), t, lo, hi)
