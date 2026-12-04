@@ -2,6 +2,27 @@
 
 Status: proposal, 2026-12-04. Keep CPU-first and stdlib-only runtime; optional Python reference tests are development tools only. Preserve existing public names through compatibility shims where reasonable. Do not remove working functionality to simplify tests.
 
+## Architecture policy — independent modules, shared contracts (2026-12-04)
+
+Separate model architectures and hardware implementations structurally rather than using a growing collection of feature flags. This is the intended direction, not a claim that the current tree has already been reorganized.
+
+### Neural architectures
+- Organize reusable layers by operation under `nn/layers/` (linear, convolution, normalization, activation, embedding, attention, recurrent, feed-forward). Keep the Layer/Model interface and common parameter, gradient and training-mode contracts in the common layer.
+- Organize network families under `nn/architectures/`: start with `mlp.nim`, `cnn.nim`, `rnn.nim`, `transformer/` (blocks, encoder, decoder, language model). Give future `ssm/`, `moe/` and hybrid families their own modules when justified. A small architecture may remain one file; split when its implementation warrants it. Share primitives rather than duplicate them.
+- No `-d:enableTransformer`, `-d:disableCNN` or similar model switches. Different families and variants must coexist in one program and be composable. Public imports and exports, ordinary constructors, generic types and configuration values express choices. Optional umbrella imports are convenience, not an obligation to import unrelated modules.
+- Separate a generic Transformer engine from model-specific presets and checkpoint adapters. Do not equate architecture presets with exact compatibility until numerical parity has been established.
+
+### Hardware kernels
+- Organize `backend/` around an explicit kernel contract and independent implementations: `scalar/`, `x86/avx2/`, future `x86/avx512/`, `arm/neon/`, and optional `gpu/` or `blas/` adapters. Each implementation can begin as one file and grow into operation-specific files. Keep quantization format/storage distinct from hardware-specific kernels.
+- Select compatible modules at compile time for the target platform (e.g. Nim target architecture guards); within a compatible platform, select the fastest qualified kernel at runtime through feature detection and a dispatch table. The scalar implementation is always available as the reference and fallback. Do not compile the entire portable executable with AVX2/FMA flags: ISA-specific compilation must be confined to eligible kernel code, with safe detection before invocation. Unsupported targets must not parse/compile incompatible intrinsics.
+- Allow explicit backend choice for reproducibility, diagnostics and differential tests. Separate CI profiles are useful for qualification, not a burden on normal library consumers. Optional external backends are separate imports/adapters, without mandatory dependencies on the native baseline.
+- Treat kernel contracts, dtype/layout/alias rules and numerical tolerances as shared specifications; compare each implementation against the same scalar oracle and verify the actual dispatch on supported and unsupported targets.
+
+### Metaprogramming
+- Prefer ordinary procedures and types first, Nim generics for dtype and static shape/tile specialization when warranted, templates for small repeated kernel/layer patterns and macros only for demonstrably repetitive generation (e.g. dispatch tables or registration). Preserve readable generated code and diagnostics; avoid macros that hide gradient ownership, control flow, allocations or validation.
+- A generated variant must have the same externally testable semantics as its reference. Measure compile time, binary size and runtime before adopting a specialization. Do not generate every possible combination indiscriminately.
+- Migrate incrementally after baseline qualification, keeping compatibility re-exports from `ops/nn_layers.nim`, `nn/transformer_ops.nim`, `nn/attention.nim` and other current public paths. Move existing implementation before rewriting it; preserve test coverage and demonstrate a program using at least two neural families together.
+
 ## P0 / 0.1: qualify the baseline before expanding
 - Run every imported test on Nim 2.4.0 with portable scalar and explicit AVX2/FMA profiles; add native ARM64 qualification, debug bounds/overflow checks and sanitizer builds where supported. Publish commit, compiler, ISA, exit codes; never call an unexecuted test passing.
 - Audit core/tensor and alloc: shape/stride/product overflow, empty tensors, rank-0, read-only broadcast, offset and aliasing contract, allocation limits; differential tests against NumPy.
