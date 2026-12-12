@@ -38,7 +38,7 @@ proc newRng*(seed: uint64): Rng =
 
 proc nextF32*(r: Rng): Scalar {.inline.} =
   ## uniforme [0, 1)
-  Scalar(nextU32(r)) * (1.0'f32 / 4294967296.0'f32)
+  Scalar(nextU32(r) shr 8) * (1.0'f32 / 16777216.0'f32)
 
 proc uniform*(r: Rng, lo, hi: float): Scalar {.inline.} =
   Scalar(lo) + (Scalar(hi) - Scalar(lo)) * nextF32(r)
@@ -81,7 +81,7 @@ proc currentThreadId(): uint64 =
 
 proc setGlobalSeed*(seed: uint64) =
   ## Force la graine utilisée par `globalRng()` dans le thread courant.
-  ## Les threads créés APRÈS héritent de cette graine + leur threadId.
+  ## Les autres threads doivent recevoir leur propre graine explicitement.
   seedOverride = seed
   haveSeedOverride = true
   if not tlRng.isNil: tlRng = nil

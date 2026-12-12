@@ -20,6 +20,8 @@ proc computeStrides(shape: openArray[int]): seq[int] =
   var s = 1
   for i in countdown(shape.len - 1, 0):
     result[i] = s
+    if shape[i] < 0 or (shape[i] != 0 and s > high(int) div shape[i]):
+      raise newException(ValueError, "stride excessive ou dimension negative")
     s *= shape[i]
 
 proc numel*(shape: openArray[int]): int =
@@ -34,11 +36,12 @@ proc numel*(t: Tensor): int =
   numel(t.shape)
 
 proc isContiguous*(t: Tensor): bool =
-  if t.shape.len == 0: return true
+  if t.shape.len == 0 or t.numel == 0: return true
   var expected = 1
   for i in countdown(t.shape.len - 1, 0):
     if t.shape[i] == 0: return true
     if t.strides[i] != expected: return false
+    if expected > high(int) div t.shape[i]: return false
     expected *= t.shape[i]
   true
 
@@ -54,8 +57,9 @@ proc offsetPtr*(p: ptr UncheckedArray[Scalar], i: int): ptr UncheckedArray[Scala
 
 proc newTensor*(shape: openArray[int], alignment: int = DefaultAlign,
                zeroed: bool = true): Tensor =
+  let strides = computeStrides(shape)
   Tensor(buf: newBuffer(numel(shape), alignment, zeroed),
-         shape: @shape, strides: computeStrides(shape), offset: 0)
+         shape: @shape, strides: strides, offset: 0)
 
 proc zeros*(shape: openArray[int]): Tensor = newTensor(shape, zeroed = true)
 proc empty*(shape: openArray[int]): Tensor = newTensor(shape, zeroed = false)
@@ -63,6 +67,9 @@ proc zerosLike*(t: Tensor): Tensor = newTensor(t.shape)
 
 proc fill*(t: Tensor, v: Scalar) =
   if t.numel == 0: return
+  for i,s in t.strides:
+    if s == 0 and t.shape[i] > 1:
+      raise newException(ValueError,"vue diffusee en lecture seule")
   if t.isContiguous:
     let n = t.numel
     let p = t.basePtr
@@ -180,6 +187,7 @@ proc copyInto*(dst, src: Tensor) =
 
 proc broadcastTo*(t: Tensor, shape: openArray[int]): Tensor =
   ## Vue strided avec strides=0 sur les dimensions diffusées.
+  discard numel(shape)
   let extra = shape.len - t.shape.len
   doAssert extra >= 0
   for i in 0..<t.shape.len:

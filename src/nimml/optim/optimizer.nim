@@ -50,16 +50,16 @@ proc step*(o: Optimizer, params, grads: openArray[Tensor]) =
     let p = params[k]
     let g = grads[k]
     if p == nil or g == nil: continue
-    if p.numel != g.numel:
+    if p.shape != g.shape or not p.isContiguous or not g.isContiguous:
       raise newException(ValueError, "step: param/grad de tailles différentes")
     let n = p.numel
     if n == 0: continue
     case o.kind
     of oSGD:
       if o.momentum == 0.0'f32:
-        axpy(p, g, -o.lr)
         if o.wd != 0.0'f32:
           scaleInPlace(p, Scalar(1.0 - float64(o.lr) * float64(o.wd)))
+        axpy(p, g, -o.lr)
       else:
         let key = cast[pointer](p)
         if not o.stateM.hasKey(key): o.stateM[key] = zeros(p.shape)
