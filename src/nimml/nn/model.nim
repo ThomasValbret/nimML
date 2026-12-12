@@ -1,4 +1,5 @@
 ## Container séquentiel + agrégation des paramètres.
+## Autograd bridge: bindAutograd + forward (applyLayer) + Tensor.backward.
 import std/strutils
 import ../core/tensor
 import ../ops/nn_layers
@@ -31,16 +32,26 @@ proc isTraining*(m: Model): bool =
     if not l.training: return false
   true
 
+proc bindAutograd*(m: Model) =
+  for l in m.layers: bindAutograd(l)
+
+proc unbindAutograd*(m: Model) =
+  for l in m.layers: unbindAutograd(l)
+
 # ------------------------------------------------- forward / backward
 proc forward*(m: Model, x: Tensor): Tensor =
   result = x
   for l in m.layers:
-    result = forward(l, result)
+    if l.autogradBound:
+      result = applyLayer(l, result)
+    else:
+      result = forward(l, result)
 
 proc backward*(m: Model, gy: Tensor): Tensor =
+  ## Manual model backward. Raises if any layer is autograd-bound.
   result = gy
   for i in countdown(m.layers.len - 1, 0):
-    result = backward(m.layers[i], result)
+    result = manualBackward(m.layers[i], result)
 
 # ------------------------------------------------- paramètres
 proc params*(m: Model): seq[Tensor] =
