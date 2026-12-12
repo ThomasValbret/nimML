@@ -17,8 +17,11 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_transformer tests/test_transformer.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_transformer_io tests/test_transformer_io.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_audit_regressions tests/test_audit_regressions.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_mf_hygiene tests/test_mf_hygiene.nim"
 
-task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU required)":
+# M9: whole-binary -mavx2/-mfma remains intentional for this profile until
+# backend/ ISA dispatch confines intrinsics to eligible translation units.
+task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU required; whole-binary flags)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_t2 tests/test_t2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_t3 tests/test_t3.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_t4 tests/test_t4.nim"
@@ -30,6 +33,11 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU required)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_transformer tests/test_transformer.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_transformer_io tests/test_transformer_io.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_audit_regressions tests/test_audit_regressions.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_mf_hygiene tests/test_mf_hygiene.nim"
+
+task demos, "Run demo_t7 and demo_t8 smoke demos (M11)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/demo_t7 tests/demo_t7.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/demo_t8 tests/demo_t8.nim"
 
 task nimmlTest, "Compatibility alias for original nimblue task":
   testTask()

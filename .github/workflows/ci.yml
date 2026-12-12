@@ -21,9 +21,24 @@ jobs:
       - name: Portable suite
         if: matrix.profile == 'portable'
         run: nimble test -y
+      - name: Demos (M11)
+        if: matrix.profile == 'portable'
+        run: nimble demos -y
       - name: AVX2/FMA suite
         if: matrix.profile == 'avx2'
         run: |
           grep -qw avx2 /proc/cpuinfo
           grep -qw fma /proc/cpuinfo
           nimble testSimd -y
+  test-arm:
+    # M8: portable qualification on aarch64 (no AVX2 profile here).
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.4.0'
+      - run: nim --version
+      - run: uname -m
+      - run: nimble test -y

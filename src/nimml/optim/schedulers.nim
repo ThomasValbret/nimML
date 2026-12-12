@@ -1,4 +1,6 @@
 ## Learning-rate schedulers.
+## `fit` applies `lrAt(sched, epoch)` at the start of each epoch (M2).
+## `step(sched, opt)` remains available for manual / step-based loops.
 import std/math
 import ../core/alloc
 import ./optimizer

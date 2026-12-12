@@ -1,5 +1,5 @@
 ## Tensor float32 — vues NumPy-like, buffers alignés.
-## RNG in-place via std/random temporaire (T7 fournira un RNG thread-safe).
+## Remplissage aléatoire via `data/rng` (PCG32 thread-local), pas `std/random`.
 import std/math
 import ./alloc
 

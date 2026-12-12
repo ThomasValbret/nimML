@@ -94,6 +94,17 @@ proc predict*(model: Model, x: Tensor): Tensor =
   finally:
     if prev: train(model)
 
+proc snapshotParams(model: Model): seq[Tensor] =
+  result = newSeq[Tensor](model.params.len)
+  for i, p in model.params:
+    result[i] = empty(p.shape)
+    result[i].copyInto(p)
+
+proc restoreParams(model: Model, snap: openArray[Tensor]) =
+  doAssert snap.len == model.params.len
+  for i, p in model.params:
+    p.copyInto(snap[i])
+
 # ------------------------------------------------- fit
 proc fit*(model: Model,
           trainDl: DataLoader,
@@ -117,8 +128,15 @@ proc fit*(model: Model,
   var bestVal: float32 = Inf
   var patience = 0
   var completed = 0
+  var bestParams: seq[Tensor] = @[]
+  let trackBest = earlyStopPatience > 0 and not valDl.isNil
 
   for epoch in 0..<epochs:
+    # M2: apply schedule for this epoch *before* batches (warmup epoch 0 = lrAt(0)).
+    if not sched.isNil:
+      opt.lr = lrAt(sched, epoch)
+      sched.lastStep = epoch + 1
+
     let t0 = getMonoTime()
 
     prepareEpoch(trainDl)
@@ -141,7 +159,6 @@ proc fit*(model: Model,
     if seen == 0: raise newException(ValueError, "fit: dataset vide")
     result.trainLoss[epoch] = float32(sumLoss / float64(seen))
     result.wallSec[epoch] = float32((getMonoTime() - t0).inNanoseconds) / 1e9
-    if not sched.isNil: step(sched, opt)
     completed = epoch + 1
 
     if not valDl.isNil:
@@ -152,10 +169,11 @@ proc fit*(model: Model,
         echo &"epoch {epoch:3d}  train={result.trainLoss[epoch]:.4f}  " &
              &"val={ev.loss:.4f}  acc={ev.acc:.4f}  lr={opt.lr:.5f}  " &
              &"({result.wallSec[epoch]*1000:.0f} ms)"
-      if earlyStopPatience > 0:
+      if trackBest:
         if ev.loss < bestVal - earlyStopMinDelta:
           bestVal = ev.loss
           patience = 0
+          bestParams = snapshotParams(model)
         else:
           inc patience
           if patience >= earlyStopPatience:
@@ -168,6 +186,10 @@ proc fit*(model: Model,
     elif verbose:
       echo &"epoch {epoch:3d}  train={result.trainLoss[epoch]:.4f}  " &
            &"lr={opt.lr:.5f}  ({result.wallSec[epoch]*1000:.0f} ms)"
+
+  # M1: restore best validation weights whenever early-stop tracking was enabled.
+  if trackBest and bestParams.len > 0:
+    restoreParams(model, bestParams)
 
 # ------------------------------------------------- visualization légère
 proc plotHistory*(h: History) =

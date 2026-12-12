@@ -1,4 +1,6 @@
 ## Optimiseurs : SGD(+momentum), RMSProp, Adam, AdamW.
+## L'état momentané est indexé par l'identité (`pointer`) du tenseur paramètre :
+## remplacer un paramètre sans `resetState` laisse une entrée orpheline.
 import std/[tables, math]
 import ../core/[alloc, tensor]
 import ../ops/[simd, elementwise, reduce]

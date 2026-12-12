@@ -1,5 +1,5 @@
 ## DataLoader : itérateur de (xb, yb) avec shuffle optionnel.
-## Prefetch-thread structure reserved but not implemented (T8 decision).
+## Prefetch multi-thread non implémenté : `prefetchDepth` doit rester 0 (M6).
 ## `makeBatch` alloue un batch frais (safe pour fit).
 import ../core/tensor
 import ./[rng, dataset]
@@ -34,6 +34,9 @@ proc dataLoader*(ds: Dataset, batchSize: int, shuffle = true,
                  prefetchDepth = 0): DataLoader =
   doAssert batchSize >= 1
   doAssert ds.len > 0
+  if prefetchDepth != 0:
+    raise newException(ValueError,
+      "prefetchDepth != 0 is unsupported; pass 0 until a prefetch worker is qualified")
   result = DataLoader(ds: ds, batchSize: batchSize, shuffle: shuffle,
                       dropLast: dropLast,
                       rng: (if not rng.isNil: rng else: newRng(0xDEADBEEF'u64)),

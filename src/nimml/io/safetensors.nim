@@ -1,5 +1,5 @@
 ## SafeTensors F32 subset — controlled local checkpoints only.
-import std/[json, tables, os, algorithm]
+import std/[json, tables, os, algorithm, sets]
 import ../core/tensor
 import ../ops/nn_layers
 import ../nn/[transformer_ops, transformer_models]
@@ -8,6 +8,55 @@ type TensorEntry = object
   name: string
   shape: seq[int]
   first, last: int
+
+proc collectTopLevelKeys(raw: string): seq[string] =
+  ## Scan a JSON object header for duplicate top-level keys (M4).
+  ## Only strings in key position at depth 1 are collected (not string values).
+  var i = 0
+  while i < raw.len and raw[i] in {' ', '\t', '\n', '\r'}: inc i
+  trCheck(i < raw.len and raw[i] == '{', "header object brace")
+  inc i
+  var depth = 1
+  var expectKey = true
+  var inString = false
+  var escape = false
+  while i < raw.len and depth > 0:
+    let c = raw[i]
+    if inString:
+      if escape: escape = false
+      elif c == '\\': escape = true
+      elif c == '"': inString = false
+      inc i
+      continue
+    case c
+    of '"':
+      if depth == 1 and expectKey:
+        inc i
+        let start = i
+        while i < raw.len:
+          if raw[i] == '\\':
+            i += 2
+            continue
+          if raw[i] == '"': break
+          inc i
+        trCheck(i < raw.len, "unterminated key")
+        result.add(raw[start ..< i])
+        expectKey = false
+        inc i
+        continue
+      inString = true
+    of ':':
+      if depth == 1: expectKey = false
+    of ',':
+      if depth == 1: expectKey = true
+    of '{', '[':
+      inc depth
+      expectKey = depth == 1
+    of '}', ']':
+      dec depth
+      expectKey = depth == 1
+    else: discard
+    inc i
 
 proc readExact(f: File, n: int): string =
   trCheck(n >= 0, "negative read")
@@ -44,7 +93,12 @@ proc loadF32*(path: string, maxBytes = 256*1024*1024,
   try:
     let h = little(readExact(f, 8))
     trCheck(h > 0 and h <= uint64(maxHeader) and h <= uint64(size-8), "header size")
-    let header = parseJson(readExact(f, int(h)))
+    let headerRaw = readExact(f, int(h))
+    var seenKeys = initHashSet[string]()
+    for key in collectTopLevelKeys(headerRaw):
+      trCheck(not seenKeys.contains(key), "duplicate tensor key: " & key)
+      seenKeys.incl(key)
+    let header = parseJson(headerRaw)
     trCheck(header.kind == JObject, "header object")
     let bytes = int(size)-8-int(h)
     var entries: seq[TensorEntry]
@@ -68,6 +122,7 @@ proc loadF32*(path: string, maxBytes = 256*1024*1024,
       let n = numel(e.shape)
       trCheck(n <= bytes div 4 and e.last-e.first == n*4, "tensor byte count")
       entries.add(e)
+    trCheck(entries.len <= 100_000, "too many tensors")
     entries.sort(proc(a, b: TensorEntry): int =
       let c = cmp(a.first, b.first)
       if c == 0: cmp(a.last, b.last) else: c)
