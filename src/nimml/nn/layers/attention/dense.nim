@@ -1,4 +1,6 @@
-## T13 — multi-head / GQA attention, RoPE, ALiBi, KV cache.
+## Multi-head / GQA attention, RoPE, ALiBi, KV cache.
+## Training keeps Q/K/V (O(B·T·D)) and recomputes attention weights in backward;
+## the dense B·H·Tq·Tk probability tensor is never materialised (audit E4).
 import std/math
 import ../../../core/[alloc,tensor]
 import ../../layer
@@ -11,8 +13,10 @@ type AttentionLayer* = ref object of Layer
   ropeBase*: float64           # 0 = disabled; else interleaved rotary pairs
   slopes*: seq[float64]        # optional explicit ALiBi slopes, one per query head
   qProj*, kProj*, vProj*, oProj*: SeqLinearLayer
-  qSave,kSave,vSave,pSave: Tensor
+  qSave,kSave,vSave: Tensor
   active: seq[bool]
+  qLens,kLens: seq[int]
+  keyCount: int
   qOffset,kOffset: int
 
 proc attention*(d, heads: int, kvHeads = 0, causal = false,
@@ -36,6 +40,28 @@ proc attention*(d, heads: int, kvHeads = 0, causal = false,
   result.oProj = seqLinear(d,d,"o")
   for p in [result.qProj,result.kProj,result.vProj,result.oProj]:
     attach(result,p)
+
+proc attentionTrainingCacheBytes*(bsz, tq, tk, d, kvHeads, dh: int): int =
+  ## Peak activation bytes retained for a training backward (Q/K/V only).
+  ## Does not include the O(B·H·Tq·Tk) probability tensor (never allocated).
+  trCheck(bsz > 0 and tq > 0 and tk > 0 and d > 0 and kvHeads > 0 and dh > 0,
+          "cache size dimensions")
+  let qBytes = bsz * tq * d * sizeof(Scalar)
+  let kvBytes = bsz * tk * kvHeads * dh * sizeof(Scalar)
+  qBytes + 2 * kvBytes
+
+proc attentionDenseProbBytes*(bsz, heads, tq, keyCount: int): int =
+  ## Bytes the legacy dense probability tensor would have used (for tests/docs).
+  trCheck(bsz > 0 and heads > 0 and tq > 0 and keyCount > 0, "prob size")
+  bsz * heads * tq * keyCount * sizeof(Scalar)
+
+proc attentionHoldsTrainingCache*(l: AttentionLayer): bool {.inline.} =
+  l.qSave != nil and l.kSave != nil and l.vSave != nil
+
+proc attentionQkvCacheNumel*(l: AttentionLayer): int =
+  ## Total elements retained for recompute backward (Q+K+V); 0 if empty.
+  if not attentionHoldsTrainingCache(l): return 0
+  l.qSave.numel + l.kSave.numel + l.vSave.numel
 
 proc rotary(x: Tensor, heads, dh, offset: int, base: float64, inverse = false) =
   if base == 0: return
@@ -71,17 +97,43 @@ proc bias(l: AttentionLayer, h,i,j,qo,ko: int): float64 =
   if l.slopes.len == 0: return 0
   -l.slopes[h]*float64(abs((qo+i)-(ko+j)))
 
-proc core(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
-          qLen,kLen: openArray[int], qo,ko: int, save: bool):
-          tuple[y,p: Tensor,active: seq[bool]] =
-  let bsz = q.shape[0]; let tq = q.shape[1]; let tk = k.shape[1]
+proc rowProbs(l: AttentionLayer, q, k: Tensor, b, i, h, keyCount, tk, qo, ko: int,
+              ql, kl: openArray[int], scores: var seq[float64]): bool =
+  ## Softmax attention weights for one (batch, query, head) into `scores`.
+  ## Returns false when the row is fully masked (scores left unspecified).
   let d = l.d; let dh = l.dh; let kw = l.kvHeads*dh
   let scale = 1.0/sqrt(float64(dh))
+  let kh = h div (l.heads div l.kvHeads)
+  let qi = (b*q.shape[1]+i)*d+h*dh
+  var mx = -Inf
+  for j in 0..<keyCount:
+    scores[j] = -Inf
+    if j >= kl[b] or not allowed(l,i,j,qo,ko): continue
+    let ki = (b*tk+j)*kw+kh*dh
+    var s = 0.0
+    for z in 0..<dh:
+      s += float64(q.basePtr[qi+z])*float64(k.basePtr[ki+z])
+    s = s*scale+bias(l,h,i,j,qo,ko)
+    trCheck(s > -Inf and s < Inf,"non-finite attention score")
+    scores[j] = s
+    mx = max(mx,s)
+  if mx == -Inf: return false
+  var denom = 0.0
+  for j in 0..<keyCount:
+    scores[j] = if scores[j] == -Inf: 0.0 else: exp(scores[j]-mx)
+    denom += scores[j]
+  for j in 0..<keyCount: scores[j] /= denom
+  true
+
+proc core(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
+          qLen,kLen: openArray[int], qo,ko: int):
+          tuple[y: Tensor, active: seq[bool]] =
+  let bsz = q.shape[0]; let tq = q.shape[1]; let tk = k.shape[1]
+  let d = l.d; let dh = l.dh; let kw = l.kvHeads*dh
   trCheck(keyCount > 0 and keyCount <= tk,"invalid key count")
   let ql = lengthsOrFull(qLen,bsz,tq)
   let kl = lengthsOrFull(kLen,bsz,keyCount)
   result.y = zeros([bsz,tq,d])
-  if save: result.p = zeros([bsz,l.heads,tq,keyCount])
   result.active = newSeq[bool](bsz * tq)
   var scores = newSeq[float64](keyCount)
   for b in 0..<bsz:
@@ -89,28 +141,9 @@ proc core(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
       for h in 0..<l.heads:
         let kh = h div (l.heads div l.kvHeads)
         let qi = (b*tq+i)*d+h*dh
-        var mx = -Inf
-        for j in 0..<keyCount:
-          scores[j] = -Inf
-          if j >= kl[b] or not allowed(l,i,j,qo,ko): continue
-          let ki = (b*tk+j)*kw+kh*dh
-          var s = 0.0
-          for z in 0..<dh:
-            s += float64(q.basePtr[qi+z])*float64(k.basePtr[ki+z])
-          s = s*scale+bias(l,h,i,j,qo,ko)
-          trCheck(s > -Inf and s < Inf,"non-finite attention score")
-          scores[j] = s
-          mx = max(mx,s)
-        if mx == -Inf: continue # fully masked row; no NaN
+        if not rowProbs(l,q,k,b,i,h,keyCount,tk,qo,ko,ql,kl,scores):
+          continue
         result.active[b*tq+i] = true
-        var denom = 0.0
-        for j in 0..<keyCount:
-          scores[j] = if scores[j] == -Inf: 0.0 else: exp(scores[j]-mx)
-          denom += scores[j]
-        for j in 0..<keyCount:
-          scores[j] /= denom
-          if save:
-            result.p.basePtr[((b*l.heads+h)*tq+i)*keyCount+j] = Scalar(scores[j])
         for z in 0..<dh:
           var s = 0.0
           for j in 0..<keyCount:
@@ -136,21 +169,32 @@ proc project(l: AttentionLayer, query, memory: Tensor, qo,ko: int):
   rotary(result.q,l.heads,l.dh,qo,l.ropeBase)
   rotary(result.k,l.kvHeads,l.dh,ko,l.ropeBase)
 
+proc clearTrainingCache(l: AttentionLayer) =
+  l.qSave = nil; l.kSave = nil; l.vSave = nil
+  l.active = @[]; l.qLens = @[]; l.kLens = @[]
+  l.keyCount = 0
+
 proc forwardCross*(l: AttentionLayer, query,memory: Tensor,
                    queryLengths: seq[int] = @[], keyLengths: seq[int] = @[],
                    queryOffset = 0, keyOffset = 0): Tensor =
   let z = project(l,query,memory,queryOffset,keyOffset)
-  let c = core(l,z.q,z.k,z.v,z.k.shape[1],queryLengths,keyLengths,
-               queryOffset,keyOffset,l.training)
+  let keyCount = z.k.shape[1]
+  let c = core(l,z.q,z.k,z.v,keyCount,queryLengths,keyLengths,
+               queryOffset,keyOffset)
   result = forward(l.oProj,c.y)
   zeroInactive(result,c.active)
-  l.qSave = if l.training: z.q else: nil
-  l.kSave = if l.training: z.k else: nil
-  l.vSave = if l.training: z.v else: nil
-  l.pSave = c.p
-  l.active = if l.training: c.active else: @[]
-  l.qOffset = queryOffset
-  l.kOffset = keyOffset
+  if l.training:
+    l.qSave = z.q
+    l.kSave = z.k
+    l.vSave = z.v
+    l.active = c.active
+    l.qLens = lengthsOrFull(queryLengths, query.shape[0], query.shape[1])
+    l.kLens = lengthsOrFull(keyLengths, memory.shape[0], keyCount)
+    l.keyCount = keyCount
+    l.qOffset = queryOffset
+    l.kOffset = keyOffset
+  else:
+    clearTrainingCache(l)
 
 proc forwardMasked*(l: AttentionLayer,x: Tensor,lengths: seq[int]): Tensor =
   l.forwardCross(x,x,lengths,lengths)
@@ -158,26 +202,32 @@ proc forwardMasked*(l: AttentionLayer,x: Tensor,lengths: seq[int]): Tensor =
 method forward*(l: AttentionLayer,x: Tensor): Tensor = l.forwardCross(x,x)
 
 proc backwardCross*(l: AttentionLayer,gy: Tensor): tuple[dQuery,dMemory:Tensor] =
-  trCheck(l.pSave != nil and l.qSave != nil and gy.shape == l.qSave.shape,
+  trCheck(l.qSave != nil and l.kSave != nil and l.vSave != nil and
+          l.keyCount > 0 and gy.shape == l.qSave.shape,
           "attention backward cache")
   let g = trCopy(gy)
   zeroInactive(g,l.active)
   let dy = backward(l.oProj,g)
-  let q = l.qSave; let k = l.kSave; let v = l.vSave; let p = l.pSave
+  let q = l.qSave; let k = l.kSave; let v = l.vSave
   let bsz = q.shape[0]; let tq = q.shape[1]; let tk = k.shape[1]
   let dh = l.dh; let d = l.d; let kw = l.kvHeads*dh
   let scale = 1.0/sqrt(float64(dh))
+  let keyCount = l.keyCount
+  let ql = l.qLens; let kl = l.kLens
   let dq = zeros(q.shape); let dk = zeros(k.shape); let dv = zeros(v.shape)
-  var dp = newSeq[float64](tk)
+  var scores = newSeq[float64](keyCount)
+  var dp = newSeq[float64](keyCount)
   for b in 0..<bsz:
     for h in 0..<l.heads:
       let kh = h div (l.heads div l.kvHeads)
       for i in 0..<tq:
+        if i >= ql[b] or not l.active[b*tq+i]: continue
+        if not rowProbs(l,q,k,b,i,h,keyCount,tk,l.qOffset,l.kOffset,ql,kl,scores):
+          continue
         let qi = (b*tq+i)*d+h*dh
-        let pi = ((b*l.heads+h)*tq+i)*tk
         var weighted = 0.0
-        for j in 0..<tk:
-          let prob = float64(p.basePtr[pi+j])
+        for j in 0..<keyCount:
+          let prob = scores[j]
           dp[j] = 0
           if prob == 0: continue
           let ki = (b*tk+j)*kw+kh*dh
@@ -186,8 +236,8 @@ proc backwardCross*(l: AttentionLayer,gy: Tensor): tuple[dQuery,dMemory:Tensor] 
             dp[j] += gg*float64(v.basePtr[ki+z])
             dv.basePtr[ki+z] += Scalar(prob*gg)
           weighted += prob*dp[j]
-        for j in 0..<tk:
-          let prob = float64(p.basePtr[pi+j])
+        for j in 0..<keyCount:
+          let prob = scores[j]
           if prob == 0: continue
           let ds = prob*(dp[j]-weighted)*scale
           let ki = (b*tk+j)*kw+kh*dh
@@ -198,8 +248,7 @@ proc backwardCross*(l: AttentionLayer,gy: Tensor): tuple[dQuery,dMemory:Tensor] 
   rotary(dk,l.kvHeads,dh,l.kOffset,l.ropeBase,true)
   result.dQuery = backward(l.qProj,dq)
   result.dMemory = trAdd(backward(l.kProj,dk),backward(l.vProj,dv))
-  l.qSave = nil; l.kSave = nil; l.vSave = nil; l.pSave = nil
-  l.active = @[]
+  clearTrainingCache(l)
 
 method backward*(l: AttentionLayer,gy: Tensor): Tensor =
   let g = l.backwardCross(gy)
@@ -235,7 +284,7 @@ proc cachedStep*(l: AttentionLayer,x: Tensor,c: KVCache,revision: uint64): Tenso
       c.keys.basePtr[idx] = z.k.basePtr[b*kw+j]
       c.values.basePtr[idx] = z.v.basePtr[b*kw+j]
   # Physical key stride = capacity, logical length = used+1.
-  let y = core(l,z.q,c.keys,c.values,c.used+1,[],[],c.used,0,false)
+  let y = core(l,z.q,c.keys,c.values,c.used+1,[],[],c.used,0)
   result = forward(l.oProj,y.y)
   zeroInactive(result,y.active)
   inc c.used
