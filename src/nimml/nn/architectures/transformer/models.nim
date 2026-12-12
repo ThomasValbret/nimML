@@ -1,6 +1,6 @@
 ## T15 — LM / classifier / seq2seq + génération + pertes tokens.
 import std/[math,algorithm]
-import ../../../core/[alloc,tensor]
+import ../../../core/[alloc,tensor,token_ids]
 import ../../layer
 import ../../../optim/optimizer
 import ../../../data/rng
@@ -26,14 +26,17 @@ proc tokenBackbone*(vocab,maxLen,depth: int,cfg: TransformerConfig,
   result.norm = seqNorm(cfg.d,cfg.norm,cfg.eps)
   attach(result,result.norm)
 
-proc forwardMasked*(m: TokenBackbone,ids: Tensor,lengths: seq[int]): Tensor =
+proc forwardMasked*(m: TokenBackbone,ids: TokenIds,lengths: seq[int]): Tensor =
   m.embedding.training = m.training; m.position.training = m.training
   m.norm.training = m.training
-  result = forward(m.position,forward(m.embedding,ids))
+  result = forward(m.position,embedTokens(m.embedding,ids))
   for b in m.blocks:
     b.training = m.training
     result = b.forwardMasked(result,lengths)
   result = forward(m.norm,result)
+
+proc forwardMasked*(m: TokenBackbone,ids: Tensor,lengths: seq[int]): Tensor =
+  m.forwardMasked(tokenIdsFromTensor(ids, m.embedding.vocab), lengths)
 
 method forward*(m: TokenBackbone,ids: Tensor): Tensor = m.forwardMasked(ids,@[])
 
@@ -56,9 +59,12 @@ proc languageModel*(vocab,maxLen,depth: int,cfg: TransformerConfig,
   result.head = seqLinear(cfg.d,vocab,"lmHead")
   attach(result,result.backbone); attach(result,result.head)
 
-proc forwardMasked*(m: LanguageModelLayer,ids: Tensor,lengths: seq[int]): Tensor =
+proc forwardMasked*(m: LanguageModelLayer,ids: TokenIds,lengths: seq[int]): Tensor =
   m.backbone.training = m.training; m.head.training = m.training
   forward(m.head,m.backbone.forwardMasked(ids,lengths))
+
+proc forwardMasked*(m: LanguageModelLayer,ids: Tensor,lengths: seq[int]): Tensor =
+  m.forwardMasked(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), lengths)
 
 method forward*(m: LanguageModelLayer,ids: Tensor): Tensor = m.forwardMasked(ids,@[])
 method backward*(m: LanguageModelLayer,gy: Tensor): Tensor =
@@ -171,14 +177,14 @@ proc maskedTokenLoss*(logits,labels: Tensor,ignoreId = -100):
   trCheck(logits.shape.len == 3 and labels.shape == @[logits.shape[0],logits.shape[1]],
           "token loss shapes")
   let v = logits.shape[2]
-  trCheck(v > 0 and v <= 16777216 and (ignoreId < 0 or ignoreId >= v),
+  trCheck(v > 0 and v <= MaxTokenVocab and (ignoreId < 0 or ignoreId >= v),
           "vocabulary/ignore id")
   let z = logits.contiguous
   let y = labels.contiguous
   result.grad = zeros(logits.shape)
   for i in 0..<labels.numel:
     if y.basePtr[i] == Scalar(ignoreId): continue
-    let label = checkedToken(y.basePtr[i],v)
+    let label = checkedTokenId(int(fromFloatToken(y.basePtr[i], v)), v)
     var mx = -Inf
     var best = 0
     for j in 0..<v:
@@ -258,7 +264,7 @@ proc newLanguageCache*(m: LanguageModelLayer,batch,capacity: int): LanguageCache
   for b in m.backbone.blocks:
     result.layers.add(newKVCache(b.attn,batch,capacity,m.revision))
 
-proc cachedStep*(m: LanguageModelLayer,ids: Tensor,c: LanguageCache): Tensor =
+proc cachedStep*(m: LanguageModelLayer,ids: TokenIds,c: LanguageCache): Tensor =
   trCheck(not m.training and c != nil and c.valid and c.owner == m and
     c.revision == m.revision and c.used < c.capacity and ids.shape == @[c.batch,1],
     "invalid LM cache/step")
@@ -268,13 +274,16 @@ proc cachedStep*(m: LanguageModelLayer,ids: Tensor,c: LanguageCache): Tensor =
   let bb = m.backbone
   bb.embedding.training = false; bb.position.training = false
   bb.norm.training = false; m.head.training = false
-  result = bb.position.forwardAt(forward(bb.embedding,ids),c.used)
+  result = bb.position.forwardAt(embedTokens(bb.embedding,ids),c.used)
   for i,b in bb.blocks:
     b.training = false
     result = b.cachedStep(result,c.layers[i],m.revision)
   result = forward(m.head,forward(bb.norm,result))
   inc c.used
   c.valid = true
+
+proc cachedStep*(m: LanguageModelLayer,ids: Tensor,c: LanguageCache): Tensor =
+  m.cachedStep(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), c)
 
 proc sampleToken*(logits: openArray[Scalar],r: Rng,
                   temperature = 1.0,topK = 0,topP = 1.0): int =
@@ -326,18 +335,18 @@ proc generate*(m: LanguageModelLayer,prompt: openArray[int],maxNew: int,
   let r = newRng(seed)
   try:
     let c = newLanguageCache(m,1,prompt.len+maxNew)
-    let x = empty([1,1])
+    var stepIds = tokenIds([1, 1], [0])
     var z: Tensor
     for id in prompt:
-      x.basePtr[0] = Scalar(id)
-      z = m.cachedStep(x,c)
+      stepIds.data[0] = TokenId(id)
+      z = m.cachedStep(stepIds,c)
     var logits = newSeq[Scalar](vocab)
     for i in 0..<maxNew:
       for j in 0..<vocab: logits[j] = z.basePtr[j]
       let id = sampleToken(logits,r,temperature,topK,topP)
       result.add(id)
       if id == eos or i+1 == maxNew: break
-      x.basePtr[0] = Scalar(id)
-      z = m.cachedStep(x,c)
+      stepIds.data[0] = TokenId(id)
+      z = m.cachedStep(stepIds,c)
   finally:
     m.training = prev

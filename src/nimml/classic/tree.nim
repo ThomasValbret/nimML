@@ -1,7 +1,11 @@
 ## CART (gini / variance) + RandomForest (bootstrap + features aléatoires).
+## Build is iterative (bounded stack depth) and split search is O(D·N·C)
+## via running left counts / sufficient statistics (no O(N²) right scans).
 import std/[math, algorithm]
 import ../core/[alloc, tensor]
 import ../data/rng
+
+const MaxTreeDepth* = 64
 
 type
   TreeKind* = enum tkClassify, tkRegress
@@ -23,13 +27,19 @@ type
     trees*: seq[DecisionTree]
     kind*: TreeKind
 
-proc gini(counts: seq[int], n: int): float64 =
+proc gini(counts: openArray[int], n: int): float64 =
   if n == 0: return 1.0
   var g = 1.0
   for c in counts:
     let p = float64(c) / float64(n)
     g -= p * p
   g
+
+proc classIndex(vals: var seq[int], v: int): int =
+  for k in 0..<vals.len:
+    if vals[k] == v: return k
+  vals.add(v)
+  vals.high
 
 proc leafValue(y: Tensor, idx: seq[int], strideY: int, kind: TreeKind): float32 =
   if idx.len == 0: return 0.0'f32
@@ -42,45 +52,59 @@ proc leafValue(y: Tensor, idx: seq[int], strideY: int, kind: TreeKind): float32 
     var vals: seq[int] = @[]
     for i in idx:
       let v = int(y.basePtr[i * strideY])
-      var found = false
-      for k in 0..<vals.len:
-        if vals[k] == v: inc counts[k]; found = true; break
-      if not found: vals.add(v); counts.add(1)
+      let k = classIndex(vals, v)
+      if k == counts.len: counts.add(1)
+      else: inc counts[k]
     var best = 0
     var bc = -1
     for k in 0..<vals.len:
       if counts[k] > bc: bc = counts[k]; best = vals[k]
     Scalar(best)
 
-proc buildNode(t: DecisionTree, X, y: Tensor, idx: seq[int], depth: int): Node =
-  let N = X.shape[0]
+proc fillLeaf(n: Node, y: Tensor, idx: seq[int], strideY: int, kind: TreeKind) =
+  n.leaf = true
+  n.value = leafValue(y, idx, strideY, kind)
+  n.left = nil
+  n.right = nil
+
+proc findClass(vals: seq[int], v: int): int =
+  for k, x in vals:
+    if x == v: return k
+  -1
+
+proc chooseSplit(t: DecisionTree, X, y: Tensor, idx: seq[int],
+                 strideY: int): tuple[ok: bool, feat: int, thr: float32,
+                                       left, right: seq[int]] =
   let D = X.shape[1]
-  let strideY = y.numel div N
   let px = X.basePtr
   let py = y.basePtr
-  if depth >= t.maxDepth or idx.len < t.minSamples:
-    return Node(leaf: true, value: leafValue(y, idx, strideY, t.kind))
+  result.ok = false
+  result.feat = -1
+  result.thr = 0
+  result.left = @[]
+  result.right = @[]
+
   var curImp: float64 = 0
+  var classVals: seq[int] = @[]
+  var classTot: seq[int] = @[]
+  var sumAll: float64 = 0
+  var sum2All: float64 = 0
   if t.kind == tkClassify:
-    var counts: seq[int] = @[]
-    var vals: seq[int] = @[]
     for i in idx:
       let v = int(py[i * strideY])
-      var found = false
-      for k in 0..<vals.len:
-        if vals[k] == v: inc counts[k]; found = true; break
-      if not found: vals.add(v); counts.add(1)
-    curImp = gini(counts, idx.len)
+      let k = classIndex(classVals, v)
+      if k == classTot.len: classTot.add(1)
+      else: inc classTot[k]
+    curImp = gini(classTot, idx.len)
   else:
-    var m: float64 = 0
-    for i in idx: m += float64(py[i * strideY])
-    m /= float64(idx.len)
     for i in idx:
-      let d = float64(py[i * strideY]) - m
-      curImp += d * d
-    curImp /= float64(idx.len)
+      let v = float64(py[i * strideY])
+      sumAll += v
+      sum2All += v * v
+    let m = sumAll / float64(idx.len)
+    curImp = sum2All / float64(idx.len) - m * m
   if curImp < 1e-12:
-    return Node(leaf: true, value: leafValue(y, idx, strideY, t.kind))
+    return
 
   var feats = newSeq[int](D)
   for j in 0..<D: feats[j] = j
@@ -92,91 +116,110 @@ proc buildNode(t: DecisionTree, X, y: Tensor, idx: seq[int], depth: int): Node =
   var bestGain = 1e-10
   var bestFeat = -1
   var bestThr: float32 = 0
-  var bestLeft: seq[int] = @[]
+  var bestPos = -1
+  var bestSorted: seq[int] = @[]
 
+  let nClass = classVals.len
   for feat in feats:
     let f = feat
     var sortedIdx = idx
     sort(sortedIdx, proc(a, b: int): int =
       cmp(px[a * D + f], px[b * D + f]))
-    var countsL: seq[int] = @[]
-    var valsL: seq[int] = @[]
+    var countsL = newSeq[int](nClass)
     var sumL: float64 = 0
     var sumL2: float64 = 0
-    var left: seq[int] = @[]
     for pos in 0..<sortedIdx.len - 1:
       let i = sortedIdx[pos]
-      left.add(i)
       if t.kind == tkClassify:
-        let v = int(py[i * strideY])
-        var found = false
-        for k in 0..<valsL.len:
-          if valsL[k] == v: inc countsL[k]; found = true; break
-        if not found: valsL.add(v); countsL.add(1)
+        let k = findClass(classVals, int(py[i * strideY]))
+        doAssert k >= 0
+        inc countsL[k]
       else:
         let v = float64(py[i * strideY])
         sumL += v
         sumL2 += v * v
       let nxt = sortedIdx[pos + 1]
       if px[i * D + f] == px[nxt * D + f]: continue
+      let nL = pos + 1
+      let nR = sortedIdx.len - nL
       var gain: float64
       if t.kind == tkClassify:
-        let gL = gini(countsL, left.len)
-        var countsR: seq[int] = @[]
-        var valsR: seq[int] = @[]
-        for q in pos + 1..<sortedIdx.len:
-          let v = int(py[sortedIdx[q] * strideY])
-          var found = false
-          for k in 0..<valsR.len:
-            if valsR[k] == v: inc countsR[k]; found = true; break
-          if not found: valsR.add(v); countsR.add(1)
-        let gR = gini(countsR, sortedIdx.len - left.len)
-        let nL = float64(left.len)
-        let nR = float64(sortedIdx.len - left.len)
-        let nT = nL + nR
-        gain = curImp - (nL / nT) * gL - (nR / nT) * gR
+        var countsR = newSeq[int](nClass)
+        for c in 0..<nClass: countsR[c] = classTot[c] - countsL[c]
+        let gL = gini(countsL, nL)
+        let gR = gini(countsR, nR)
+        let nLf = float64(nL)
+        let nRf = float64(nR)
+        let nT = nLf + nRf
+        gain = curImp - (nLf / nT) * gL - (nRf / nT) * gR
       else:
-        let nL = float64(left.len)
-        let nR = float64(sortedIdx.len - left.len)
-        let nT = nL + nR
-        let mL = sumL / nL
-        var sR: float64 = 0
-        var sR2: float64 = 0
-        for q in pos + 1..<sortedIdx.len:
-          let v = float64(py[sortedIdx[q] * strideY])
-          sR += v
-          sR2 += v * v
-        let mR = sR / nR
-        let vL = sumL2 / nL - mL * mL
-        let vR = sR2 / nR - mR * mR
-        gain = curImp - (nL / nT) * vL - (nR / nT) * vR
+        let nLf = float64(nL)
+        let nRf = float64(nR)
+        let nT = nLf + nRf
+        let sumR = sumAll - sumL
+        let sumR2 = sum2All - sumL2
+        let mL = sumL / nLf
+        let mR = sumR / nRf
+        let vL = sumL2 / nLf - mL * mL
+        let vR = sumR2 / nRf - mR * mR
+        gain = curImp - (nLf / nT) * vL - (nRf / nT) * vR
       if gain > bestGain:
         bestGain = gain
         bestFeat = f
         bestThr = px[i * D + f]
-        bestLeft = left
+        bestPos = pos
+        bestSorted = sortedIdx
 
-  if bestFeat < 0:
-    return Node(leaf: true, value: leafValue(y, idx, strideY, t.kind))
-  var right: seq[int] = @[]
-  var inLeft = newSeq[bool](N)
-  for i in bestLeft: inLeft[i] = true
-  for i in idx:
-    if not inLeft[i]: right.add(i)
-  result = Node(leaf: false, feat: bestFeat, thr: bestThr)
-  result.left = buildNode(t, X, y, bestLeft, depth + 1)
-  result.right = buildNode(t, X, y, right, depth + 1)
+  if bestFeat < 0 or bestPos < 0:
+    return
+  result.ok = true
+  result.feat = bestFeat
+  result.thr = bestThr
+  result.left = bestSorted[0 .. bestPos]
+  result.right = bestSorted[bestPos + 1 .. ^1]
+
+proc buildTree(t: DecisionTree, X, y: Tensor, idx: seq[int]): Node =
+  ## Explicit stack — depth bounded by `maxDepth` (≤ MaxTreeDepth).
+  let strideY = y.numel div X.shape[0]
+  result = Node()
+  var stack: seq[tuple[node: Node, idx: seq[int], depth: int]]
+  stack.add((result, idx, 0))
+  while stack.len > 0:
+    let job = stack.pop()
+    let n = job.node
+    let ix = job.idx
+    let depth = job.depth
+    if depth >= t.maxDepth or ix.len < t.minSamples:
+      fillLeaf(n, y, ix, strideY, t.kind)
+      continue
+    let split = chooseSplit(t, X, y, ix, strideY)
+    if not split.ok or split.left.len == 0 or split.right.len == 0:
+      fillLeaf(n, y, ix, strideY, t.kind)
+      continue
+    n.leaf = false
+    n.feat = split.feat
+    n.thr = split.thr
+    n.value = 0
+    n.left = Node()
+    n.right = Node()
+    # Process left first after right is pushed (DFS).
+    stack.add((n.right, split.right, depth + 1))
+    stack.add((n.left, split.left, depth + 1))
 
 proc fitDecisionTree*(X, y: Tensor, kind: TreeKind,
                       maxDepth = 8, minSamples = 2,
                       maxFeatures = 0, rng: Rng = nil): DecisionTree =
+  if maxDepth < 0 or maxDepth > MaxTreeDepth:
+    raise newException(ValueError, "maxDepth out of range 0.." & $MaxTreeDepth)
+  if minSamples < 1:
+    raise newException(ValueError, "minSamples must be >= 1")
   let N = X.shape[0]
   var idx = newSeq[int](N)
   for i in 0..<N: idx[i] = i
   result = DecisionTree(kind: kind, maxDepth: maxDepth,
                         minSamples: minSamples, maxFeatures: maxFeatures,
                         rng: (if not rng.isNil: rng else: globalRng()))
-  result.root = buildNode(result, X, y, idx, 0)
+  result.root = buildTree(result, X, y, idx)
 
 proc treePredictOne*(n: Node, x: ptr UncheckedArray[Scalar], D: int): float32 =
   discard D
@@ -237,10 +280,9 @@ proc predictForest*(rf: RandomForest, X: Tensor): Tensor =
       var counts: seq[int] = @[]
       for t in 0..<rf.trees.len:
         let v = int(perTree[t].basePtr[i])
-        var found = false
-        for k in 0..<vals.len:
-          if vals[k] == v: inc counts[k]; found = true; break
-        if not found: vals.add(v); counts.add(1)
+        let k = classIndex(vals, v)
+        if k == counts.len: counts.add(1)
+        else: inc counts[k]
       var best = 0
       var bc = -1
       for k in 0..<vals.len:

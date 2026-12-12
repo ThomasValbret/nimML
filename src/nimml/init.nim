@@ -1,5 +1,5 @@
 ## Façade NimML through T18 (tokenizer, quantization, safetensors).
-import nimml/core/[alloc, tensor, autograd, broadcast]
+import nimml/core/[alloc, tensor, autograd, broadcast, token_ids]
 import nimml/ops/[simd, elementwise, reduce, gemm, linalg, functional,
                   nn_layers, losses]
 import nimml/optim/[optimizer, schedulers]
@@ -12,7 +12,7 @@ import nimml/parallel/pool
 import nimml/nlp/tokenizer
 import nimml/backend/quantization
 import nimml/io/safetensors
-export alloc, tensor, autograd, broadcast, simd, elementwise, reduce,
+export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        gemm, linalg, functional, nn_layers, losses,
        optimizer, schedulers, rng, dataset, dataloader, transform,
        model, transformer_ops, attention, transformer, transformer_models,

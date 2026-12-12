@@ -33,21 +33,23 @@ static inline __m256 exp256_ps(__m256 x) {
   return _mm256_mul_ps(y, _mm256_castsi256_ps(e));
 }
 
+/* Cephes log on mantissa in [0.5,1). IEEE unbiased exp must be converted to
+   frexp convention (+1) after forcing the exponent field to 126; missing that
+   shift yields a systematic −ln2 error (the old “~1.6 on ln2” failure mode). */
 static inline __m256 log256_ps(__m256 x) {
   const __m256 one = _mm256_set1_ps(1.0f);
-  __m256 inv = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LE_OS);
+  __m256 invalid = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LE_OS);
   x = _mm256_max_ps(x, _mm256_set1_ps(1.17549435e-38f));
-  const __m256i emask = _mm256_set1_epi32(0x7f800000);
-  __m256i e = _mm256_srli_epi32(_mm256_and_si256(_mm256_castps_si256(x), emask), 23);
-  e = _mm256_sub_epi32(e, _mm256_set1_epi32(0x7f));
-  __m256 ef = _mm256_cvtepi32_ps(e);
-  x = _mm256_and_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(0x807fffff)));
-  x = _mm256_or_ps (x, _mm256_castsi256_ps(_mm256_set1_epi32(0x3f000000)));
-  __m256 mask = _mm256_cmp_ps(x, _mm256_set1_ps(0.707106781186547524f), _CMP_GT_OS);
-  __m256 t = _mm256_and_ps(x, mask);
+  __m256i emm0 = _mm256_srli_epi32(_mm256_castps_si256(x), 23);
+  x = _mm256_and_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(~0x7f800000)));
+  x = _mm256_or_ps(x, _mm256_castsi256_ps(_mm256_set1_epi32(0x3f000000)));
+  emm0 = _mm256_sub_epi32(emm0, _mm256_set1_epi32(0x7f));
+  __m256 e = _mm256_add_ps(_mm256_cvtepi32_ps(emm0), one);
+  __m256 mask = _mm256_cmp_ps(x, _mm256_set1_ps(0.707106781186547524f), _CMP_LT_OS);
+  __m256 tmp = _mm256_and_ps(x, mask);
   x = _mm256_sub_ps(x, one);
-  ef = _mm256_add_ps(ef, _mm256_and_ps(one, mask));
-  x = _mm256_add_ps(x, t);
+  e = _mm256_sub_ps(e, _mm256_and_ps(one, mask));
+  x = _mm256_add_ps(x, tmp);
   __m256 z = _mm256_mul_ps(x, x);
   __m256 y = _mm256_set1_ps(7.0376836292e-2f);
   y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(-1.1514610310e-1f));
@@ -56,14 +58,18 @@ static inline __m256 log256_ps(__m256 x) {
   y = _mm256_fmadd_ps(y, x, _mm256_set1_ps( 1.4249322787e-1f));
   y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(-1.6668057665e-1f));
   y = _mm256_fmadd_ps(y, x, _mm256_set1_ps( 2.0000714765e-1f));
-  y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(-2.4999993993e-1f));
+  y = _mm256_fmadd_ps(y, x, _mm256_set1_ps(-2.49999940419e-1f));
   y = _mm256_fmadd_ps(y, x, _mm256_set1_ps( 3.3333331174e-1f));
+  y = _mm256_mul_ps(y, x);
   y = _mm256_mul_ps(y, z);
-  y = _mm256_fmadd_ps(ef, _mm256_set1_ps(-2.12194440e-4f), y);
-  y = _mm256_add_ps(y, _mm256_mul_ps(z, _mm256_set1_ps(0.5f)));
-  y = _mm256_sub_ps(y, _mm256_mul_ps(ef, _mm256_set1_ps(0.693359375f)));
-  y = _mm256_add_ps(y, x);
-  return _mm256_or_ps(y, inv);
+  tmp = _mm256_mul_ps(e, _mm256_set1_ps(-2.12194440e-4f));
+  y = _mm256_add_ps(y, tmp);
+  tmp = _mm256_mul_ps(z, _mm256_set1_ps(0.5f));
+  y = _mm256_sub_ps(y, tmp);
+  tmp = _mm256_mul_ps(e, _mm256_set1_ps(0.693359375f));
+  x = _mm256_add_ps(x, y);
+  x = _mm256_add_ps(x, tmp);
+  return _mm256_or_ps(x, invalid);
 }
 
 static inline __m256 sigmoid256_ps(__m256 x) {
@@ -243,11 +249,17 @@ proc expPS*(d, a: P, n: int) =
   }""".}
 
 proc logPS*(d, a: P, n: int) =
-  ## logf libm : le log256 Cephes du plan source est numériquement faux
-  ## (erreur ~1.6 sur ln2). À requalifier / remplacer par une approx validée.
+  ## AVX2 Cephes log when available; scalar libm fallback (and for tails).
   {.emit: """{
+    #if defined(__AVX2__) && defined(__FMA__)
+    #include <immintrin.h>
+    #endif
     const float* pa=(const float*)`a`; float* pd=(float*)`d`;
     long long N=(long long)`n`, i=0;
+    #if defined(__AVX2__) && defined(__FMA__)
+    for(; i+8<=N; i+=8)
+      _mm256_storeu_ps(pd+i, log256_ps(_mm256_loadu_ps(pa+i)));
+    #endif
     for(; i<N; ++i) pd[i]=logf(pa[i]);
   }""".}
 
