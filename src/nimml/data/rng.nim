@@ -58,15 +58,27 @@ proc normal*(r: Rng): Scalar =
   r.hasSpareGauss = true
   z0
 
+proc nextBounded*(r: Rng, n: uint32): uint32 {.inline.} =
+  ## Uniforme sur [0, n) sans biais modulo (rejection sampling).
+  if n == 0: raise newException(ValueError, "nextBounded: n == 0")
+  if n == 1: return 0
+  # Lemire-style threshold: reject values in the incomplete residue class.
+  let threshold = (0'u32 - n) mod n
+  var x = nextU32(r)
+  while x < threshold:
+    x = nextU32(r)
+  x mod n
+
 # -------------------------------------------------------------- shuffle
 proc shuffle*(r: Rng, s: var seq[int]) =
   ## Fisher-Yates : mélange uniforme O(n).
   for i in countdown(s.len - 1, 1):
-    let j = int(nextU32(r) mod uint32(i + 1))
+    let j = int(nextBounded(r, uint32(i + 1)))
     swap(s[i], s[j])
 
 proc choice*(r: Rng, n: int): int {.inline.} =
-  int(nextU32(r) mod uint32(n))
+  if n <= 0: raise newException(ValueError, "choice: n must be positive")
+  int(nextBounded(r, uint32(n)))
 
 # -------------------------------------------------------------- global thread-local
 var seedOverride {.threadvar.}: uint64
