@@ -1,5 +1,5 @@
 ## Audit regression suite: scalar and SIMD; no timing-based success criteria.
-import std/[math,atomics,cpuinfo]
+import std/[math,atomics,cpuinfo,strutils]
 import nimml
 import nimml/nn/layers/initialization
 import nimml/nn/layers/linear as denseLayers
@@ -120,16 +120,49 @@ block poolLifecycle:
   doAssert rejected
   if countProcessors() > 1:
     rejected = false
+    var gotMsg = ""
     try:
       parallelForChunks(257,proc(a,b:int) {.gcsafe.} =
-        if a > 0: raise newException(ValueError,"worker error"))
-    except WorkerJobError: rejected = true
+        if a > 0: raise newException(ValueError,"worker error detail"))
+    except WorkerJobError as e:
+      rejected = true
+      gotMsg = e.msg
     doAssert rejected
+    doAssert gotMsg.contains("worker error detail"), gotMsg
   # The same pool remains usable after both failure paths.
   parallelForChunks(257,proc(a,b:int) {.gcsafe.} =
     parallelForChunks(b-a,proc(x,y:int) {.gcsafe.} =
       for i in x..<y: discard visits[a+i].fetchAdd(1)))
   for i in 0..<257: doAssert visits[i].load() == 20
   shutdownPool()
+
+block independentPools:
+  ## N2: two pools can run overlapping parallel work without sharing submitLock.
+  var aHits: array[128, Atomic[int]]
+  var bHits: array[128, Atomic[int]]
+  var aDone, bDone: Atomic[int]
+  let poolA = newThreadPool()
+  let poolB = newThreadPool()
+  type PoolJob = object
+    pool: pointer
+    hits: ptr array[128, Atomic[int]]
+    done: ptr Atomic[int]
+  proc runPool(job: PoolJob) {.thread.} =
+    let p = cast[ThreadPool](job.pool)
+    for _ in 0..<4:
+      parallelForChunks(p, 128, proc(t0, t1: int) {.gcsafe.} =
+        for i in t0..<t1: discard job.hits[i].fetchAdd(1))
+    discard job.done[].fetchAdd(1)
+  var ta, tb: Thread[PoolJob]
+  createThread(ta, runPool, PoolJob(pool: cast[pointer](poolA), hits: addr aHits, done: addr aDone))
+  createThread(tb, runPool, PoolJob(pool: cast[pointer](poolB), hits: addr bHits, done: addr bDone))
+  joinThread(ta)
+  joinThread(tb)
+  doAssert aDone.load() == 1 and bDone.load() == 1
+  for i in 0..<128:
+    doAssert aHits[i].load() == 4
+    doAssert bHits[i].load() == 4
+  shutdown(poolA)
+  shutdown(poolB)
 
 echo "audit regressions OK"

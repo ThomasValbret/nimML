@@ -1,140 +1,206 @@
-## Persistent pool. submitLock serializes submission, initialization and shutdown.
-## jobLock protects publication, generation, completion and failures.
+## Persistent thread pools.
+##
+## N1: worker failures report a truncated message to the submitter.
+## N2: each `ThreadPool` has its own submitLock / workers. Concurrent
+## callers that need overlapping parallel work must use distinct pools;
+## the process-wide default pool still serializes its own submitters.
+## Nested `parallelFor*` from inside a worker always runs serially.
 import std/[locks, cpuinfo]
 
-const MaxWorkers* = 63
+const
+  MaxWorkers* = 63
+  MaxWorkerMsg* = 512
+
 type
   JobFn* = proc(t0, t1: int) {.gcsafe, closure.}
   WorkerJobError* = object of CatchableError
+  ThreadPool* = ref object
+    submitLock, jobLock: Lock
+    workReady, jobDone: Cond
+    generation: uint64
+    pending, gN: int
+    initialized, stopping, workerFailed: bool
+    workerMsg: string
+    job: JobFn
+    ranges: array[MaxWorkers, tuple[a, b: int]]
+    workers: array[MaxWorkers, Thread[WorkerArg]]
+  WorkerArg = object
+    pool: pointer
+    id: int
 
-var
-  submitLock, jobLock: Lock
-  workReady, jobDone: Cond
-  generation: uint64
-  pending, gN: int
-  initialized, stopping, workerFailed: bool
-  job: JobFn
-  ranges: array[MaxWorkers, tuple[a,b:int]]
-  workers: array[MaxWorkers, Thread[int]]
 var inWorker {.threadvar.}: bool
+var
+  defaultPoolLock: Lock
+  defaultPoolInst: ThreadPool
+  defaultPoolReady: bool
 
-initLock(submitLock)
-initLock(jobLock)
-initCond(workReady)
-initCond(jobDone)
+initLock(defaultPoolLock)
 
-proc workerMain(id: int) {.thread.} =
+proc initPoolLocks(p: ThreadPool) =
+  initLock(p.submitLock)
+  initLock(p.jobLock)
+  initCond(p.workReady)
+  initCond(p.jobDone)
+
+proc newThreadPool*(): ThreadPool =
+  ## Independent pool for overlapping parallel work (N2).
+  result = ThreadPool()
+  initPoolLocks(result)
+
+proc captureMsg(dst: var string, msg: string) =
+  if msg.len == 0: return
+  if dst.len == 0:
+    dst = if msg.len <= MaxWorkerMsg: msg else: msg[0 ..< MaxWorkerMsg]
+  elif dst.len < MaxWorkerMsg:
+    let room = MaxWorkerMsg - dst.len
+    let piece = if msg.len + 2 <= room: "; " & msg
+                else: "; " & msg[0 ..< max(0, room - 2)]
+    dst.add(piece)
+
+proc workerMain(arg: WorkerArg) {.thread.} =
   inWorker = true
+  let p = cast[ThreadPool](arg.pool)
   var seen = 0'u64
   {.cast(gcsafe).}:
     while true:
-      acquire(jobLock)
-      while not stopping and seen == generation:
-        wait(workReady, jobLock)
-      if stopping:
-        release(jobLock)
+      acquire(p.jobLock)
+      while not p.stopping and seen == p.generation:
+        wait(p.workReady, p.jobLock)
+      if p.stopping:
+        release(p.jobLock)
         break
-      seen = generation
-      let fn = job
-      let (a,b) = ranges[id]
-      release(jobLock)
+      seen = p.generation
+      let fn = p.job
+      let (a, b) = p.ranges[arg.id]
+      release(p.jobLock)
       var failed = false
+      var localMsg = ""
       try:
-        if fn != nil and a < b: fn(a,b)
-      except Exception:
-        # Do not transfer exception objects across threads.
+        if fn != nil and a < b: fn(a, b)
+      except CatchableError as e:
+        # Copy the message before leaving this thread; do not move the exception.
         failed = true
+        localMsg = e.msg
       finally:
-        acquire(jobLock)
-        if failed: workerFailed = true
-        dec pending
-        if pending == 0: signal(jobDone)
-        release(jobLock)
+        acquire(p.jobLock)
+        if failed:
+          p.workerFailed = true
+          captureMsg(p.workerMsg, localMsg)
+        dec p.pending
+        if p.pending == 0: signal(p.jobDone)
+        release(p.jobLock)
 
-proc stopLocked() {.gcsafe.} =
+proc stopLocked(p: ThreadPool) {.gcsafe.} =
   ## Caller owns submitLock; no job is outstanding.
   {.cast(gcsafe).}:
-    acquire(jobLock)
-    stopping = true
-    broadcast(workReady)
-    release(jobLock)
-    for i in 0..<gN: joinThread(workers[i])
-    acquire(jobLock)
-    gN = 0
-    generation = 0
-    pending = 0
-    job = nil
-    initialized = false
-    stopping = false
-    workerFailed = false
-    release(jobLock)
+    acquire(p.jobLock)
+    p.stopping = true
+    broadcast(p.workReady)
+    release(p.jobLock)
+    for i in 0..<p.gN: joinThread(p.workers[i])
+    acquire(p.jobLock)
+    p.gN = 0
+    p.generation = 0
+    p.pending = 0
+    p.job = nil
+    p.initialized = false
+    p.stopping = false
+    p.workerFailed = false
+    p.workerMsg = ""
+    release(p.jobLock)
 
-proc ensureLocked() {.gcsafe.} =
+proc ensureLocked(p: ThreadPool) {.gcsafe.} =
   {.cast(gcsafe).}:
-    if initialized: return
-    let n = min(max(0,countProcessors()-1),MaxWorkers)
+    if p.initialized: return
+    let n = min(max(0, countProcessors() - 1), MaxWorkers)
     try:
       for i in 0..<n:
-        createThread(workers[i],workerMain,i)
-        inc gN
-      initialized = true
+        createThread(p.workers[i], workerMain, WorkerArg(pool: cast[pointer](p), id: i))
+        inc p.gN
+      p.initialized = true
     except Exception:
-      stopLocked()
+      stopLocked(p)
       raise
 
-proc parallelForChunks*(nTasks: int, fn: JobFn) {.gcsafe.} =
+proc parallelForChunks*(p: ThreadPool, nTasks: int, fn: JobFn) {.gcsafe.} =
   if nTasks <= 0 or fn == nil: return
   if inWorker:
-    fn(0,nTasks)
+    fn(0, nTasks)
     return
-  acquire(submitLock)
+  acquire(p.submitLock)
   try:
-    ensureLocked()
+    ensureLocked(p)
     {.cast(gcsafe).}:
-      let total = gN+1
-      # quotient/remainder partition avoids arithmetic overflow and empty gaps.
+      let total = p.gN + 1
       let q = nTasks div total
       let r = nTasks mod total
-      acquire(jobLock)
-      for i in 0..<gN:
-        let k = i+1
-        ranges[i] = (k*q+min(k,r),(k+1)*q+min(k+1,r))
-      pending = gN
-      workerFailed = false
-      job = fn
-      inc generation
-      broadcast(workReady)
-      release(jobLock)
+      acquire(p.jobLock)
+      for i in 0..<p.gN:
+        let k = i + 1
+        p.ranges[i] = (k * q + min(k, r), (k + 1) * q + min(k + 1, r))
+      p.pending = p.gN
+      p.workerFailed = false
+      p.workerMsg = ""
+      p.job = fn
+      inc p.generation
+      broadcast(p.workReady)
+      release(p.jobLock)
       inWorker = true
       var failed = false
+      var failMsg = ""
       try:
-        let n = q+min(1,r)
-        if n > 0: fn(0,n)
+        let n = q + min(1, r)
+        if n > 0: fn(0, n)
       finally:
         inWorker = false
-        acquire(jobLock)
-        while pending > 0: wait(jobDone,jobLock)
-        failed = workerFailed
-        job = nil
-        release(jobLock)
+        acquire(p.jobLock)
+        while p.pending > 0: wait(p.jobDone, p.jobLock)
+        failed = p.workerFailed
+        failMsg = p.workerMsg
+        p.job = nil
+        p.workerMsg = ""
+        release(p.jobLock)
       if failed:
-        raise newException(WorkerJobError,"parallel worker raised an exception")
+        let detail = if failMsg.len > 0: failMsg else: "(no message)"
+        raise newException(WorkerJobError, "parallel worker raised: " & detail)
   finally:
-    release(submitLock)
+    release(p.submitLock)
 
-proc parallelFor*(n: int, fn: JobFn) {.gcsafe.} =
+proc parallelFor*(p: ThreadPool, n: int, fn: JobFn) {.gcsafe.} =
   if n <= 0 or fn == nil: return
   if inWorker or n < 32768:
-    fn(0,n)
+    fn(0, n)
   else:
-    parallelForChunks(n,fn)
+    parallelForChunks(p, n, fn)
 
-proc shutdownPool*() {.gcsafe.} =
+proc shutdown*(p: ThreadPool) {.gcsafe.} =
   if inWorker:
-    raise newException(ValueError,"shutdownPool cannot run inside a pool job")
-  acquire(submitLock)
+    raise newException(ValueError, "shutdown cannot run inside a pool job")
+  acquire(p.submitLock)
   try:
     {.cast(gcsafe).}:
-      if initialized: stopLocked()
+      if p.initialized: stopLocked(p)
   finally:
-    release(submitLock)
+    release(p.submitLock)
+
+proc getDefaultPool*(): ThreadPool {.gcsafe.} =
+  ## Process-wide pool used by the parameter-free overloads.
+  {.cast(gcsafe).}:
+    acquire(defaultPoolLock)
+    try:
+      if not defaultPoolReady:
+        defaultPoolInst = newThreadPool()
+        defaultPoolReady = true
+      result = defaultPoolInst
+    finally:
+      release(defaultPoolLock)
+
+proc parallelForChunks*(nTasks: int, fn: JobFn) {.gcsafe.} =
+  parallelForChunks(getDefaultPool(), nTasks, fn)
+
+proc parallelFor*(n: int, fn: JobFn) {.gcsafe.} =
+  parallelFor(getDefaultPool(), n, fn)
+
+proc shutdownPool*() {.gcsafe.} =
+  ## Shut down the process-wide default pool (recreated lazily on next use).
+  shutdown(getDefaultPool())
