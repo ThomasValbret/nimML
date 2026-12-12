@@ -31,15 +31,17 @@ proc isTracked*(t: Tensor): bool {.inline.} =
   t != nil and t.requiresGrad
 
 proc addGrad*(t: Tensor, g: Tensor) =
-  doAssert t != nil and g != nil
+  if t == nil or g == nil or t.shape != g.shape:
+    raise newException(ValueError,"addGrad: incompatible gradient")
   if not t.requiresGrad: return
   let n = t.numel
   if n == 0: return
+  let gc = g.contiguous
   if t.grad == nil:
     t.grad = empty(t.shape)
-    copyMem(t.grad.basePtr, g.basePtr, n * sizeof(Scalar))
+    t.grad.copyInto(gc)
   else:
-    addPS(t.grad.basePtr, t.grad.basePtr, g.basePtr, n)
+    addPS(t.grad.basePtr, t.grad.basePtr, gc.basePtr, n)
 
 proc zeroGrad*(t: Tensor) =
   if t != nil: t.grad = nil
@@ -49,15 +51,11 @@ proc zeroGrad*(ts: openArray[Tensor]) =
 
 proc backward*(loss: Tensor, seed: Tensor = nil) =
   ## Rétropropagation depuis `loss`. `seed` = gradient initial (facultatif).
-  if seed != nil:
-    doAssert seed.shape == loss.shape, "backward: formes incompatibles"
-    if loss.grad == nil:
-      loss.grad = empty(loss.shape)
-      loss.grad.copyInto(seed)
-    else:
-      loss.grad.copyInto(seed)
-  elif loss.grad == nil:
-    loss.grad = ones(loss.shape)
+  if loss == nil or not loss.requiresGrad:
+    raise newException(ValueError,"backward: tensor is not tracked")
+  if seed != nil and seed.shape != loss.shape:
+    raise newException(ValueError,"backward: incompatible seed")
+  let initial = if seed == nil: ones(loss.shape) else: seed
 
   var order: seq[Tensor]
   var visited = initHashSet[pointer]()
@@ -69,6 +67,10 @@ proc backward*(loss: Tensor, seed: Tensor = nil) =
     for p in t.parents: dfs(p)
     order.add(t)
   dfs(loss)
+  # Fresh adjoints for every operation; only leaf gradients accumulate.
+  for t in order:
+    if t.backwardFn != nil: t.grad = nil
+  addGrad(loss,initial)
 
   for i in countdown(order.len - 1, 0):
     let t = order[i]

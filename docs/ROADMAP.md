@@ -52,3 +52,9 @@ Separate model architectures and hardware implementations structurally rather th
 ## Definition of done per change
 
 Source, tests (normal and adversarial), reproducible command, failure behavior, provenance and measured result. No mocks presented as functionality; no benchmark claims without run artifacts. New modules default to experimental until contract tests qualify.
+
+## Audit correction batch (2026-12-12)
+
+Implemented in the audit branch: serialized persistent pool with worker failure reporting; checked stride multiplication; broadcast fill rejection; fresh intermediate adjoints; coupled Adam decay; SGD decay ordering; convolution fan calculation; PCG dropout; split classic layer and sequence layer implementations into modules, with original import facades; transformer blocks/models moved to architecture subdirectory. Tests added for these fixes and simultaneous submit/shutdown. CI must qualify both profiles before merge.
+
+Still open: canonical Layer/Autograd bridge (manual parameter gradients remain), exhaustive tensor metadata and kernel boundary checks, ARM64 qualification, actual ISA dispatch, attention memory optimization, full model quantization and advanced LM features. This batch is deliberately not a claim that every audit recommendation has been completed.

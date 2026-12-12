@@ -1,0 +1,66 @@
+import ../../core/[alloc,tensor]
+import ../layer
+import ../transformer_ops
+
+type FfnKind* = enum ffRelu, ffGelu, ffSwiGlu, ffGeGlu
+type FeedForwardLayer* = ref object of Layer
+  d*, hidden*: int
+  kind*: FfnKind
+  up*, gate*, down*: SeqLinearLayer
+  savedUp,savedGate: Tensor
+
+proc feedForward*(d,hidden: int, kind = ffGelu): FeedForwardLayer =
+  trCheck(d > 0 and hidden > 0,"FFN dimensions")
+  result = FeedForwardLayer(name: "feedForward",training: true,d: d,hidden: hidden,kind: kind)
+  result.up = seqLinear(d,hidden,"up")
+  attach(result,result.up)
+  if kind in {ffSwiGlu,ffGeGlu}:
+    result.gate = seqLinear(d,hidden,"gate")
+    attach(result,result.gate)
+  result.down = seqLinear(hidden,d,"down")
+  attach(result,result.down)
+
+proc activationKind(l: FeedForwardLayer): SeqActKind =
+  case l.kind
+  of ffRelu: saRelu
+  of ffGelu,ffGeGlu: saGelu
+  of ffSwiGlu: saSilu
+
+method forward*(l: FeedForwardLayer,x: Tensor): Tensor =
+  seqShape(x,l.d)
+  l.up.training = l.training
+  l.down.training = l.training
+  let u = forward(l.up,x)
+  let z = empty(u.shape)
+  let ak = activationKind(l)
+  var g: Tensor = nil
+  if l.gate != nil:
+    l.gate.training = l.training
+    g = forward(l.gate,x)
+    for i in 0..<z.numel:
+      z.basePtr[i] = u.basePtr[i]*Scalar(actValue(ak,float64(g.basePtr[i])))
+  else:
+    for i in 0..<z.numel: z.basePtr[i] = Scalar(actValue(ak,float64(u.basePtr[i])))
+  l.savedUp = if l.training: u else: nil
+  l.savedGate = if l.training: g else: nil
+  result = forward(l.down,z)
+
+method backward*(l: FeedForwardLayer,gy: Tensor): Tensor =
+  trCheck(l.savedUp != nil,"FFN cache")
+  let dz = backward(l.down,gy)
+  let du = empty(dz.shape)
+  let ak = activationKind(l)
+  if l.gate == nil:
+    for i in 0..<dz.numel:
+      du.basePtr[i] = dz.basePtr[i]*Scalar(actDerivative(ak,float64(l.savedUp.basePtr[i])))
+    result = backward(l.up,du)
+  else:
+    let dg = empty(dz.shape)
+    for i in 0..<dz.numel:
+      let v = float64(l.savedGate.basePtr[i])
+      du.basePtr[i] = dz.basePtr[i]*Scalar(actValue(ak,v))
+      dg.basePtr[i] = dz.basePtr[i]*l.savedUp.basePtr[i]*Scalar(actDerivative(ak,v))
+    result = trAdd(backward(l.up,du),backward(l.gate,dg))
+  l.savedUp = nil
+  l.savedGate = nil
+

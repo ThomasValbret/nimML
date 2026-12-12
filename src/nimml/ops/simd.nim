@@ -380,7 +380,8 @@ proc adamPS*(p, g, m, v: ptr UncheckedArray[Scalar], n: int,
       const __m256 veps=_mm256_set1_ps(EPS);
       const __m256 vbc1=_mm256_set1_ps(BC1), vbc2=_mm256_set1_ps(BC2);
       for(; i+8<=N; i+=8){
-        const __m256 gr=_mm256_loadu_ps(gp+i);
+        __m256 gr=_mm256_loadu_ps(gp+i);
+         if(!DEC && WD != 0.0f) gr=_mm256_fmadd_ps(_mm256_set1_ps(WD),_mm256_loadu_ps(pp+i),gr);
         __m256 mm=_mm256_loadu_ps(mp+i);
         __m256 vv=_mm256_loadu_ps(vp+i);
         mm=_mm256_fmadd_ps(vb1, mm, _mm256_mul_ps(vnb1, gr));
@@ -397,7 +398,7 @@ proc adamPS*(p, g, m, v: ptr UncheckedArray[Scalar], n: int,
     }
     #endif
     for(; i<N; ++i){
-      const float gr=gp[i];
+      const float gr=gp[i]+((!DEC && WD != 0.0f) ? WD*pp[i] : 0.0f);
       const float mm=B1*mp[i] + (1.0f-B1)*gr;
       const float vv=B2*vp[i] + (1.0f-B2)*gr*gr;
       mp[i]=mm; vp[i]=vv;
