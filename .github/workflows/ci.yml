@@ -118,45 +118,7 @@ jobs:
       - name: Codes de sortie
         if: always()
         run: echo "job=test-pool-stress conclusion=${{ job.status }}"
-  test-macos:
-    # Qualification OS macOS (sous-ensemble). continue-on-error : runners macOS
-    # peuvent être indisponibles selon la config org — ne bloque pas la CI Linux.
-    runs-on: macos-latest
-    continue-on-error: true
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: '2.4.0'
-      - run: nim --version
-      - run: uname -m
-      - name: Publier ISA + couche OS
-        run: |
-          mkdir -p build
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_os_host tests/test_os_host.nim
-      - name: Codes de sortie
-        if: always()
-        run: echo "job=test-macos conclusion=${{ job.status }}"
-  test-windows:
-    # Qualification OS Windows (sous-ensemble). continue-on-error si runner indisponible.
-    runs-on: windows-latest
-    continue-on-error: true
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: '2.4.0'
-      - run: nim --version
-      - name: Publier ISA + couche OS
-        shell: bash
-        run: |
-          mkdir -p build
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa.exe tools/print_isa.nim
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_os_host.exe tests/test_os_host.nim
-      - name: Codes de sortie
-        if: always()
-        shell: bash
-        run: echo "job=test-windows conclusion=${{ job.status }}"
+  # Jobs macOS/Windows : runners non disponibles sur cette org
+  # (ex. macos-14-arm64-us-default non supporté). Modules OS présents
+  # (`backend/os/macos.nim`, `windows.nim`) + `tests/test_os_host.nim`
+  # pour qualification locale / CI future.
