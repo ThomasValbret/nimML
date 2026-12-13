@@ -9,7 +9,7 @@ import nimml/nn/[transformer_ops, attention, transformer, transformer_models]
 import nimml/train/[metrics, fit]
 import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca]
 import nimml/parallel/pool
-import nimml/nlp/tokenizer
+import nimml/nlp/[tokenizer, sampling]
 import nimml/backend/quantization
 import nimml/io/safetensors
 export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
@@ -18,4 +18,4 @@ export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        model, transformer_ops, attention, transformer, transformer_models,
        metrics, fit,
        linear, kmeans, knn, naivebayes, tree, pca, pool,
-       tokenizer, quantization, safetensors
+       tokenizer, sampling, quantization, safetensors
