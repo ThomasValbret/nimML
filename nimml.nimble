@@ -31,6 +31,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_lm_extensions tests/test_lm_extensions.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_api_train tests/test_api_train.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_ci_robustesse tests/test_ci_robustesse.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_cnn_kernels tests/test_cnn_kernels.nim"
 
 # M9: même compilation portable ; AVX2/FMA via TU isolée + dispatch runtime.
 # Exige un CPU AVX2/FMA (le job CI avx2 vérifie /proc/cpuinfo).
@@ -60,6 +61,7 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_lm_extensions tests/test_lm_extensions.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_api_train tests/test_api_train.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_ci_robustesse tests/test_ci_robustesse.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_cnn_kernels tests/test_cnn_kernels.nim"
 
 # M8r: ASan/UBSan sur un sous-ensemble (pool, prefetch, safetensors, hygiène).
 # gcc (pas clang) : la TU AVX2 s'appuie sur #pragma GCC target.
@@ -72,6 +74,8 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
        " -o:build/test_audit_regressions_asan tests/test_audit_regressions.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_mf_hygiene_asan tests/test_mf_hygiene.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_cnn_kernels_asan tests/test_cnn_kernels.nim"
 
 # M8r: bornes runtime (pas de -d:release ni -d:danger).
 task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
@@ -81,6 +85,8 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_audit_regressions_bounds tests/test_audit_regressions.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_mf_hygiene_bounds tests/test_mf_hygiene.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_cnn_kernels_bounds tests/test_cnn_kernels.nim"
 
 task testPoolStress, "Stress répété du pool de threads (M8r, alternative TSan)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm " &
@@ -102,6 +108,9 @@ task benchCpuSimd, "Reproducible CPU bench (runtime AVX2 dispatch, no whole-bina
 
 task benchAttention, "Banc attention dense vs online (ms, tok/s, RSS)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_attention tools/bench_attention.nim"
+
+task benchCnn, "Banc CNN (forward/backward/pas, images/s, RSS, allocs)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_cnn tools/bench_cnn.nim"
 
 task nimmlTest, "Compatibility alias for original nimblue task":
   testTask()
