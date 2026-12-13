@@ -1,9 +1,14 @@
-## Qualification: configure, callbacks, Metric, save/load, DiffMode dans fit.
+## Qualification: configure, callbacks, Metric, save/load, DiffMode, prepare, reprise.
 import std/[os, math]
 import nimml
 
 proc close(a, b: float32, tol = 1e-4'f32) =
   doAssert abs(a - b) <= tol + 1e-4'f32 * max(abs(a), abs(b)), $a & " != " & $b
+
+proc closeT(a, b: Tensor, tol = 1e-5'f32) =
+  doAssert a.shape == b.shape, $a.shape & " vs " & $b.shape
+  for i in 0..<a.numel:
+    close(a.basePtr[i], b.basePtr[i], tol)
 
 proc makeBinaryData(n: int, seed: int): (Tensor, Tensor) =
   setGlobalSeed(uint64(seed))
@@ -113,7 +118,7 @@ block anti_mix_configure:
   doAssert rejected
 
 block granular_access:
-  ## High-level configure still exposes low-level params/grads.
+  ## configure haut niveau laisse l'accès bas niveau params/grads.
   let m = sequential(dense(2, 3), dense(3, 1))
   configure(m, sgd(0.1'f32), lossMSE())
   let x = ones([4, 2])
@@ -125,5 +130,254 @@ block granular_access:
   doAssert m.grads.len == m.params.len
   doAssert m.grads[0].numel > 0
   step(getSetup(m).opt, m.params, m.grads)
+
+# ---- Correctifs audit v3 API train ----
+
+block e_api2_no_duplicate_early_stop:
+  ## kwargs earlyStopPatience n'ajoute pas un second EarlyStopping si déjà présent.
+  var X = zeros([16, 1])
+  var Y = zeros([16, 1])
+  for i in 0..<16:
+    X.basePtr[i] = Scalar(i)
+    Y.basePtr[i] = Scalar(1)
+  let ds = tensorDataset(X, Y)
+  let (tr, va) = trainTestSplit(ds, 0.25'f32, newRng(1))
+  let dlTr = dataLoader(tr, 4, shuffle = false, rng = newRng(2))
+  let dlVa = dataLoader(va, 4, shuffle = false)
+  let m = sequential(dense(1, 1, "fc"))
+  m.layers[0].params[0].fill(0.0)
+  m.layers[0].params[1].fill(1.0)
+  let opt = sgd(lr = 2.0'f32) # LR élevé → val se dégrade après la 1re époque
+  let cbs = @[Callback(earlyStopping(50, 0.0'f32))]
+  let hist = fit(m, dlTr, lossMSE(), opt, epochs = 4, valDl = dlVa,
+                 earlyStopPatience = 1, verbose = false, callbacks = cbs)
+  # Sans garde, patience kwargs=1 arrêterait à ~2 époques ; avec garde, patience=50.
+  doAssert hist.trainLoss.len == 4
+
+block e_api1_prepare_reuse_and_allocs:
+  ## prepareOptimizations : mêmes poids qu'avec prepare=false ; scratch réutilisé ;
+  ## moins d'allocations buffer pendant les trainStep (moments préchauffés).
+  setGlobalSeed(11)
+  let mA = sequential(dense(2, 4), activationLayer("relu"), dense(4, 1))
+  setGlobalSeed(11)
+  let mB = sequential(dense(2, 4), activationLayer("relu"), dense(4, 1))
+  let x = ones([8, 2])
+  for i in 0..<x.numel: x.basePtr[i] = Scalar(0.1 * float32(i + 1))
+  let y = ones([8, 1])
+  let optA = adam(lr = 0.01'f32)
+  let optB = adam(lr = 0.01'f32)
+  configure(mA, optA, lossMSE(), prepareOptimizations = false)
+  configure(mB, optB, lossMSE(), prepareOptimizations = true)
+  doAssert getSetup(mB).scratch.len == mB.params.len
+  for i, g in mB.grads:
+    doAssert g == getSetup(mB).scratch[i]
+  var scratchPtrs = newSeq[pointer](getSetup(mB).scratch.len)
+  for i, t in getSetup(mB).scratch:
+    if t != nil: scratchPtrs[i] = cast[pointer](t.buf)
+
+  resetBufferAllocCount()
+  for _ in 0..<5:
+    discard trainStep(mA, x, y, lossMSE(), optA, dmManual, 0.0'f32)
+  let allocsNoPrep = bufferAllocCount()
+
+  resetBufferAllocCount()
+  for _ in 0..<5:
+    discard trainStep(mB, x, y, lossMSE(), optB, dmManual, 0.0'f32)
+  let allocsPrep = bufferAllocCount()
+  doAssert allocsPrep < allocsNoPrep,
+    "prepare devrait allouer moins pendant trainStep: " & $allocsPrep &
+    " vs " & $allocsNoPrep
+
+  for i, t in getSetup(mB).scratch:
+    if t != nil:
+      doAssert cast[pointer](t.buf) == scratchPtrs[i], "scratch réalloué"
+      doAssert mB.grads[i] == t
+
+  for i in 0..<mA.params.len:
+    closeT(mA.params[i], mB.params[i], 1e-5'f32)
+
+block m_api2_fit_vs_configure:
+  let m = sequential(dense(2, 1), activationLayer("sigmoid"))
+  let opt = adam(lr = 0.01'f32)
+  configure(m, opt, lossBCE())
+  var rejected = false
+  try:
+    discard fit(m, dataLoader(tensorDataset(ones([4, 2]), ones([4, 1])), 2),
+                lossMSE(), sgd(0.1'f32), 1, verbose = false)
+  except ValueError:
+    rejected = true
+  doAssert rejected
+  # Même loss/opt que configure : accepté.
+  let dl = dataLoader(tensorDataset(ones([4, 2]), ones([4, 1])), 2, shuffle = false)
+  discard fit(m, dl, lossBCE(), opt, 1, verbose = false)
+
+block m_api1_reset_opt_on_restore:
+  var X = zeros([12, 1])
+  var Y = zeros([12, 1])
+  for i in 0..<12:
+    X.basePtr[i] = Scalar(i)
+    Y.basePtr[i] = Scalar(2)
+  let ds = tensorDataset(X, Y)
+  let (tr, va) = trainTestSplit(ds, 0.25'f32, newRng(3))
+  let dlTr = dataLoader(tr, 3, shuffle = false, rng = newRng(4))
+  let dlVa = dataLoader(va, 3, shuffle = false)
+  let m = sequential(dense(1, 1, "fc"))
+  m.layers[0].params[0].fill(0.0)
+  m.layers[0].params[1].fill(2.0)
+  let opt = adam(lr = 0.5'f32)
+  let cbs = @[Callback(earlyStopping(2, 0.0'f32, restoreBest = true,
+                                     resetOptOnRestore = true))]
+  discard fit(m, dlTr, lossMSE(), opt, epochs = 8, valDl = dlVa,
+              verbose = false, callbacks = cbs)
+  doAssert opt.t == 0
+  doAssert opt.stateM.len == 0
+  doAssert opt.stateV.len == 0
+
+block m_api1_snapshot_opt_on_restore:
+  var X = zeros([12, 1])
+  var Y = zeros([12, 1])
+  for i in 0..<12:
+    X.basePtr[i] = Scalar(i)
+    Y.basePtr[i] = Scalar(2)
+  let ds = tensorDataset(X, Y)
+  let (tr, va) = trainTestSplit(ds, 0.25'f32, newRng(7))
+  let dlTr = dataLoader(tr, 3, shuffle = false, rng = newRng(8))
+  let dlVa = dataLoader(va, 3, shuffle = false)
+  let m = sequential(dense(1, 1, "fc"))
+  m.layers[0].params[0].fill(0.0)
+  m.layers[0].params[1].fill(2.0)
+  let opt = adam(lr = 0.5'f32)
+  let cbs = @[Callback(earlyStopping(2, 0.0'f32, restoreBest = true,
+                                     resetOptOnRestore = false))]
+  discard fit(m, dlTr, lossMSE(), opt, epochs = 8, valDl = dlVa,
+              verbose = false, callbacks = cbs)
+  # État Adam restauré au meilleur — t > 0 et moments présents.
+  doAssert opt.t > 0
+  doAssert opt.stateM.len > 0
+
+block f3_stable_opt_keys:
+  ## Remplacer le tenseur paramètre ne laisse pas l'état indexé par pointeur.
+  let opt = adam(lr = 0.01'f32)
+  var p0 = ones([2, 2])
+  var g0 = ones([2, 2])
+  step(opt, [p0], [g0])
+  doAssert opt.stateM.hasKey(0)
+  let oldM = opt.stateM[0]
+  # Nouveau tenseur même forme / même index → réutilise la clé 0 (pas de fuite pointeur).
+  var p1 = zeros([2, 2])
+  var g1 = ones([2, 2])
+  step(opt, [p1], [g1])
+  doAssert opt.stateM.len == 1
+  doAssert opt.stateM[0] == oldM
+
+block m_api3_train_state_resume:
+  ## Reprise save/load ≡ entraînement continu (poids + opt + RNG + époque + sched).
+  proc runEpochs(m: Model, opt: Optimizer, sch: Scheduler, dl: DataLoader,
+                 epochStart, epochEnd: int) =
+    for epoch in epochStart..<epochEnd:
+      opt.lr = lrAt(sch, epoch)
+      sch.lastStep = epoch + 1
+      prepareEpoch(dl)
+      for k in 0..<dl.numBatches:
+        let (xb, yb) = makeBatch(dl, k)
+        discard trainStep(m, xb, yb, lossMSE(), opt, dmManual, 0.0'f32)
+
+  setGlobalSeed(99)
+  let mCont = sequential(dense(2, 3), dense(3, 1))
+  setGlobalSeed(99)
+  let mPart = sequential(dense(2, 3), dense(3, 1))
+  let x = ones([16, 2])
+  for i in 0..<x.numel: x.basePtr[i] = Scalar(sin(float64(i + 1)))
+  let y = ones([16, 1])
+  let ds = tensorDataset(x, y)
+  let dlCont = dataLoader(ds, 4, shuffle = false)
+  let dlPart = dataLoader(ds, 4, shuffle = false)
+  let optCont = adam(lr = 0.02'f32)
+  let optPart = adam(lr = 0.02'f32)
+  let schCont = stepLR(optCont, stepSize = 2, gamma = 0.5'f32)
+  let schPart = stepLR(optPart, stepSize = 2, gamma = 0.5'f32)
+  setGlobalSeed(77)
+  let rngMark = newRng(4242)
+  runEpochs(mCont, optCont, schCont, dlCont, 0, 6)
+  setGlobalSeed(77)
+  runEpochs(mPart, optPart, schPart, dlPart, 0, 3)
+  let dir = getTempDir() / "nimml_train_state"
+  createDir(dir)
+  let path = dir / "resume.safetensors"
+  saveTrainState(mPart, optPart, path, epoch = 3, sched = schPart, rng = rngMark)
+
+  let mLoad = sequential(dense(2, 3), dense(3, 1))
+  let optLoad = adam(lr = 0.02'f32)
+  let schLoad = stepLR(optLoad, stepSize = 2, gamma = 0.5'f32)
+  let rngLoad = newRng(0)
+  let ep = loadTrainState(mLoad, optLoad, path, sched = schLoad, rng = rngLoad)
+  doAssert ep == 3
+  doAssert optLoad.t == optPart.t
+  doAssert schLoad.lastStep == schPart.lastStep
+  doAssert rngLoad.st.state == rngMark.st.state
+  doAssert rngLoad.st.inc == rngMark.st.inc
+  let dlResume = dataLoader(ds, 4, shuffle = false)
+  runEpochs(mLoad, optLoad, schLoad, dlResume, 3, 6)
+  for i in 0..<mCont.params.len:
+    closeT(mCont.params[i], mLoad.params[i], 1e-5'f32)
+  doAssert optCont.t == optLoad.t
+  doAssert schCont.lastStep == schLoad.lastStep
+
+block f_api1_clear_configuration_loss:
+  let m = sequential(dense(2, 2))
+  configure(m, adam(), lossBCE())
+  doAssert getSetup(m).loss.kind == lBCE
+  clearConfiguration(m)
+  doAssert not isConfigured(m)
+  doAssert getSetup(m).loss.kind == lMSE # default(Loss)
+  doAssert getSetup(m).opt == nil
+  doAssert getSetup(m).scratch.len == 0
+
+block f_api2_checkpoint_nan_guard:
+  setGlobalSeed(1)
+  let m = sequential(dense(2, 2))
+  for p in m.params: p.randomNormalInPlace()
+  let dir = getTempDir() / "nimml_nan_ckpt"
+  createDir(dir)
+  let bestPath = dir / "model_best.safetensors"
+  if fileExists(bestPath): removeFile(bestPath)
+  let cb = checkpointCallback(dir, every = 0, saveBest = true)
+  var ctx = TrainContext(model: m, opt: nil, epoch: 0, epochs: 1,
+                         valLoss: NaN.float32, bestVal: Inf)
+  onTrainBegin(cb, ctx)
+  onEpochEnd(cb, ctx)
+  doAssert not fileExists(bestPath)
+  ctx.valLoss = Inf
+  onEpochEnd(cb, ctx)
+  doAssert not fileExists(bestPath)
+  ctx.valLoss = 0.5'f32
+  onEpochEnd(cb, ctx)
+  doAssert fileExists(bestPath)
+
+block grads_manual_vs_autograd:
+  ## Équivalence des gradients fit dmManual vs dmAutograd (même poids / batch).
+  setGlobalSeed(55)
+  let mMan = sequential(dense(3, 5), activationLayer("relu"), dense(5, 2))
+  setGlobalSeed(55)
+  let mAg = sequential(dense(3, 5), activationLayer("relu"), dense(5, 2))
+  let x = ones([6, 3])
+  for i in 0..<x.numel: x.basePtr[i] = Scalar(0.07 * float32(i + 3))
+  let y = ones([6, 2])
+  for i in 0..<y.numel: y.basePtr[i] = Scalar(float32((i mod 2)))
+  zeroModelGrads(mMan)
+  let predM = forward(mMan, x)
+  let lg = computeGrad(lossMSE(), predM, y)
+  discard backward(mMan, lg)
+  bindAutograd(mAg)
+  zeroModelGrads(mAg)
+  let predA = forward(mAg, x)
+  let lossT = computeLossTensor(lossMSE(), predA, y)
+  backward(lossT)
+  doAssert mMan.grads.len == mAg.grads.len
+  for i in 0..<mMan.grads.len:
+    if mMan.grads[i] == nil: continue
+    closeT(mMan.grads[i], mAg.grads[i], 1e-5'f32)
+    if mAg.params[i].grad != nil:
+      closeT(mMan.grads[i], mAg.params[i].grad, 1e-5'f32)
 
 echo "API train qualification: all tests passed"

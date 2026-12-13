@@ -1,4 +1,4 @@
-## Training callbacks (epoch / batch hooks) for the high-level fit loop.
+## Callbacks d'entraînement (hooks époque / batch) pour la boucle fit.
 import std/[os, strformat]
 import ../core/tensor
 import ../nn/model
@@ -19,7 +19,7 @@ type
     valAcc*: float32
     metricValues*: seq[(string, float32)]
     stopTraining*: bool
-    ## Snapshot of best params when a callback requests tracking.
+    ## Instantané des meilleurs poids quand un callback suit le meilleur val.
     bestParams*: seq[Tensor]
     bestVal*: float32
 
@@ -52,33 +52,45 @@ proc fireBatchBegin*(cbs: openArray[Callback], ctx: TrainContext) =
 proc fireBatchEnd*(cbs: openArray[Callback], ctx: TrainContext) =
   for cb in cbs: onBatchEnd(cb, ctx)
 
-# ------------------------------------------------- Early stopping
+# ------------------------------------------------- Arrêt anticipé
 type
   EarlyStopping* = ref object of Callback
     patience*: int
     minDelta*: float32
     wait: int
     restoreBest*: bool
+    ## Si vrai (défaut) : `resetState(opt)` après restore des meilleurs poids.
+    ## Si faux : restaure aussi l'instantané optimiseur pris au meilleur val.
+    resetOptOnRestore*: bool
+    bestOptSnap: OptStateSnap
+    haveBestOpt: bool
 
 proc earlyStopping*(patience: int, minDelta = 0.0'f32,
-                    restoreBest = true): EarlyStopping =
+                    restoreBest = true,
+                    resetOptOnRestore = true): EarlyStopping =
   doAssert patience > 0
-  EarlyStopping(patience: patience, minDelta: minDelta, restoreBest: restoreBest)
+  EarlyStopping(patience: patience, minDelta: minDelta,
+                restoreBest: restoreBest,
+                resetOptOnRestore: resetOptOnRestore)
 
 method onTrainBegin*(cb: EarlyStopping, ctx: TrainContext) =
   cb.wait = 0
+  cb.haveBestOpt = false
   ctx.bestVal = Inf
   ctx.bestParams = @[]
 
 method onEpochEnd*(cb: EarlyStopping, ctx: TrainContext) =
-  if ctx.valLoss != ctx.valLoss: return # NaN guard
-  # Only meaningful when validation ran (valLoss finite from evaluate).
+  if ctx.valLoss != ctx.valLoss: return # garde NaN
+  # Pertinent seulement si une validation a tourné (valLoss fini).
   if ctx.valLoss >= Inf: return
   if ctx.valLoss < ctx.bestVal - cb.minDelta:
     ctx.bestVal = ctx.valLoss
     cb.wait = 0
     if cb.restoreBest:
       ctx.bestParams = snapshotModelParams(ctx.model)
+      if not cb.resetOptOnRestore and ctx.opt != nil:
+        cb.bestOptSnap = snapshotState(ctx.opt)
+        cb.haveBestOpt = true
   else:
     inc cb.wait
     if cb.wait >= cb.patience:
@@ -87,8 +99,13 @@ method onEpochEnd*(cb: EarlyStopping, ctx: TrainContext) =
 method onTrainEnd*(cb: EarlyStopping, ctx: TrainContext) =
   if cb.restoreBest and ctx.bestParams.len > 0:
     restoreModelParams(ctx.model, ctx.bestParams)
+    if ctx.opt != nil:
+      if cb.resetOptOnRestore:
+        resetState(ctx.opt)
+      elif cb.haveBestOpt:
+        restoreState(ctx.opt, cb.bestOptSnap)
 
-# ------------------------------------------------- Logger
+# ------------------------------------------------- Journalisation
 type
   LogCallback* = ref object of Callback
     verbose*: bool
@@ -108,10 +125,10 @@ method onEpochEnd*(cb: LogCallback, ctx: TrainContext) =
       line &= &"  {n}={v:.4f}"
   echo line
 
-# ------------------------------------------------- Scheduler callback
+# ------------------------------------------------- Callback ordonnanceur
 type
   SchedulerCallback* = ref object of Callback
-    ## Applies `lrAt(sched, epoch)` at epoch begin (same contract as fit kwargs).
+    ## Applique `lrAt(sched, epoch)` en début d'époque (même contrat que les kwargs fit).
 
 proc schedulerCallback*(): SchedulerCallback = SchedulerCallback()
 
@@ -120,7 +137,7 @@ method onEpochBegin*(cb: SchedulerCallback, ctx: TrainContext) =
     ctx.opt.lr = lrAt(ctx.sched, ctx.epoch)
     ctx.sched.lastStep = ctx.epoch + 1
 
-# ------------------------------------------------- Checkpoint callback
+# ------------------------------------------------- Checkpoint
 type
   CheckpointCallback* = ref object of Callback
     dir*: string
@@ -144,6 +161,9 @@ method onEpochEnd*(cb: CheckpointCallback, ctx: TrainContext) =
   if cb.every > 0 and (ctx.epoch + 1) mod cb.every == 0:
     let path = cb.dir / &"{cb.prefix}_epoch{ctx.epoch}.safetensors"
     saveModel(ctx.model, path)
+  # Garde NaN / Inf — même filtre que EarlyStopping.
+  if ctx.valLoss != ctx.valLoss: return
+  if ctx.valLoss >= Inf: return
   if cb.saveBest and ctx.valLoss < cb.best:
     cb.best = ctx.valLoss
     let path = cb.dir / &"{cb.prefix}_best.safetensors"
