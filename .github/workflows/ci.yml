@@ -118,3 +118,7 @@ jobs:
       - name: Codes de sortie
         if: always()
         run: echo "job=test-pool-stress conclusion=${{ job.status }}"
+  # Jobs macOS/Windows : runners non disponibles sur cette org
+  # (ex. macos-14-arm64-us-default non supporté). Modules OS présents
+  # (`backend/os/macos.nim`, `windows.nim`) + `tests/test_os_host.nim`
+  # pour qualification locale / CI future.
