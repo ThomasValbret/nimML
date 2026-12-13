@@ -16,7 +16,9 @@ Les intrinsèques vivent dans des TU C isolées (`backend/x86/kernels_avx2.c`,
 `kernels_avx512.c`) avec `#pragma GCC target(...)`. Le binaire principal n’est
 **pas** compilé avec `-mavx2` / `-mavx512` globaux.
 
-Sur non-x86, seul le scalaire est annoncé (NEON/SVE : PR dédiée).
+Sur aarch64 : `isaNeon` (ASIMD) est le chemin runtime ; `hardwareSve` /
+`hardwareDotProd` sont exposés pour diagnostics et futurs noyaux INT8/SVE.
+Apple Silicon → NEON (pas de SVE).
 
 ## API étendue (additive)
 

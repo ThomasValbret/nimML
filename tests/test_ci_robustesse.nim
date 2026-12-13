@@ -184,7 +184,7 @@ block isaPublished:
   ## Publication ISA détectée (consommée aussi par la CI M8r).
   let isa = activeIsa()
   let name = cpuIsaName(isa)
-  doAssert name in ["scalar", "avx2+fma", "avx512+fma"]
+  doAssert name in ["scalar", "avx2+fma", "avx512+fma", "neon", "sve"]
   echo "nimml_isa=", name
   echo "nimml_ncpu=", countProcessors()
 

@@ -14,6 +14,9 @@ block detect_and_name:
   echo "activeIsa=", cpuIsaName(isa),
        " hardwareAvx2Fma=", hardwareAvx2Fma(),
        " hardwareAvx512Fma=", hardwareAvx512Fma(),
+       " neon=", hardwareNeon(),
+       " sve=", hardwareSve(),
+       " dotprod=", hardwareDotProd(),
        " vnni=", hardwareAvx512Vnni(),
        " bf16=", hardwareAvx512Bf16()
   let cache = detectCpuCacheInfo()
@@ -26,6 +29,11 @@ block detect_and_name:
       doAssert isa == isaAvx512Fma or defined(nimmlForceScalar) or defined(nimmlForceAvx2)
     elif hardwareAvx2Fma():
       doAssert isa == isaAvx2Fma or defined(nimmlForceScalar)
+    else:
+      doAssert isa == isaScalar
+  elif defined(arm64) or defined(aarch64):
+    if hardwareNeon():
+      doAssert isa == isaNeon or defined(nimmlForceScalar)
     else:
       doAssert isa == isaScalar
   else:
@@ -69,6 +77,10 @@ block scalar_simd_parity:
     parityKernels("AVX512", isaAvx512Fma)
   else:
     echo "skip AVX512 parity (no hardware)"
+  if hardwareNeon():
+    parityKernels("NEON", isaNeon)
+  else:
+    echo "skip NEON parity (no hardware)"
   forceIsaForTests(detectCpuIsa())
 
 proc gemmParity(label: string, isa: CpuIsa) =
@@ -88,6 +100,8 @@ block gemm_dispatch_parity:
     gemmParity("AVX2", isaAvx2Fma)
   if hardwareAvx512Fma():
     gemmParity("AVX512", isaAvx512Fma)
+  if hardwareNeon():
+    gemmParity("NEON", isaNeon)
   forceIsaForTests(detectCpuIsa())
 
 block portable_binary_note:

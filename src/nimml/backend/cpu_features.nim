@@ -1,11 +1,12 @@
-## Détection ISA à l'exécution (CPUID x86) — M9 + AVX-512.
-## Sur non-x86, seul le chemin scalaire est annoncé.
+## Détection ISA à l'exécution (CPUID x86 + getauxval aarch64).
 ## Commentaires et messages en français.
 
 type CpuIsa* = enum
   isaScalar
   isaAvx2Fma
   isaAvx512Fma
+  isaNeon
+  isaSve
 
 type CpuCacheInfo* = object
   ## Tailles de cache détectées (octets) ; 0 si inconnues.
@@ -50,15 +51,12 @@ proc xgetbv0(): uint64 =
     0'u64
 
 proc osSupportsYmm(): bool =
-  ## XCR0 : XMM (bit 1) + YMM (bit 2).
   (xgetbv0() and 0x6'u64) == 0x6'u64
 
 proc osSupportsZmm(): bool =
-  ## XCR0 : opmask (5) + ZMM_Hi256 (6) + Hi16_ZMM (7) + YMM/XMM.
   (xgetbv0() and 0xe6'u64) == 0xe6'u64
 
 proc hardwareAvx2Fma*: bool =
-  ## True si le CPU annonce AVX2 + FMA (bits CPUID) et OSXSAVE YMM.
   when defined(amd64) or defined(i386):
     let leaf1 = cpuidLeaf(1, 0)
     let leaf7 = cpuidLeaf(7, 0)
@@ -72,28 +70,25 @@ proc hardwareAvx2Fma*: bool =
     false
 
 proc hardwareAvx512Fma*: bool =
-  ## AVX-512F + DQ + BW + VL + FMA, avec état ZMM/opmask OS-enabled.
   when defined(amd64) or defined(i386):
     if not hardwareAvx2Fma(): return false
     let leaf1 = cpuidLeaf(1, 0)
     let leaf7 = cpuidLeaf(7, 0)
     let osxsave = (leaf1.ecx and (1'u32 shl 27)) != 0
     if not osxsave: return false
-    let f = (leaf7.ebx and (1'u32 shl 16)) != 0   # AVX512F
-    let dq = (leaf7.ebx and (1'u32 shl 17)) != 0  # AVX512DQ
-    let bw = (leaf7.ebx and (1'u32 shl 30)) != 0  # AVX512BW
-    let vl = (leaf7.ebx and (1'u32 shl 31)) != 0  # AVX512VL
+    let f = (leaf7.ebx and (1'u32 shl 16)) != 0
+    let dq = (leaf7.ebx and (1'u32 shl 17)) != 0
+    let bw = (leaf7.ebx and (1'u32 shl 30)) != 0
+    let vl = (leaf7.ebx and (1'u32 shl 31)) != 0
     if not (f and dq and bw and vl): return false
     osSupportsZmm()
   else:
     false
 
 proc hardwareAvx512Vnni*: bool =
-  ## VNNI (dot-product INT8) — utile pour QuantLinear (thème INT8).
   when defined(amd64) or defined(i386):
     if not hardwareAvx512Fma(): return false
     let leaf7 = cpuidLeaf(7, 0)
-    # ECX.AVX512_VNNI bit 11
     (leaf7.ecx and (1'u32 shl 11)) != 0
   else:
     false
@@ -102,13 +97,54 @@ proc hardwareAvx512Bf16*: bool =
   when defined(amd64) or defined(i386):
     if not hardwareAvx512Fma(): return false
     let leaf7 = cpuidLeaf(7, 1)
-    # EAX.AVX512_BF16 bit 5 (leaf 7, subleaf 1)
     (leaf7.eax and (1'u32 shl 5)) != 0
   else:
     false
 
+proc hardwareNeon*: bool =
+  ## ASIMD/NEON : toujours présent sur AArch64 (Apple Silicon inclus).
+  when defined(arm64) or defined(aarch64):
+    true
+  else:
+    false
+
+proc hardwareSve*: bool =
+  ## SVE via AT_HWCAP (Linux). Absent sur Apple Silicon actuel.
+  when defined(arm64) or defined(aarch64):
+    when defined(macosx):
+      false
+    else:
+      var hw: culong
+      {.emit: """
+        #include <sys/auxv.h>
+        #ifndef HWCAP_SVE
+        #define HWCAP_SVE (1 << 22)
+        #endif
+        `hw` = (unsigned long)getauxval(AT_HWCAP);
+      """.}
+      (hw and (1.culong shl 22)) != 0
+  else:
+    false
+
+proc hardwareDotProd*: bool =
+  ## ARM DotProd (INT8) — AT_HWCAP2 bit 4 sur Linux ; sur Apple : présent depuis M1.
+  when defined(arm64) or defined(aarch64):
+    when defined(macosx):
+      true
+    else:
+      var hw2: culong
+      {.emit: """
+        #include <sys/auxv.h>
+        #ifndef HWCAP2_ASIMDDP
+        #define HWCAP2_ASIMDDP (1 << 4)
+        #endif
+        `hw2` = (unsigned long)getauxval(AT_HWCAP2);
+      """.}
+      (hw2 and (1.culong shl 4)) != 0
+  else:
+    false
+
 proc detectCpuCacheInfo*: CpuCacheInfo =
-  ## Heuristique CPUID leaf 4 (Intel deterministic cache). 0 si indisponible.
   result = CpuCacheInfo()
   when defined(amd64) or defined(i386):
     for i in 0'u32 .. 8'u32:
@@ -124,6 +160,7 @@ proc detectCpuCacheInfo*: CpuCacheInfo =
       if cacheType == 1 and level == 1: result.l1Data = size
       elif level == 2: result.l2 = size
       elif level == 3: result.l3 = size
+  ## ARM : tailles via couche OS (thème Linux) ; 0 ici.
 
 proc detectCpuIsa*: CpuIsa =
   when defined(nimmlForceScalar):
@@ -134,13 +171,24 @@ proc detectCpuIsa*: CpuIsa =
     if hardwareAvx512Fma(): isaAvx512Fma
     elif hardwareAvx2Fma(): isaAvx2Fma
     else: isaScalar
+  elif defined(nimmlForceNeon):
+    if hardwareNeon(): isaNeon else: isaScalar
   else:
-    if hardwareAvx512Fma(): isaAvx512Fma
-    elif hardwareAvx2Fma(): isaAvx2Fma
-    else: isaScalar
+    when defined(amd64) or defined(i386):
+      if hardwareAvx512Fma(): isaAvx512Fma
+      elif hardwareAvx2Fma(): isaAvx2Fma
+      else: isaScalar
+    elif defined(arm64) or defined(aarch64):
+      ## SVE détecté pour diagnostics ; noyaux runtime = NEON (contrat stable).
+      ## isaSve réservé pour une future TU SVE dédiée.
+      if hardwareNeon(): isaNeon else: isaScalar
+    else:
+      isaScalar
 
 proc cpuIsaName*(isa: CpuIsa): string =
   case isa
   of isaScalar: "scalar"
   of isaAvx2Fma: "avx2+fma"
   of isaAvx512Fma: "avx512+fma"
+  of isaNeon: "neon"
+  of isaSve: "sve"
