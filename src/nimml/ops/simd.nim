@@ -305,6 +305,46 @@ proc reluPS*(d, a: P, n: int) =
     for(; i<N; ++i) pd[i]=nml_reluf(pa[i]);
   }""".}
 
+proc addBiasRowsPS*(y, bias: P, rows, cols: int) =
+  ## y[r*cols + j] += bias[j] for r in 0..<rows (SIMD).
+  {.emit: """{
+    #if defined(__AVX2__) && defined(__FMA__)
+    #include <immintrin.h>
+    #endif
+    float* py=(float*)`y`; const float* pb=(const float*)`bias`;
+    long long R=(long long)`rows`, C=(long long)`cols`;
+    for (long long r=0; r<R; ++r) {
+      float* row = py + r*C;
+      long long j=0;
+      #if defined(__AVX2__) && defined(__FMA__)
+      for (; j+8<=C; j+=8)
+        _mm256_storeu_ps(row+j,
+          _mm256_add_ps(_mm256_loadu_ps(row+j), _mm256_loadu_ps(pb+j)));
+      #endif
+      for (; j<C; ++j) row[j] += pb[j];
+    }
+  }""".}
+
+proc addBiasRowsGradPS*(gb, gy: P, rows, cols: int) =
+  ## gb[j] += sum_r gy[r*cols + j]
+  {.emit: """{
+    #if defined(__AVX2__) && defined(__FMA__)
+    #include <immintrin.h>
+    #endif
+    float* pgb=(float*)`gb`; const float* pgy=(const float*)`gy`;
+    long long R=(long long)`rows`, C=(long long)`cols`;
+    for (long long r=0; r<R; ++r) {
+      const float* row = pgy + r*C;
+      long long j=0;
+      #if defined(__AVX2__) && defined(__FMA__)
+      for (; j+8<=C; j+=8)
+        _mm256_storeu_ps(pgb+j,
+          _mm256_add_ps(_mm256_loadu_ps(pgb+j), _mm256_loadu_ps(row+j)));
+      #endif
+      for (; j<C; ++j) pgb[j] += row[j];
+    }
+  }""".}
+
 
 # ---------- SGD + momentum ----------
 proc sgdMomPS*(p, g, buf: ptr UncheckedArray[Scalar], n: int,
