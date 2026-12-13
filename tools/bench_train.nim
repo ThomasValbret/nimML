@@ -29,15 +29,19 @@ proc makeSeq(n, t, dIn, dOut: int, seed: uint64): (Tensor, Tensor) =
   Y.randomUniformInPlace(-0.5, 0.5)
   (X, Y)
 
-proc benchMlp(batch, dIn, hidden, dOut, warmup, reps: int):
+proc benchMlp(batch, dIn, hidden, dOut, warmup, reps: int; fused: bool):
     tuple[msStep, samplesPerSec: float64, allocs: int] =
   let (X, Y) = makeTabular(batch * 8, dIn, dOut, 0xBEEF'u64)
   let ds = tensorDataset(X, Y)
   let dl = dataLoader(ds, batch, shuffle = false, dropLast = true)
-  let m = sequential(
-    dense(dIn, hidden), activationLayer("relu"),
-    dense(hidden, hidden), activationLayer("relu"),
-    dense(hidden, dOut))
+  let m =
+    if fused:
+      mlp([dIn, hidden, hidden, dOut], daRelu, daNone)
+    else:
+      sequential(
+        dense(dIn, hidden), activationLayer("relu"),
+        dense(hidden, hidden), activationLayer("relu"),
+        dense(hidden, dOut))
   let loss = lossMSE()
   let opt = adam(lr = 1e-3'f32)
   configure(m, opt, loss, prepareOptimizations = true)
@@ -99,8 +103,10 @@ proc main() =
     else: "portable"
   echo &"nimML train bench profile={profile} isa={cpuIsaName(activeIsa())} nim={NimVersion} cpus={countProcessors()}"
   echo "name,ms_step_median,samples_per_sec,allocs_during_reps"
-  let mlp = benchMlp(64, 64, 128, 16, warmup = 5, reps = 21)
+  let mlp = benchMlp(64, 64, 128, 16, warmup = 5, reps = 21, fused = false)
   echo &"mlp_64x64-128-16,{mlp.msStep:.4f},{mlp.samplesPerSec:.1f},{mlp.allocs}"
+  let mlpF = benchMlp(64, 64, 128, 16, warmup = 5, reps = 21, fused = true)
+  echo &"mlp_fused_64x64-128-16,{mlpF.msStep:.4f},{mlpF.samplesPerSec:.1f},{mlpF.allocs}"
   for kind in ["rnn", "gru", "lstm"]:
     let r = benchRecurrent(kind, 32, 32, 32, 64, 8, warmup = 3, reps = 11)
     if r.msStep < 0:
