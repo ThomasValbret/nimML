@@ -51,7 +51,7 @@ Separate model architectures and hardware implementations structurally rather th
 
 ## Definition of done per change
 
-Source, tests (normal and adversarial), reproducible command, failure behavior, provenance and measured result. No mocks presented as functionality; no benchmark claims without run artifacts. New modules default to experimental until contract tests qualify.
+Source, tests (normal and adversarial), reproducible command, failure behavior, provenance and measured result. No mocks presented as functionality; no benchmark claims without run artifacts. Public training/API modules live in the core tree (`nn/`, `train/`, `io/`, …). The `experimental/` package is reserved for research ML methods and architectures (see `src/nimml/experimental/README.md`), not for parking unfinished general API.
 
 ## Audit correction batch (2026-12-12)
 

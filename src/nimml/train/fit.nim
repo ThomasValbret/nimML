@@ -1,73 +1,47 @@
-## Boucle d'entraînement. Vectorisé sur les batchs, manuel sur la rétroprop.
+## Boucle d'entraînement haut niveau.
+##
+## Contrat DiffMode:
+## - `dmManual` (défaut): `forward` → `computeGrad` → `Model.backward` →
+##   `Layer.grads` → `optimizer.step`. Aucune couche ne doit être `autogradBound`.
+## - `dmAutograd`: `bindAutograd` + `forward` (`applyLayer`) → `computeLossTensor`
+##   → `Tensor.backward` → grads sur `Layer.grads` / `param.grad` → `optimizer.step`.
+## Un seul mode par run; couches mixtes → `assertUniformDiffMode` / `configure` lèvent.
 import std/[math, times, monotimes, strformat, strutils]
 import ../core/[alloc, tensor, autograd]
-import ../ops/losses
 import ../optim/[optimizer, schedulers]
 import ../data/dataloader
 import ../nn/model
 import ./metrics
+import ./loss
+import ./configure
+import ./callbacks
+
+export loss
 
 type
-  LossKind* = enum
-    lMSE, lBCE, lBCElogits, lCCE, lFocal
-
-  Loss* = object
-    kind*: LossKind
-    gamma*: Scalar
-    alpha*: Scalar
-
   History* = object
     trainLoss*: seq[float32]
     valLoss*: seq[float32]
     valAcc*: seq[float32]
     wallSec*: seq[float32]
+    metricHistory*: seq[seq[(string, float32)]]
 
   EvalResult* = object
     loss*: float32
     acc*: float32
+    metrics*: seq[(string, float32)]
 
-# ------------------------------------------------- construction
-proc lossMSE*(): Loss = Loss(kind: lMSE)
-proc lossBCE*(): Loss = Loss(kind: lBCE)
-proc lossBCElogits*(): Loss = Loss(kind: lBCElogits)
-proc lossCCE*(): Loss = Loss(kind: lCCE)
-proc lossFocal*(gamma = 2.0'f32, alpha = 1.0'f32): Loss =
-  Loss(kind: lFocal, gamma: gamma, alpha: alpha)
+proc defaultMetrics(): seq[Metric] = @[Metric(metricAccuracy())]
 
-# ------------------------------------------------- forward/backward scalaires
-proc computeValue*(loss: Loss, pred, yb: Tensor): float32 =
-  var v: float32
-  noGrad:
-    case loss.kind
-    of lMSE: v = mseLoss(pred, yb).basePtr[0]
-    of lBCE: v = bceLoss(pred, yb).basePtr[0]
-    of lBCElogits: v = bceLogitsLoss(pred, yb).basePtr[0]
-    of lCCE:
-      let lab = extractLabels(yb, pred.shape[0])
-      v = cceLoss(pred, lab).basePtr[0]
-    of lFocal:
-      let lab = extractLabels(yb, pred.shape[0])
-      v = focalLoss(pred, lab, loss.gamma, loss.alpha).basePtr[0]
-  v
-
-proc computeGrad*(loss: Loss, pred, yb: Tensor): Tensor =
-  case loss.kind
-  of lMSE: mseGrad(pred, yb)
-  of lBCE: bceGrad(pred, yb)
-  of lBCElogits: bceLogitsGrad(pred, yb)
-  of lCCE:
-    let lab = extractLabels(yb, pred.shape[0])
-    cceGrad(pred, lab)
-  of lFocal:
-    let lab = extractLabels(yb, pred.shape[0])
-    focalGrad(pred, lab, loss.gamma, loss.alpha)
-
-# ------------------------------------------------- évaluation
-proc evaluate*(model: Model, dl: DataLoader, loss: Loss): EvalResult =
+proc evaluate*(model: Model, dl: DataLoader, loss: Loss,
+               metrics: openArray[Metric] = []): EvalResult =
   let wasTraining = model.isTraining
   eval(model)
-  var sumL, sumA: float64
+  var sumL: float64
   var seen = 0
+  var mets = @metrics
+  if mets.len == 0: mets = defaultMetrics()
+  resetAll(mets)
   try:
     for k in 0..<dl.numBatches:
       let (xb, yb) = makeBatch(dl, k)
@@ -76,15 +50,19 @@ proc evaluate*(model: Model, dl: DataLoader, loss: Loss): EvalResult =
         pred = forward(model, xb)
       let n = xb.shape[0]
       sumL += float64(computeValue(loss, pred, yb)) * float64(n)
-      sumA += float64(accuracy(pred, yb)) * float64(n)
+      for m in mets: update(m, pred, yb, n)
       seen += n
     if seen == 0: raise newException(ValueError, "evaluate: dataset vide")
     result.loss = float32(sumL / float64(seen))
-    result.acc = float32(sumA / float64(seen))
+    result.metrics = results(mets)
+    result.acc = 0.0'f32
+    for (n, v) in result.metrics:
+      if n == "accuracy":
+        result.acc = v
+        break
   finally:
     if wasTraining: train(model)
 
-# ------------------------------------------------- prédiction
 proc predict*(model: Model, x: Tensor): Tensor =
   let prev = model.isTraining
   eval(model)
@@ -94,18 +72,49 @@ proc predict*(model: Model, x: Tensor): Tensor =
   finally:
     if prev: train(model)
 
-proc snapshotParams(model: Model): seq[Tensor] =
-  result = newSeq[Tensor](model.params.len)
-  for i, p in model.params:
-    result[i] = empty(p.shape)
-    result[i].copyInto(p)
+proc trainStep(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
+               mode: DiffMode, clipMax: Scalar): float32 =
+  assertUniformDiffMode(model)
+  zeroModelGrads(model)
+  case mode
+  of dmManual:
+    if model.hasAutogradBound:
+      raise newException(ValueError,
+        "fit(dmManual): model has autograd-bound layers")
+    let pred = forward(model, xb)
+    result = computeValue(loss, pred, yb)
+    let lg = computeGrad(loss, pred, yb)
+    discard backward(model, lg)
+    if clipMax > 0.0'f32:
+      discard clipGradNorm(model.params, model.grads, clipMax)
+    step(opt, model.params, model.grads)
+  of dmAutograd:
+    if not model.hasAutogradBound:
+      bindAutograd(model)
+    let pred = forward(model, xb)
+    let lossT = computeLossTensor(loss, pred, yb)
+    result = lossT.basePtr[0]
+    backward(lossT)
+    if clipMax > 0.0'f32:
+      discard clipGradNorm(model.params, model.grads, clipMax)
+    step(opt, model.params, model.grads)
 
-proc restoreParams(model: Model, snap: openArray[Tensor]) =
-  doAssert snap.len == model.params.len
-  for i, p in model.params:
-    p.copyInto(snap[i])
+proc ensureCallbacks(cbs: var seq[Callback], valDl: DataLoader,
+                     earlyStopPatience: int, earlyStopMinDelta: float32,
+                     sched: Scheduler, verbose: bool) =
+  if earlyStopPatience > 0 and not valDl.isNil:
+    cbs.add(Callback(earlyStopping(earlyStopPatience, earlyStopMinDelta)))
+  if sched != nil:
+    var hasSched = false
+    for c in cbs:
+      if c of SchedulerCallback: hasSched = true
+    if not hasSched: cbs.add(Callback(schedulerCallback()))
+  if verbose:
+    var hasLog = false
+    for c in cbs:
+      if c of LogCallback: hasLog = true
+    if not hasLog: cbs.add(Callback(logCallback(true)))
 
-# ------------------------------------------------- fit
 proc fit*(model: Model,
           trainDl: DataLoader,
           loss: Loss,
@@ -116,82 +125,116 @@ proc fit*(model: Model,
           clipMax: Scalar = 0.0'f32,
           earlyStopPatience: int = 0,
           earlyStopMinDelta: float32 = 0.0'f32,
-          verbose: bool = true): History =
+          verbose: bool = true,
+          callbacks: seq[Callback] = @[],
+          metrics: seq[Metric] = @[],
+          diffMode = dmManual): History =
+  ## High-level training. Prefer `configure` then `fit(model, dl, epochs)`;
+  ## this overload keeps explicit loss/opt for existing callers.
   doAssert epochs >= 1
+  doAssert opt != nil
+  assertUniformDiffMode(model)
+
+  var mode = diffMode
+  let s = getSetup(model)
+  if s != nil and s.configured:
+    mode = s.diffMode
+
+  if mode == dmAutograd:
+    bindAutograd(model)
+  elif model.hasAutogradBound:
+    raise newException(ValueError,
+      "fit(dmManual): unbindAutograd(model) or configure(..., dmAutograd)")
+
+  var cbs = callbacks
+  ensureCallbacks(cbs, valDl, earlyStopPatience, earlyStopMinDelta, sched, verbose)
+
+  var mets = metrics
+  if mets.len == 0 and s != nil and s.configured and s.metrics.len > 0:
+    mets = s.metrics
+  if mets.len == 0: mets = defaultMetrics()
+
   train(model)
   result.trainLoss = newSeq[float32](epochs)
   if not valDl.isNil:
     result.valLoss = newSeq[float32](epochs)
     result.valAcc = newSeq[float32](epochs)
   result.wallSec = newSeq[float32](epochs)
+  result.metricHistory = newSeq[seq[(string, float32)]](epochs)
 
-  var bestVal: float32 = Inf
-  var patience = 0
+  var ctx = TrainContext(
+    model: model, opt: opt, sched: sched,
+    epochs: epochs, bestVal: Inf, valLoss: Inf)
+
+  fireTrainBegin(cbs, ctx)
+
   var completed = 0
-  var bestParams: seq[Tensor] = @[]
-  let trackBest = earlyStopPatience > 0 and not valDl.isNil
-
   for epoch in 0..<epochs:
-    # M2: apply schedule for this epoch *before* batches (warmup epoch 0 = lrAt(0)).
-    if not sched.isNil:
-      opt.lr = lrAt(sched, epoch)
-      sched.lastStep = epoch + 1
+    ctx.epoch = epoch
+    ctx.stopTraining = false
+    fireEpochBegin(cbs, ctx)
 
     let t0 = getMonoTime()
-
     prepareEpoch(trainDl)
 
     var sumLoss: float64 = 0
     var seen = 0
+    ctx.batches = trainDl.numBatches
     for k in 0..<trainDl.numBatches:
+      ctx.batch = k
+      fireBatchBegin(cbs, ctx)
       let (xb, yb) = makeBatch(trainDl, k)
-      zeroModelGrads(model)
-      let pred = forward(model, xb)
+      let batchLoss = trainStep(model, xb, yb, loss, opt, mode, clipMax)
       let n = xb.shape[0]
-      sumLoss += float64(computeValue(loss, pred, yb)) * float64(n)
+      sumLoss += float64(batchLoss) * float64(n)
       seen += n
-      let lg = computeGrad(loss, pred, yb)
-      discard backward(model, lg)
-      if clipMax > 0.0'f32:
-        discard clipGradNorm(model.params, model.grads, clipMax)
-      step(opt, model.params, model.grads)
+      fireBatchEnd(cbs, ctx)
 
     if seen == 0: raise newException(ValueError, "fit: dataset vide")
     result.trainLoss[epoch] = float32(sumLoss / float64(seen))
     result.wallSec[epoch] = float32((getMonoTime() - t0).inNanoseconds) / 1e9
     completed = epoch + 1
+    ctx.trainLoss = result.trainLoss[epoch]
 
     if not valDl.isNil:
-      let ev = evaluate(model, valDl, loss)
+      let ev = evaluate(model, valDl, loss, mets)
       result.valLoss[epoch] = ev.loss
       result.valAcc[epoch] = ev.acc
-      if verbose:
-        echo &"epoch {epoch:3d}  train={result.trainLoss[epoch]:.4f}  " &
-             &"val={ev.loss:.4f}  acc={ev.acc:.4f}  lr={opt.lr:.5f}  " &
-             &"({result.wallSec[epoch]*1000:.0f} ms)"
-      if trackBest:
-        if ev.loss < bestVal - earlyStopMinDelta:
-          bestVal = ev.loss
-          patience = 0
-          bestParams = snapshotParams(model)
-        else:
-          inc patience
-          if patience >= earlyStopPatience:
-            if verbose: echo &"→ early stop à l'époque {epoch}"
-            result.trainLoss.setLen(completed)
-            result.valLoss.setLen(completed)
-            result.valAcc.setLen(completed)
-            result.wallSec.setLen(completed)
-            break
-    elif verbose:
-      echo &"epoch {epoch:3d}  train={result.trainLoss[epoch]:.4f}  " &
-           &"lr={opt.lr:.5f}  ({result.wallSec[epoch]*1000:.0f} ms)"
+      result.metricHistory[epoch] = ev.metrics
+      ctx.valLoss = ev.loss
+      ctx.valAcc = ev.acc
+      ctx.metricValues = ev.metrics
+    else:
+      ctx.valLoss = Inf
+      ctx.valAcc = 0
+      ctx.metricValues = @[]
 
-  # M1: restore best validation weights whenever early-stop tracking was enabled.
-  if trackBest and bestParams.len > 0:
-    restoreParams(model, bestParams)
+    fireEpochEnd(cbs, ctx)
+    if ctx.stopTraining:
+      result.trainLoss.setLen(completed)
+      if not valDl.isNil:
+        result.valLoss.setLen(completed)
+        result.valAcc.setLen(completed)
+      result.wallSec.setLen(completed)
+      result.metricHistory.setLen(completed)
+      break
 
-# ------------------------------------------------- visualization légère
+  fireTrainEnd(cbs, ctx)
+
+proc fit*(model: Model, trainDl: DataLoader, epochs: int,
+          valDl: DataLoader = nil,
+          sched: Scheduler = nil,
+          clipMax: Scalar = 0.0'f32,
+          earlyStopPatience: int = 0,
+          earlyStopMinDelta: float32 = 0.0'f32,
+          verbose: bool = true,
+          callbacks: seq[Callback] = @[]): History =
+  ## Uses optimizer/loss/metrics/diffMode from `configure`.
+  let s = requireSetup(model)
+  fit(model, trainDl, s.loss, s.opt, epochs, valDl, sched, clipMax,
+      earlyStopPatience, earlyStopMinDelta, verbose, callbacks, s.metrics,
+      s.diffMode)
+
 proc plotHistory*(h: History) =
   for i, v in h.trainLoss:
     let bar = int(min(60.0, float64(v) * 100.0))
