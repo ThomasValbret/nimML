@@ -16,11 +16,13 @@ type TransformerConfig* = object
   rope*: RopeConfig              ## Config RoPE complète (NTK / YaRN / …).
   window*: int
   slopes*: seq[float64]
+  gradientCheckpoint*: bool      ## Recalcule le forward en backward (P7).
 
 proc transformerConfig*(d,heads,hidden: int, causal = false): TransformerConfig =
   TransformerConfig(d: d,heads: heads,kvHeads: heads,hidden: hidden,
     causal: causal,preNorm: true,norm: snLayer,ffn: ffGelu,
-    dropout: 0.0,eps: 1e-5,ropeBase: 0.0,rope: ropeDisabled(),window: 0)
+    dropout: 0.0,eps: 1e-5,ropeBase: 0.0,rope: ropeDisabled(),window: 0,
+    gradientCheckpoint: false)
 
 proc effectiveRope(cfg: TransformerConfig): RopeConfig =
   if cfg.rope.base != 0.0: return cfg.rope
@@ -34,6 +36,9 @@ type TransformerBlockLayer* = ref object of Layer
   ff*: FeedForwardLayer
   drop1*,drop2*: SeqDropLayer
   live: bool
+  checkpointed: bool
+  ckptX: Tensor
+  ckptLens: seq[int]
 
 proc transformerBlock*(cfg: TransformerConfig): TransformerBlockLayer =
   result = TransformerBlockLayer(name: "transformerBlock",training: true,cfg: cfg)
@@ -53,24 +58,57 @@ proc sync(l: TransformerBlockLayer) =
              Layer(l.ff),Layer(l.drop1),Layer(l.drop2)]:
     ch.training = l.training
 
-proc forwardMasked*(l: TransformerBlockLayer,x: Tensor,lengths: seq[int]): Tensor =
-  seqShape(x,l.cfg.d)
+proc blockForwardBody(l: TransformerBlockLayer; x: Tensor;
+                      lengths: seq[int]): Tensor =
+  ## Corps forward (pre/post-norm) sans gérer `live` / checkpoint.
   sync(l)
   if l.cfg.preNorm:
-    let a = forward(l.norm1,x)
-    let z = trAdd(x,forward(l.drop1,l.attn.forwardMasked(a,lengths)))
-    let h = forward(l.norm2,z)
-    result = trAdd(z,forward(l.drop2,forward(l.ff,h)))
+    let a = forward(l.norm1, x)
+    let z = trAdd(x, forward(l.drop1, l.attn.forwardMasked(a, lengths)))
+    let h = forward(l.norm2, z)
+    result = trAdd(z, forward(l.drop2, forward(l.ff, h)))
   else:
-    let z = forward(l.norm1,trAdd(x,forward(l.drop1,l.attn.forwardMasked(x,lengths))))
-    result = forward(l.norm2,trAdd(z,forward(l.drop2,forward(l.ff,z))))
-  l.live = l.training
+    let z = forward(l.norm1, trAdd(x, forward(l.drop1,
+                    l.attn.forwardMasked(x, lengths))))
+    result = forward(l.norm2, trAdd(z, forward(l.drop2, forward(l.ff, z))))
+
+proc transformerBlockRetainedBytes*(bsz, t, d, kvHeads, dh: int): int =
+  ## Estimation des activations attention Q/K/V retenues sans checkpoint.
+  attentionTrainingCacheBytes(bsz, t, t, d, kvHeads, dh)
+
+proc forwardMasked*(l: TransformerBlockLayer,x: Tensor,lengths: seq[int]): Tensor =
+  seqShape(x,l.cfg.d)
+  if l.training and l.cfg.gradientCheckpoint:
+    ## Garde seulement l'entrée ; forward « froid » (pas de caches enfants).
+    ## Exact si dropout=0 (défaut) ; avec dropout>0 le masque est retiré au recompute.
+    l.ckptX = trCopy(x)
+    l.ckptLens = lengths
+    let wantTrain = l.training
+    l.training = false
+    result = blockForwardBody(l, x, lengths)
+    l.training = wantTrain
+    sync(l)
+    l.live = true
+    l.checkpointed = true
+  else:
+    result = blockForwardBody(l, x, lengths)
+    l.live = l.training
+    l.checkpointed = false
+    l.ckptX = nil
+    l.ckptLens = @[]
 
 method forward*(l: TransformerBlockLayer,x: Tensor): Tensor =
   l.forwardMasked(x,@[])
 
 method backward*(l: TransformerBlockLayer,gy: Tensor): Tensor =
   trCheck(l.live,"transformer backward without training forward")
+  if l.checkpointed:
+    trCheck(l.ckptX != nil, "checkpoint sans entrée")
+    ## Recompute pour reconstruire les caches d'entraînement.
+    discard blockForwardBody(l, l.ckptX, l.ckptLens)
+    l.checkpointed = false
+    l.ckptX = nil
+    l.ckptLens = @[]
   if l.cfg.preNorm:
     let dz = trAdd(gy,backward(l.norm2,backward(l.ff,backward(l.drop2,gy))))
     result = trAdd(dz,backward(l.norm1,backward(l.attn,backward(l.drop1,dz))))
