@@ -46,15 +46,20 @@ proc evaluate*(model: Model, dl: DataLoader, loss: Loss,
   if mets.len == 0: mets = defaultMetrics()
   resetAll(mets)
   try:
-    for k in 0..<dl.numBatches:
-      let (xb, yb) = makeBatch(dl, k)
-      var pred: Tensor
-      noGrad:
-        pred = forward(model, xb)
-      let n = xb.shape[0]
-      sumL += float64(computeValue(loss, pred, yb)) * float64(n)
-      for m in mets: update(m, pred, yb, n)
-      seen += n
+    if dl.prefetchDepth > 0:
+      startPrefetch(dl)
+    try:
+      for k in 0..<dl.numBatches:
+        let (xb, yb) = takeBatch(dl, k)
+        var pred: Tensor
+        noGrad:
+          pred = forward(model, xb)
+        let n = xb.shape[0]
+        sumL += float64(computeValue(loss, pred, yb)) * float64(n)
+        for m in mets: update(m, pred, yb, n)
+        seen += n
+    finally:
+      stopPrefetch(dl)
     if seen == 0: raise newException(ValueError, "evaluate: jeu de données vide")
     result.loss = float32(sumL / float64(seen))
     result.metrics = results(mets)
@@ -202,15 +207,18 @@ proc fit*(model: Model,
     var sumLoss: float64 = 0
     var seen = 0
     ctx.batches = trainDl.numBatches
-    for k in 0..<trainDl.numBatches:
-      ctx.batch = k
-      fireBatchBegin(cbs, ctx)
-      let (xb, yb) = makeBatch(trainDl, k)
-      let batchLoss = trainStep(model, xb, yb, loss, opt, mode, clipMax)
-      let n = xb.shape[0]
-      sumLoss += float64(batchLoss) * float64(n)
-      seen += n
-      fireBatchEnd(cbs, ctx)
+    try:
+      for k in 0..<trainDl.numBatches:
+        ctx.batch = k
+        fireBatchBegin(cbs, ctx)
+        let (xb, yb) = takeBatch(trainDl, k)
+        let batchLoss = trainStep(model, xb, yb, loss, opt, mode, clipMax)
+        let n = xb.shape[0]
+        sumLoss += float64(batchLoss) * float64(n)
+        seen += n
+        fireBatchEnd(cbs, ctx)
+    finally:
+      stopPrefetch(trainDl)
 
     if seen == 0: raise newException(ValueError, "fit: jeu de données vide")
     result.trainLoss[epoch] = float32(sumLoss / float64(seen))

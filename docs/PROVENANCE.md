@@ -49,4 +49,4 @@ Autograd (define-by-run), broadcast, nn_layers (Dense/Conv2D/MaxPool/Flatten/Dro
 
 ## Lot T17–T18
 
-`nlp/tokenizer` (byte BPE entraînable + WordPiece vocab externe), `backend/quantization` (QuantLinear INT8/INT4 per-canal, eval only, stockage), `io/safetensors` (sous-ensemble F32 local de confiance, `layerWeights` / `restoreLanguageWeights`). Preuve : `nimml/tests/test_transformer_io.nim` via `nimble nimmlTest`. Hors scope : prétraitement GPT/BERT complet, QAT / SIMD entier, BF16/F16 / sharding / HF name mapping, mmap.
+`nlp/tokenizer` (byte BPE entraînable + WordPiece vocab externe), `backend/quantization` (QuantLinear INT8/INT4 per-canal, eval only, stockage), `io/safetensors` (sous-ensemble local de confiance F32/F16/BF16→F32, bornes hostiles, `layerWeights` / `restoreLanguageWeights`). Preuve : `tests/test_transformer_io.nim` + `tests/test_ci_robustesse.nim` via `nimble test`. Hors scope : prétraitement GPT/BERT complet, QAT / SIMD entier, sharding / HF name mapping, mmap.

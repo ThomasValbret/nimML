@@ -1,11 +1,14 @@
-## Persistent thread pools.
+## Pools de threads persistants.
 ##
-## N1: worker failures report a truncated message to the submitter.
-## N2: each `ThreadPool` has its own submitLock / workers. Concurrent
-## callers that need overlapping parallel work must use distinct pools;
-## the process-wide default pool still serializes its own submitters.
-## Nested `parallelFor*` from inside a worker always runs serially.
-import std/[locks, cpuinfo]
+## N1: les échecs worker reportent un message tronqué au soumissionnaire.
+## N2: chaque `ThreadPool` a ses propres submitLock / workers. Les appelants
+## concurrents qui ont besoin de travail parallèle chevauché doivent utiliser
+## des pools distincts (`newThreadPool`) ; le pool défaut process sérialise
+## encore ses propres soumissionnaires.
+## N3: `addQuitProc` arrête le pool défaut à la sortie du process (les locks
+## POSIX n'exigent pas de deinit strict ; on évite surtout des threads orphelins).
+## Nested `parallelFor*` depuis un worker s'exécute toujours en série.
+import std/[locks, cpuinfo, exitprocs]
 
 const
   MaxWorkers* = 63
@@ -202,5 +205,16 @@ proc parallelFor*(n: int, fn: JobFn) {.gcsafe.} =
   parallelFor(getDefaultPool(), n, fn)
 
 proc shutdownPool*() {.gcsafe.} =
-  ## Shut down the process-wide default pool (recreated lazily on next use).
+  ## Arrête le pool défaut process (recréé paresseusement au prochain usage).
   shutdown(getDefaultPool())
+
+proc cleanupDefaultPoolAtExit() {.noconv.} =
+  ## N3: arrêt best-effort du pool défaut à la sortie du processus.
+  {.cast(gcsafe).}:
+    if not defaultPoolReady: return
+    try:
+      shutdown(defaultPoolInst)
+    except CatchableError:
+      discard
+
+addExitProc(cleanupDefaultPoolAtExit)
