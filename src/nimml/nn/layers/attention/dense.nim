@@ -13,6 +13,8 @@ type AttentionLayer* = ref object of Layer
   ropeBase*: float64           # 0 = disabled; else interleaved rotary pairs
   slopes*: seq[float64]        # optional explicit ALiBi slopes, one per query head
   qProj*, kProj*, vProj*, oProj*: SeqLinearLayer
+  ## Optional INT4/INT8 overlays for eval (set via backend/quantization).
+  qQuant*, kQuant*, vQuant*, oQuant*: Layer
   qSave,kSave,vSave: Tensor
   active: seq[bool]
   qLens,kLens: seq[int]
@@ -125,9 +127,9 @@ proc rowProbs(l: AttentionLayer, q, k: Tensor, b, i, h, keyCount, tk, qo, ko: in
   for j in 0..<keyCount: scores[j] /= denom
   true
 
-proc core(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
-          qLen,kLen: openArray[int], qo,ko: int):
-          tuple[y: Tensor, active: seq[bool]] =
+proc core*(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
+           qLen,kLen: openArray[int], qo,ko: int):
+           tuple[y: Tensor, active: seq[bool]] =
   let bsz = q.shape[0]; let tq = q.shape[1]; let tk = k.shape[1]
   let d = l.d; let dh = l.dh; let kw = l.kvHeads*dh
   trCheck(keyCount > 0 and keyCount <= tk,"invalid key count")
@@ -151,23 +153,43 @@ proc core(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
             s += scores[j]*float64(v.basePtr[(b*tk+j)*kw+kh*dh+z])
           result.y.basePtr[qi+z] = Scalar(s)
 
-proc zeroInactive(y: Tensor, active: openArray[bool]) =
+proc zeroInactive*(y: Tensor, active: openArray[bool]) =
   let d = y.shape[^1]
   for i,on in active:
     if not on:
       for j in 0..<d: y.basePtr[i*d+j] = 0
 
-proc project(l: AttentionLayer, query, memory: Tensor, qo,ko: int):
-             tuple[q,k,v:Tensor] =
+proc projForward(floatL: SeqLinearLayer, quantL: Layer, x: Tensor,
+                 training: bool): Tensor {.inline.} =
+  if quantL != nil:
+    trCheck(not training, "quantized attention projections are eval-only")
+    quantL.training = false
+    return forward(quantL, x)
+  floatL.training = training
+  forward(floatL, x)
+
+proc project*(l: AttentionLayer, query, memory: Tensor, qo,ko: int):
+              tuple[q,k,v:Tensor] =
   seqShape(query,l.d); seqShape(memory,l.d)
   trCheck(query.shape[0] == memory.shape[0],"attention batch mismatch")
   trCheck(qo >= 0 and ko >= 0,"negative position")
-  for p in [l.qProj,l.kProj,l.vProj,l.oProj]: p.training = l.training
-  result.q = forward(l.qProj,query)
-  result.k = forward(l.kProj,memory)
-  result.v = forward(l.vProj,memory)
+  l.oProj.training = l.training
+  result.q = projForward(l.qProj, l.qQuant, query, l.training)
+  result.k = projForward(l.kProj, l.kQuant, memory, l.training)
+  result.v = projForward(l.vProj, l.vQuant, memory, l.training)
   rotary(result.q,l.heads,l.dh,qo,l.ropeBase)
   rotary(result.k,l.kvHeads,l.dh,ko,l.ropeBase)
+
+proc outProject*(l: AttentionLayer, y: Tensor): Tensor =
+  if l.oQuant != nil:
+    trCheck(not l.training, "quantized attention projections are eval-only")
+    l.oQuant.training = false
+    return forward(l.oQuant, y)
+  l.oProj.training = l.training
+  forward(l.oProj, y)
+
+proc attentionUsesQuant*(l: AttentionLayer): bool {.inline.} =
+  l.qQuant != nil or l.kQuant != nil or l.vQuant != nil or l.oQuant != nil
 
 proc clearTrainingCache(l: AttentionLayer) =
   l.qSave = nil; l.kSave = nil; l.vSave = nil
@@ -181,9 +203,10 @@ proc forwardCross*(l: AttentionLayer, query,memory: Tensor,
   let keyCount = z.k.shape[1]
   let c = core(l,z.q,z.k,z.v,keyCount,queryLengths,keyLengths,
                queryOffset,keyOffset)
-  result = forward(l.oProj,c.y)
-  zeroInactive(result,c.active)
+  result = outProject(l, c.y)
+  zeroInactive(result, c.active)
   if l.training:
+    trCheck(not attentionUsesQuant(l), "quantized attention cannot train")
     l.qSave = z.q
     l.kSave = z.k
     l.vSave = z.v
@@ -270,6 +293,21 @@ proc reset*(c: KVCache, revision: uint64) =
   c.used = 0
   c.revision = revision
 
+proc kvCacheStorageBytes*(c: KVCache): int =
+  ## Contiguous cache footprint (always full capacity × 2 × width).
+  if c == nil or c.keys == nil: return 0
+  (c.keys.numel + c.values.numel) * sizeof(Scalar)
+
+proc writeKV(c: KVCache, k, v: Tensor, tStart, tLen: int) =
+  let kw = k.shape[^1]
+  for b in 0..<c.batch:
+    for i in 0..<tLen:
+      for j in 0..<kw:
+        let dst = (b*c.capacity + tStart + i)*kw + j
+        let src = (b*tLen + i)*kw + j
+        c.keys.basePtr[dst] = k.basePtr[src]
+        c.values.basePtr[dst] = v.basePtr[src]
+
 proc cachedStep*(l: AttentionLayer,x: Tensor,c: KVCache,revision: uint64): Tensor =
   seqShape(x,l.d)
   trCheck(not l.training and l.causal and c != nil and c.owner == l,
@@ -277,14 +315,27 @@ proc cachedStep*(l: AttentionLayer,x: Tensor,c: KVCache,revision: uint64): Tenso
   trCheck(c.revision == revision and c.used < c.capacity and
           x.shape[0] == c.batch and x.shape[1] == 1,"cache stale/full or bad shape")
   let z = project(l,x,x,c.used,c.used)
-  let kw = l.kvHeads*l.dh
-  for b in 0..<c.batch:
-    for j in 0..<kw:
-      let idx = (b*c.capacity+c.used)*kw+j
-      c.keys.basePtr[idx] = z.k.basePtr[b*kw+j]
-      c.values.basePtr[idx] = z.v.basePtr[b*kw+j]
+  writeKV(c, z.k, z.v, c.used, 1)
   # Physical key stride = capacity, logical length = used+1.
   let y = core(l,z.q,c.keys,c.values,c.used+1,[],[],c.used,0)
-  result = forward(l.oProj,y.y)
+  result = outProject(l, y.y)
   zeroInactive(result,y.active)
   inc c.used
+
+proc cachedPrefill*(l: AttentionLayer, x: Tensor, c: KVCache,
+                    revision: uint64): Tensor =
+  ## Batched prompt fill: project all T tokens once and append to the KV cache.
+  seqShape(x, l.d)
+  let t = x.shape[1]
+  trCheck(not l.training and l.causal and c != nil and c.owner == l,
+          "prefill requires eval and matching owner")
+  trCheck(c.revision == revision and t > 0 and c.used + t <= c.capacity and
+          x.shape[0] == c.batch, "prefill stale/full or bad shape")
+  let start = c.used
+  let z = project(l, x, x, start, start)
+  writeKV(c, z.k, z.v, start, t)
+  let keyCount = start + t
+  let y = core(l, z.q, c.keys, c.values, keyCount, [], [], start, 0)
+  result = outProject(l, y.y)
+  zeroInactive(result, y.active)
+  c.used = keyCount

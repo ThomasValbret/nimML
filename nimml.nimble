@@ -24,6 +24,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_sampling tests/test_sampling.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_cpu_accel tests/test_cpu_accel.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_sentencepiece tests/test_sentencepiece.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_lm_inference tests/test_lm_inference.nim"
 
 # M9: whole-binary -mavx2/-mfma remains intentional for this profile until
 # backend/ ISA dispatch confines intrinsics to eligible translation units.
@@ -46,6 +47,7 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU required; whole-binary fla
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_sampling tests/test_sampling.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_cpu_accel tests/test_cpu_accel.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_sentencepiece tests/test_sentencepiece.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_lm_inference tests/test_lm_inference.nim"
 
 task demos, "Run demo_t7 and demo_t8 smoke demos (M11)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/demo_t7 tests/demo_t7.nim"
