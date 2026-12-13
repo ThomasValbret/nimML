@@ -1,6 +1,7 @@
-## GEMM bloqué BLIS-like + micro-noyau 8×8 via dispatch ISA (M9).
-## Améliorations P2 : buffers de pack thread-local réutilisés, prefetch,
+## GEMM bloqué BLIS-like + micro-noyau 8×8 via dispatch ISA (M9 + AVX-512).
+## Packing thread-local réutilisé, prefetch dans les micro-noyaux C,
 ## NC élargi, matmulAccum sans tenseur temporaire.
+## MR/NR=8 restent le contrat packing (API stable pour les autres workers).
 import ../core/[alloc, tensor]
 import ../parallel/pool
 import ./simd
