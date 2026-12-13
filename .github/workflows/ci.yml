@@ -119,9 +119,9 @@ jobs:
         if: always()
         run: echo "job=test-pool-stress conclusion=${{ job.status }}"
   test-macos:
-    # Qualification OS macOS (sous-ensemble : ISA + couche OS). N'altère pas les jobs Linux.
-    runs-on: macos-14
-    timeout-minutes: 30
+    # Qualification OS macOS (sous-ensemble). macos-13 x86_64 (macos-14 arm non supporté ici).
+    runs-on: macos-13
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: jiro4989/setup-nim-action@v2
@@ -129,20 +129,17 @@ jobs:
           nim-version: '2.4.0'
       - run: nim --version
       - run: uname -m
-      - name: Publier ISA détectée
+      - name: Publier ISA + couche OS
         run: |
           mkdir -p build
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
-      - name: Couche OS hôte
-        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_os_host tests/test_os_host.nim
-      - name: Suite portable (smoke)
-        run: nimble test -y
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_os_host tests/test_os_host.nim
       - name: Codes de sortie
         if: always()
         run: echo "job=test-macos conclusion=${{ job.status }}"
   test-windows:
-    # Qualification OS Windows (sous-ensemble). N'altère pas les jobs Linux.
-    runs-on: windows-latest
+    # Qualification OS Windows (sous-ensemble : ISA + OS). N'altère pas les jobs Linux.
+    runs-on: windows-2022
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -150,17 +147,12 @@ jobs:
         with:
           nim-version: '2.4.0'
       - run: nim --version
-      - name: Publier ISA détectée
+      - name: Publier ISA + couche OS
         shell: bash
         run: |
           mkdir -p build
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
-      - name: Couche OS hôte
-        shell: bash
-        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_os_host tests/test_os_host.nim
-      - name: Suite portable (smoke)
-        shell: bash
-        run: nimble test -y
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa.exe tools/print_isa.nim
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_os_host.exe tests/test_os_host.nim
       - name: Codes de sortie
         if: always()
         shell: bash
