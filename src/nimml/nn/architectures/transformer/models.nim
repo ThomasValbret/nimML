@@ -372,6 +372,10 @@ proc pagesAllocated*(c: PagedLanguageCache): int =
   if c.layers.len == 0: return 0
   pagesAllocated(c.layers[0])
 
+proc pagedLanguageMaterializeCalls*(c: PagedLanguageCache): int =
+  ## Somme des appels `materialize` (0 attendu sur le chemin chaud M-ATTN).
+  for layer in c.layers: result += layer.materializeCalls
+
 proc cachedStep*(m: LanguageModelLayer,ids: TokenIds,c: LanguageCache): Tensor =
   trCheck(not m.training and c != nil and c.valid and c.owner == m and
     c.revision == m.revision and c.used < c.capacity and ids.shape == @[c.batch,1],
