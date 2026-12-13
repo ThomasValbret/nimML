@@ -1,0 +1,83 @@
+## Attention en flux par tuiles (softmax online, audit E4r / P1).
+## Même contrat numérique que `dense.core` ; pas de tenseur de probabilités dense.
+## Le backward réutilise le recompute Q/K/V de `dense` (scratch O(Tk) par requête).
+import std/math
+import ../../../core/[alloc, tensor]
+import ../../transformer_ops
+import ./dense
+
+const DefaultOnlineTile* = 64
+
+proc scoreDot(q, k: Tensor; qi, ki, dh: int; scale, bias: float64): float64 {.inline.} =
+  var s = 0.0
+  for z in 0..<dh:
+    s += float64(q.basePtr[qi + z]) * float64(k.basePtr[ki + z])
+  s * scale + bias
+
+proc coreOnline*(l: AttentionLayer; q, k, v: Tensor; keyCount: int;
+                 qLen, kLen: openArray[int]; qo, ko: int;
+                 tileSize: int): tuple[y: Tensor, active: seq[bool]] =
+  ## Softmax online tuilé : maintient (m, ℓ, o) sans matérialiser toute la ligne.
+  let bsz = q.shape[0]; let tq = q.shape[1]; let tk = k.shape[1]
+  let d = l.d; let dh = l.dh; let kw = l.kvHeads * dh
+  trCheck(keyCount > 0 and keyCount <= tk, "invalid key count")
+  let tile = if tileSize > 0: tileSize else: DefaultOnlineTile
+  trCheck(tile > 0, "online tile size")
+  let ql = lengthsOrFull(qLen, bsz, tq)
+  let kl = lengthsOrFull(kLen, bsz, keyCount)
+  result.y = zeros([bsz, tq, d])
+  result.active = newSeq[bool](bsz * tq)
+  let scale = 1.0 / sqrt(float64(dh))
+  var outAcc = newSeq[float64](dh)
+  for b in 0..<bsz:
+    for i in 0..<ql[b]:
+      for h in 0..<l.heads:
+        let kh = h div (l.heads div l.kvHeads)
+        let qi = (b * tq + i) * d + h * dh
+        var m = -Inf
+        var ell = 0.0
+        for z in 0..<dh: outAcc[z] = 0.0
+        var saw = false
+        var j0 = 0
+        while j0 < keyCount:
+          let j1 = min(keyCount, j0 + tile)
+          # Pass 1 tuile : max local.
+          var mTile = -Inf
+          for j in j0..<j1:
+            if j >= kl[b] or not allowed(l, i, j, qo, ko): continue
+            let ki = (b * tk + j) * kw + kh * dh
+            let s = scoreDot(q, k, qi, ki, dh, scale, bias(l, h, i, j, qo, ko))
+            trCheck(s > -Inf and s < Inf, "non-finite attention score")
+            mTile = max(mTile, s)
+          if mTile == -Inf:
+            j0 = j1
+            continue
+          let mNew = max(m, mTile)
+          let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
+          # Rescale accumulateurs précédents.
+          ell *= alpha
+          for z in 0..<dh: outAcc[z] *= alpha
+          # Pass 2 tuile : contribution exp / V.
+          for j in j0..<j1:
+            if j >= kl[b] or not allowed(l, i, j, qo, ko): continue
+            let ki = (b * tk + j) * kw + kh * dh
+            let s = scoreDot(q, k, qi, ki, dh, scale, bias(l, h, i, j, qo, ko))
+            let p = exp(s - mNew)
+            ell += p
+            for z in 0..<dh:
+              outAcc[z] += p * float64(v.basePtr[ki + z])
+          m = mNew
+          saw = true
+          j0 = j1
+        if not saw or ell == 0.0: continue
+        result.active[b * tq + i] = true
+        let inv = 1.0 / ell
+        for z in 0..<dh:
+          result.y.basePtr[qi + z] = Scalar(outAcc[z] * inv)
+
+proc registerOnlineAttention*() =
+  ## Enregistre le noyau online auprès de la couche dense (évite import circulaire).
+  gOnlineCore = coreOnline
+
+# Enregistrement automatique dès l'import du module.
+registerOnlineAttention()
