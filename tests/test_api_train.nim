@@ -1,5 +1,5 @@
 ## Qualification: configure, callbacks, Metric, save/load, DiffMode, prepare, reprise.
-import std/[os, math]
+import std/[os, math, tables]
 import nimml
 
 proc close(a, b: float32, tol = 1e-4'f32) =
