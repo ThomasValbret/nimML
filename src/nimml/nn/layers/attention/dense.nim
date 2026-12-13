@@ -2,10 +2,13 @@
 ## Training keeps Q/K/V (O(B·T·D)) and recomputes attention weights in backward;
 ## the dense B·H·Tq·Tk probability tensor is never materialised (audit E4).
 ## Noyau dense (softmax par ligne) ou online tuilé (E4r) via `AttentionKernel`.
+## RoPE / NTK / YaRN : voir `nn/layers/rope.nim`.
 import std/math
 import ../../../core/[alloc,tensor]
 import ../../layer
 import ../../transformer_ops
+import ../rope
+export rope
 
 type
   AttentionKernel* = enum
@@ -16,7 +19,8 @@ type
     d*, heads*, kvHeads*, dh*: int
     causal*: bool
     window*: int                 # 0 = full, otherwise causal sliding window
-    ropeBase*: float64           # 0 = disabled; else interleaved rotary pairs
+    rope*: RopeConfig            ## Config RoPE (base 0 = désactivé).
+    ropeBase*: float64           ## Miroir de `rope.base` (compat API).
     slopes*: seq[float64]        # optional explicit ALiBi slopes, one per query head
     kernel*: AttentionKernel     ## Sélection du noyau d'attention (défaut dense).
     tileSize*: int               ## Taille de tuile pour `akOnline` (0 → défaut module).
@@ -36,17 +40,26 @@ type
 
 var gOnlineCore*: AttentionOnlineCore
 
+proc resolveRope(ropeBase: float64; rope: RopeConfig): RopeConfig =
+  if rope.base != 0.0:
+    if ropeBase != 0.0:
+      trCheck(abs(rope.base - ropeBase) < 1e-12, "ropeBase et rope.base incohérents")
+    return rope
+  if ropeBase != 0.0: return ropeConfig(ropeBase)
+  ropeDisabled()
+
 proc attention*(d, heads: int, kvHeads = 0, causal = false,
                 window = 0, ropeBase = 0.0,
                 slopes: seq[float64] = @[],
-                kernel = akDense, tileSize = 0): AttentionLayer =
+                kernel = akDense, tileSize = 0,
+                rope = ropeDisabled()): AttentionLayer =
   let kh = if kvHeads == 0: heads else: kvHeads
   trCheck(d > 0 and heads > 0 and kh > 0, "attention dimensions")
   trCheck(d mod heads == 0 and heads mod kh == 0, "head divisibility")
   let dh = d div heads
   trCheck(window >= 0 and (window == 0 or causal), "window requires causal")
-  trCheck(ropeBase == 0 or (ropeBase > 1 and ropeBase < Inf and dh mod 2 == 0),
-          "RoPE requires even head dimension")
+  let ropeCfg = resolveRope(ropeBase, rope)
+  validateRopeHeadDim(ropeCfg, dh)
   trCheck(slopes.len == 0 or slopes.len == heads, "ALiBi slopes")
   for s in slopes: trCheck(s >= 0 and s < Inf, "invalid ALiBi slope")
   trCheck(tileSize >= 0, "tileSize")
@@ -55,13 +68,20 @@ proc attention*(d, heads: int, kvHeads = 0, causal = false,
             "akOnline requires import of nn/layers/attention/online")
   result = AttentionLayer(name: "attention", training: true, d: d,
     heads: heads, kvHeads: kh, dh: dh, causal: causal, window: window,
-    ropeBase: ropeBase, slopes: slopes, kernel: kernel, tileSize: tileSize)
+    rope: ropeCfg, ropeBase: ropeCfg.base, slopes: slopes, kernel: kernel,
+    tileSize: tileSize)
   result.qProj = seqLinear(d,d,"q")
   result.kProj = seqLinear(d,kh*dh,"k")
   result.vProj = seqLinear(d,kh*dh,"v")
   result.oProj = seqLinear(d,d,"o")
   for p in [result.qProj,result.kProj,result.vProj,result.oProj]:
     attach(result,p)
+
+proc setRope*(l: AttentionLayer; cfg: RopeConfig) =
+  ## Remplace la config RoPE sans reconstruire les projections.
+  validateRopeHeadDim(cfg, l.dh)
+  l.rope = cfg
+  l.ropeBase = cfg.base
 
 proc setAttentionKernel*(l: AttentionLayer; kernel: AttentionKernel;
                          tileSize = -1) =
@@ -93,21 +113,6 @@ proc attentionQkvCacheNumel*(l: AttentionLayer): int =
   ## Total elements retained for recompute backward (Q+K+V); 0 if empty.
   if not attentionHoldsTrainingCache(l): return 0
   l.qSave.numel + l.kSave.numel + l.vSave.numel
-
-proc rotary(x: Tensor, heads, dh, offset: int, base: float64, inverse = false) =
-  if base == 0: return
-  let t = x.shape[1]; let width = heads*dh
-  for b in 0..<x.shape[0]:
-    for i in 0..<t:
-      for h in 0..<heads:
-        for j in countup(0,dh-2,2):
-          let angle = float64(offset+i)/pow(base,float64(j)/float64(dh))
-          let c = cos(angle)
-          let s = if inverse: -sin(angle) else: sin(angle)
-          let k = (b*t+i)*width+h*dh+j
-          let u = float64(x.basePtr[k]); let v = float64(x.basePtr[k+1])
-          x.basePtr[k] = Scalar(u*c-v*s)
-          x.basePtr[k+1] = Scalar(u*s+v*c)
 
 proc lengthsOrFull*(lengths: openArray[int], bsz,t: int): seq[int] =
   if lengths.len == 0:
@@ -216,8 +221,9 @@ proc project*(l: AttentionLayer, query, memory: Tensor, qo,ko: int):
   result.q = projForward(l.qProj, l.qQuant, query, l.training)
   result.k = projForward(l.kProj, l.kQuant, memory, l.training)
   result.v = projForward(l.vProj, l.vQuant, memory, l.training)
-  rotary(result.q,l.heads,l.dh,qo,l.ropeBase)
-  rotary(result.k,l.kvHeads,l.dh,ko,l.ropeBase)
+  let yarnQ = yarnAttnFactor(l.rope)
+  applyRotary(result.q, l.heads, l.dh, qo, l.rope, false, yarnQ)
+  applyRotary(result.k, l.kvHeads, l.dh, ko, l.rope, false, 1.0)
 
 proc outProject*(l: AttentionLayer, y: Tensor): Tensor =
   if l.oQuant != nil:
@@ -306,8 +312,9 @@ proc backwardCross*(l: AttentionLayer,gy: Tensor): tuple[dQuery,dMemory:Tensor] 
           for z in 0..<dh:
             dq.basePtr[qi+z] += Scalar(ds*float64(k.basePtr[ki+z]))
             dk.basePtr[ki+z] += Scalar(ds*float64(q.basePtr[qi+z]))
-  rotary(dq,l.heads,dh,l.qOffset,l.ropeBase,true)
-  rotary(dk,l.kvHeads,dh,l.kOffset,l.ropeBase,true)
+  let yarnQ = yarnAttnFactor(l.rope)
+  applyRotary(dq, l.heads, dh, l.qOffset, l.rope, true, yarnQ)
+  applyRotary(dk, l.kvHeads, dh, l.kOffset, l.rope, true, 1.0)
   result.dQuery = backward(l.qProj,dq)
   result.dMemory = trAdd(backward(l.kProj,dk),backward(l.vProj,dv))
   clearTrainingCache(l)
