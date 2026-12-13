@@ -1,4 +1,4 @@
-## GEMM bloqué BLIS-like + micro-noyau 8×8 (AVX2/FMA ou scalaire).
+## GEMM bloqué BLIS-like + micro-noyau 8×8 via dispatch ISA (M9).
 ## Améliorations P2 : buffers de pack thread-local réutilisés, prefetch,
 ## NC élargi, matmulAccum sans tenseur temporaire.
 import ../core/[alloc, tensor]
@@ -11,12 +11,6 @@ const
   KC* = 256
   NC* = 384
   MC* = 128
-
-{.emit: """
-#if defined(__AVX2__) && defined(__FMA__)
-#include <immintrin.h>
-#endif
-""".}
 
 var tlAPack {.threadvar.}: pointer
 var tlAPackCap {.threadvar.}: int
@@ -46,39 +40,7 @@ proc ensureBPack(need: int): ptr UncheckedArray[Scalar] {.inline.} =
 proc micro8x8*(c: ptr UncheckedArray[Scalar], ldc: int,
                ap, b: ptr UncheckedArray[Scalar],
                ldb, kc: int) {.inline.} =
-  {.emit: """
-  {
-    const float* pa = (const float*)`ap`;
-    const float* pb = (const float*)`b`;
-    float* pc = (float*)`c`;
-    long D = (long)`ldc`, B = (long)`ldb`, K = (long)`kc`;
-    #if defined(__AVX2__) && defined(__FMA__)
-    __m256 acc[8];
-    for (int r = 0; r < 8; ++r) acc[r] = _mm256_loadu_ps(pc + r * D);
-    for (long k = 0; k < K; ++k) {
-      #if defined(__GNUC__) || defined(__clang__)
-      if (k + 1 < K) {
-        _mm_prefetch((const char*)(pb + (k + 1) * B), _MM_HINT_T0);
-        _mm_prefetch((const char*)(pa + (k + 1) * 8), _MM_HINT_T0);
-      }
-      #endif
-      const __m256 vb = _mm256_loadu_ps(pb + k * B);
-      for (int r = 0; r < 8; ++r)
-        acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(pa[k * 8 + r]), vb, acc[r]);
-    }
-    for (int r = 0; r < 8; ++r) _mm256_storeu_ps(pc + r * D, acc[r]);
-    #else
-    for (long k = 0; k < K; ++k)
-      for (int r = 0; r < 8; ++r) {
-        const float av = pa[k * 8 + r];
-        float* crow = pc + r * D;
-        const float* brow = pb + k * B;
-        for (int j = 0; j < 8; ++j)
-          crow[j] += av * brow[j];
-      }
-    #endif
-  }
-  """.}
+  dispatchMicro8x8(c, ldc, ap, b, ldb, kc)
 
 proc microTail*(c: ptr UncheckedArray[Scalar], ldc: int,
                 ap, b: ptr UncheckedArray[Scalar],

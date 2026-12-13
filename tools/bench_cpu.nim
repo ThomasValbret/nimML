@@ -57,9 +57,9 @@ proc benchSeqLinear(batch, seqLen, dIn, dOut, warmup, reps: int): float64 =
 
 proc main() =
   let profile =
-    when defined(avx2): "avx2"
+    when defined(avx2): "avx2-dispatch"
     else: "portable"
-  echo &"nimML CPU bench profile={profile} nim={NimVersion} cpus={countProcessors()}"
+  echo &"nimML CPU bench profile={profile} isa={cpuIsaName(activeIsa())} nim={NimVersion} cpus={countProcessors()}"
   echo "shape,ms_median,gflops_median"
   for (m, k, n) in [(64, 64, 64), (256, 256, 256), (512, 512, 512), (128, 1024, 128)]:
     let (ms, gf) = benchMatmul(m, k, n, warmup = 3, reps = 9)
