@@ -1,10 +1,13 @@
 ## T15 — LM / classifier / seq2seq + génération + pertes tokens.
-import std/[math,algorithm]
+import std/math
 import ../../../core/[alloc,tensor,token_ids]
 import ../../layer
 import ../../../optim/optimizer
 import ../../../data/rng
+import ../../../nlp/sampling
 import ../../[transformer_ops,attention,transformer]
+export samplingConfig, SamplingConfig, sampleToken, BeamHypothesis, beamSearch,
+       beamSearchStep, applyPenalties
 
 type TokenBackbone* = ref object of Layer
   cfg*: TransformerConfig
@@ -285,68 +288,42 @@ proc cachedStep*(m: LanguageModelLayer,ids: TokenIds,c: LanguageCache): Tensor =
 proc cachedStep*(m: LanguageModelLayer,ids: Tensor,c: LanguageCache): Tensor =
   m.cachedStep(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), c)
 
-proc sampleToken*(logits: openArray[Scalar],r: Rng,
-                  temperature = 1.0,topK = 0,topP = 1.0): int =
-  trCheck(logits.len > 0 and temperature >= 0 and temperature < Inf and
-          topK >= 0 and topP > 0 and topP <= 1,"sampling config")
-  var ids = newSeq[int](logits.len)
-  var values = newSeq[float64](logits.len)
-  for i,x in logits:
-    trCheck(float64(x) > -Inf and float64(x) < Inf,"non-finite sampling logit")
-    ids[i] = i; values[i] = float64(x)
-  ids.sort(proc(a,b:int):int =
-    let c = cmp(values[b],values[a])
-    if c == 0: cmp(a,b) else: c)
-  if temperature == 0: return ids[0]
-  if topK > 0: ids.setLen(min(topK,ids.len))
-  let mx = values[ids[0]]
-  var weights = newSeq[float64](ids.len)
-  var sum = 0.0
-  for i,id in ids:
-    weights[i] = exp((values[id]-mx)/temperature)
-    sum += weights[i]
-  var cum = 0.0
-  var n = ids.len
-  for i,w in weights:
-    cum += w
-    if cum >= topP*sum:
-      n = i+1
-      break
-  let u = (float64(r.nextU32())/4294967296.0)*cum
-  var s = 0.0
-  for i in 0..<n:
-    s += weights[i]
-    if u < s: return ids[i]
-  ids[n-1]
-
-proc generate*(m: LanguageModelLayer,prompt: openArray[int],maxNew: int,
-               eos = -1,temperature = 1.0,topK = 0,topP = 1.0,
-               seed = 42'u64): seq[int] =
+proc generate*(m: LanguageModelLayer, prompt: openArray[int], maxNew: int,
+               cfg: SamplingConfig, eos = -1, seed = 42'u64): seq[int] =
+  ## Decode with full sampling config (penalties use the growing prefix).
   let vocab = m.backbone.embedding.vocab
   let maxLen = m.backbone.position.maxLen
   trCheck(prompt.len > 0 and maxNew >= 0 and prompt.len <= maxLen and
-          maxNew <= maxLen-prompt.len and eos >= -1 and eos < vocab,
+          maxNew <= maxLen - prompt.len and eos >= -1 and eos < vocab,
           "generation length/eos")
-  for id in prompt: trCheck(id >= 0 and id < vocab,"prompt token")
+  for id in prompt: trCheck(id >= 0 and id < vocab, "prompt token")
   result = @prompt
   if maxNew == 0: return
   let prev = m.training
   m.training = false
   let r = newRng(seed)
   try:
-    let c = newLanguageCache(m,1,prompt.len+maxNew)
+    let c = newLanguageCache(m, 1, prompt.len + maxNew)
     var stepIds = tokenIds([1, 1], [0])
     var z: Tensor
     for id in prompt:
       stepIds.data[0] = TokenId(id)
-      z = m.cachedStep(stepIds,c)
+      z = m.cachedStep(stepIds, c)
     var logits = newSeq[Scalar](vocab)
     for i in 0..<maxNew:
       for j in 0..<vocab: logits[j] = z.basePtr[j]
-      let id = sampleToken(logits,r,temperature,topK,topP)
+      let id = sampleToken(logits, r, cfg, result)
       result.add(id)
-      if id == eos or i+1 == maxNew: break
+      if id == eos or i + 1 == maxNew: break
       stepIds.data[0] = TokenId(id)
-      z = m.cachedStep(stepIds,c)
+      z = m.cachedStep(stepIds, c)
   finally:
     m.training = prev
+
+proc generate*(m: LanguageModelLayer, prompt: openArray[int], maxNew: int,
+               eos = -1, temperature = 1.0, topK = 0, topP = 1.0,
+               seed = 42'u64): seq[int] =
+  ## Compatibility overload — delegates to `nlp/sampling`.
+  generate(m, prompt, maxNew,
+           samplingConfig(temperature = temperature, topK = topK, topP = topP),
+           eos = eos, seed = seed)
