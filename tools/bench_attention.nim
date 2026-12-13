@@ -45,6 +45,30 @@ proc benchForward(kernel: AttentionKernel; d, heads, kv, t, tile, warmup, reps: 
   let med = median(samples)
   (med, float64(t) / (med / 1e3), max(rss0, rssKb()))
 
+proc benchPaged(t, pageSize, warmup, reps: int):
+                tuple[ms, tokS: float64; kvBytes, rss: int; matCalls: int] =
+  let a = attention(64, 4, 2, causal = true, ropeBase = 10000.0)
+  a.training = false
+  var x = empty([1, t, 64])
+  fillSin(x)
+  let cap = t
+  for _ in 0..<warmup:
+    let c = newPagedKVCache(a, 1, cap, pageSize = pageSize)
+    discard cachedPrefill(a, x, c, 0)
+  var samples = newSeq[float64](reps)
+  var lastBytes = 0
+  var lastMat = 0
+  let rss0 = rssKb()
+  for i in 0..<reps:
+    let c = newPagedKVCache(a, 1, cap, pageSize = pageSize)
+    let t0 = getMonoTime()
+    discard cachedPrefill(a, x, c, 0)
+    samples[i] = float64((getMonoTime() - t0).inNanoseconds) / 1e6
+    lastBytes = pagedKVStorageBytes(c)
+    lastMat = c.materializeCalls
+  let med = median(samples)
+  (med, float64(t) / (med / 1e3), lastBytes, max(rss0, rssKb()), lastMat)
+
 proc main() =
   echo &"nimML attention bench nim={NimVersion} cpus={countProcessors()}"
   echo "kernel,T,tile,ms_median,tok_s,rss_kb"
@@ -53,6 +77,17 @@ proc main() =
     echo &"dense,{t},0,{msD:.4f},{tokD:.1f},{rssD}"
     let (msO, tokO, rssO) = benchForward(akOnline, 64, 4, 2, t, 64, 3, 9)
     echo &"online,{t},64,{msO:.4f},{tokO:.1f},{rssO}"
+  echo "paged_prefill,T,page,ms_median,tok_s,kv_bytes,materialize_calls,rss_kb"
+  for t in [64, 256, 512]:
+    let (ms, tok, kv, rss, mat) = benchPaged(t, 16, 2, 7)
+    echo &"paged_direct,{t},16,{ms:.4f},{tok:.1f},{kv},{mat},{rss}"
+    # Contiguous baseline storage at same T.
+    let a = attention(64, 4, 2, causal = true, ropeBase = 10000.0)
+    a.training = false
+    let c = newKVCache(a, 1, t, 0)
+    var x = empty([1, t, 64]); fillSin(x)
+    discard cachedPrefill(a, x, c, 0)
+    echo &"kv_contig_bytes,{t},-,0,0,{kvCacheStorageBytes(c)},-,{rssKb()}"
 
 when isMainModule:
   main()

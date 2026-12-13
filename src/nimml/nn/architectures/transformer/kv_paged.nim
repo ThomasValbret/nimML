@@ -1,6 +1,7 @@
-## Paged / ring KV cache for causal decode and prefill (audit P5).
-## Pages are allocated lazily; attention still consumes a contiguous materialization
-## of the logical key range so dense `core` stays the numerical oracle.
+## Cache KV paginé / ring (audit P5 / M-ATTN).
+## L'attention lit les pages directement (softmax online tuilé) sans `materialize`
+## dense du contexte. `materialize` reste disponible comme oracle de tests.
+import std/math
 import ../../../core/[alloc, tensor]
 import ../../transformer_ops
 import ../../attention
@@ -18,6 +19,8 @@ type
     pages: seq[KvPage]
     ## Ring absolute write cursor (monotone); logical length capped at capacity.
     absPos*: int
+    ## Compteur de `materialize` (tests M-ATTN : doit rester 0 sur le chemin chaud).
+    materializeCalls*: int
 
 proc pageCountFor(capacity, pageSize: int): int =
   (capacity + pageSize - 1) div pageSize
@@ -37,6 +40,7 @@ proc reset*(c: PagedKVCache, revision: uint64) =
   c.used = 0
   c.absPos = 0
   c.revision = revision
+  c.materializeCalls = 0
   for i in 0..<c.pages.len:
     c.pages[i].keys = nil
     c.pages[i].values = nil
@@ -78,6 +82,8 @@ proc writeSlots(c: PagedKVCache, k, v: Tensor, absStart, tLen: int) =
 
 proc materialize*(c: PagedKVCache, keyCount: int): tuple[k, v: Tensor] =
   ## Contiguous [B, keyCount, width] view of the most recent `keyCount` slots.
+  ## Oracle / diagnostic only — not used by cachedStep/Prefill (M-ATTN).
+  inc c.materializeCalls
   trCheck(keyCount > 0 and keyCount <= c.capacity and keyCount <= c.used,
           "materialize keyCount")
   result.k = empty([c.batch, keyCount, c.width])
@@ -105,6 +111,83 @@ proc advanceUsed(c: PagedKVCache, tLen: int) =
     trCheck(c.absPos <= c.capacity, "paged cache overflow")
     c.used = c.absPos
 
+proc pageHeadPtrs(c: PagedKVCache; absIndex, b, kh, dh: int):
+                  tuple[k, v: ptr UncheckedArray[Scalar]] =
+  let slot = logicalIndex(c, absIndex)
+  let pageIdx = slot div c.pageSize
+  let off = slot mod c.pageSize
+  trCheck(c.pages[pageIdx].keys != nil, "missing page in direct attention")
+  let kw = c.width
+  let base = (b * c.pageSize + off) * kw + kh * dh
+  result.k = offsetPtr(c.pages[pageIdx].keys.basePtr, base)
+  result.v = offsetPtr(c.pages[pageIdx].values.basePtr, base)
+
+proc scoreDotPtrs(q, k: ptr UncheckedArray[Scalar]; dh: int;
+                  scale, biasVal: float64): float64 {.inline.} =
+  var s = 0.0
+  for z in 0..<dh:
+    s += float64(q[z]) * float64(k[z])
+  s * scale + biasVal
+
+proc coreFromPages*(l: AttentionLayer; q: Tensor; c: PagedKVCache;
+                    keyCount: int; qo, ko: int):
+                    tuple[y: Tensor, active: seq[bool]] =
+  ## Softmax online sur les pages du cache — aucun tenseur K/V dense alloué.
+  trCheck(keyCount > 0 and keyCount <= c.used and keyCount <= c.capacity,
+          "paged keyCount")
+  let bsz = q.shape[0]; let tq = q.shape[1]
+  let d = l.d; let dh = l.dh
+  let scale = 1.0 / sqrt(float64(dh))
+  let absOldest = c.absPos - keyCount
+  result.y = zeros([bsz, tq, d])
+  result.active = newSeq[bool](bsz * tq)
+  var outAcc = newSeq[float64](dh)
+  # Tuile ≈ pageSize pour localité ; le ring peut fragmenter physiquement.
+  let tile = max(1, c.pageSize)
+  for b in 0..<bsz:
+    for i in 0..<tq:
+      for h in 0..<l.heads:
+        let kh = h div (l.heads div l.kvHeads)
+        let qi = (b * tq + i) * d + h * dh
+        let qp = offsetPtr(q.basePtr, qi)
+        var m = -Inf
+        var ell = 0.0
+        for z in 0..<dh: outAcc[z] = 0.0
+        var saw = false
+        var j0 = 0
+        while j0 < keyCount:
+          let j1 = min(keyCount, j0 + tile)
+          var mTile = -Inf
+          for j in j0..<j1:
+            if not allowed(l, i, j, qo, ko): continue
+            let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
+            let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
+            trCheck(s > -Inf and s < Inf, "non-finite paged attention score")
+            mTile = max(mTile, s)
+          if mTile == -Inf:
+            j0 = j1
+            continue
+          let mNew = max(m, mTile)
+          let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
+          ell *= alpha
+          for z in 0..<dh: outAcc[z] *= alpha
+          for j in j0..<j1:
+            if not allowed(l, i, j, qo, ko): continue
+            let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
+            let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
+            let p = exp(s - mNew)
+            ell += p
+            for z in 0..<dh:
+              outAcc[z] += p * float64(kv.v[z])
+          m = mNew
+          saw = true
+          j0 = j1
+        if not saw or ell == 0.0: continue
+        result.active[b * tq + i] = true
+        let inv = 1.0 / ell
+        for z in 0..<dh:
+          result.y.basePtr[qi + z] = Scalar(outAcc[z] * inv)
+
 proc cachedStep*(l: AttentionLayer, x: Tensor, c: PagedKVCache,
                  revision: uint64): Tensor =
   seqShape(x, l.d)
@@ -120,11 +203,10 @@ proc cachedStep*(l: AttentionLayer, x: Tensor, c: PagedKVCache,
   writeSlots(c, z.k, z.v, startAbs, 1)
   advanceUsed(c, 1)
   let keyCount = c.used
-  let kv = materialize(c, keyCount)
   # Query absolute position for causal mask: last logical key index.
   let qAbs = if c.ring: startAbs else: keyCount - 1
   let kAbsBase = qAbs - (keyCount - 1)
-  let y = core(l, z.q, kv.k, kv.v, keyCount, [], [], qAbs, kAbsBase)
+  let y = coreFromPages(l, z.q, c, keyCount, qAbs, kAbsBase)
   result = outProject(l, y.y)
   zeroInactive(result, y.active)
 
@@ -146,9 +228,31 @@ proc cachedPrefill*(l: AttentionLayer, x: Tensor, c: PagedKVCache,
   writeSlots(c, z.k, z.v, startAbs, t)
   advanceUsed(c, t)
   let keyCount = c.used
-  let kv = materialize(c, keyCount)
   let qAbs = if c.ring: startAbs else: c.used - t
   let kAbsBase = (if c.ring: startAbs + t else: c.used) - keyCount
+  let y = coreFromPages(l, z.q, c, keyCount, qAbs, kAbsBase)
+  result = outProject(l, y.y)
+  zeroInactive(result, y.active)
+
+proc cachedStepMaterialized*(l: AttentionLayer, x: Tensor, c: PagedKVCache,
+                             revision: uint64): Tensor =
+  ## Chemin oracle : materialize + `core` dense (tests de parité uniquement).
+  seqShape(x, l.d)
+  trCheck(not l.training and l.causal and c != nil and c.owner == l,
+          "paged cache requires eval and matching owner")
+  trCheck(c.revision == revision and x.shape[0] == c.batch and x.shape[1] == 1,
+          "paged cache stale or bad shape")
+  if not c.ring:
+    trCheck(c.used < c.capacity, "paged cache full")
+  let startAbs = c.absPos
+  let qo = if c.ring: startAbs else: c.used
+  let z = project(l, x, x, qo, qo)
+  writeSlots(c, z.k, z.v, startAbs, 1)
+  advanceUsed(c, 1)
+  let keyCount = c.used
+  let kv = materialize(c, keyCount)
+  let qAbs = if c.ring: startAbs else: keyCount - 1
+  let kAbsBase = qAbs - (keyCount - 1)
   let y = core(l, z.q, kv.k, kv.v, keyCount, [], [], qAbs, kAbsBase)
   result = outProject(l, y.y)
   zeroInactive(result, y.active)
