@@ -109,6 +109,8 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_isa_dispatch_asan tests/test_isa_dispatch.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_int8_kernels_asan tests/test_int8_kernels.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_os_linux_asan tests/test_os_linux.nim"
 
 # M8r: bornes runtime (pas de -d:release ni -d:danger).
