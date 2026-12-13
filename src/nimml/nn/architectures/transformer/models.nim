@@ -154,6 +154,10 @@ proc weightsChanged*(m: LanguageModelLayer) =
   trCheck(m.revision < high(uint64),"revision overflow")
   inc m.revision
 
+method afterTrainStep*(m: LanguageModelLayer) =
+  ## Invalide les caches après un pas `fit` (équivalent `trainLanguageBatch`).
+  weightsChanged(m)
+
 type EncoderClassifierLayer* = ref object of Layer
   backbone*: TokenBackbone
   head*: SeqLinearLayer

@@ -11,6 +11,7 @@ import ../core/[alloc, tensor, autograd]
 import ../optim/[optimizer, schedulers]
 import ../data/dataloader
 import ../nn/model
+import ../nn/layer
 import ./metrics
 import ./loss
 import ./configure
@@ -34,7 +35,8 @@ type
 proc defaultMetrics(): seq[Metric] = @[Metric(metricAccuracy())]
 
 proc sameLossConfig(a, b: Loss): bool =
-  a.kind == b.kind and a.gamma == b.gamma and a.alpha == b.alpha
+  a.kind == b.kind and a.gamma == b.gamma and a.alpha == b.alpha and
+    a.ignoreId == b.ignoreId
 
 proc evaluate*(model: Model, dl: DataLoader, loss: Loss,
                metrics: openArray[Metric] = []): EvalResult =
@@ -91,6 +93,10 @@ proc accumStepsOf(model: Model): int =
   let s = getSetup(model)
   if s != nil and s.accumSteps > 1: s.accumSteps else: 1
 
+proc bumpAfterTrainStep(model: Model) =
+  for l in model.layers:
+    afterTrainStep(l)
+
 proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
                 mode: DiffMode, clipMax: Scalar,
                 accumIndex = 0, doStep = true,
@@ -99,6 +105,9 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
   ## (zéro au premier, fusedStep au dernier si doStep).
   ## `accumScale` : facteur appliqué aux grads avant step (0 → 1/N config).
   assertUniformDiffMode(model)
+  if loss.kind == lMaskedToken and mode == dmAutograd:
+    raise newException(ValueError,
+      "trainStep: lossMaskedToken exige dmManual (pas de graphe softmax jetons)")
   let accumN = accumStepsOf(model)
   if accumIndex == 0:
     zeroModelGrads(model)
@@ -119,6 +128,7 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
       if sc > 0.0'f32 and sc != 1.0'f32:
         scaleGrads(gs, sc)
       fusedStep(opt, model.params, gs, clipMax, zeroAfter = true)
+      bumpAfterTrainStep(model)
   of dmAutograd:
     if not model.hasAutogradBound:
       bindAutograd(model)
@@ -134,6 +144,7 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
       if sc > 0.0'f32 and sc != 1.0'f32:
         scaleGrads(gs, sc)
       fusedStep(opt, model.params, gs, clipMax, zeroAfter = true)
+      bumpAfterTrainStep(model)
 
 proc ensureCallbacks(cbs: var seq[Callback], valDl: DataLoader,
                      earlyStopPatience: int, earlyStopMinDelta: float32,
