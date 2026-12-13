@@ -84,6 +84,7 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
        " -o:build/test_mf_hygiene_asan tests/test_mf_hygiene.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_cnn_kernels_asan tests/test_cnn_kernels.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_recurrent_asan tests/test_recurrent.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_mlp_fused_asan tests/test_mlp_fused.nim"
@@ -98,6 +99,7 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_mf_hygiene_bounds tests/test_mf_hygiene.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_cnn_kernels_bounds tests/test_cnn_kernels.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_recurrent_bounds tests/test_recurrent.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_mlp_fused_bounds tests/test_mlp_fused.nim"
