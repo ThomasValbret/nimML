@@ -14,7 +14,7 @@ import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca]
 import nimml/parallel/pool
 import nimml/nlp/[tokenizer, sampling, pre_tokenizer, sentencepiece]
 import nimml/backend/[quantization, dispatch, os]
-import nimml/io/[safetensors, checkpoint]
+import nimml/io/[safetensors, checkpoint, hf_map]
 export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        gemm, linalg, functional, nn_layers, losses,
        optimizer, schedulers, rng, dataset, dataloader, transform,
@@ -22,4 +22,4 @@ export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        rope, qlora, cnn, metrics, loss, configure, callbacks, fit, lm_eval,
        linear, kmeans, knn, naivebayes, tree, pca, pool,
        tokenizer, sampling, pre_tokenizer, sentencepiece, quantization,
-       dispatch, os, safetensors, checkpoint
+       dispatch, os, safetensors, checkpoint, hf_map
