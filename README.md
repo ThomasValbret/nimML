@@ -26,6 +26,8 @@ matmul(c, a, b)
 
 ## Scope
 
-Float32 tensors, strided views, GEMM and linear algebra, dynamic autograd, conventional neural layers (including BatchNorm1D and classic Embedding), optimizers, data loaders, metrics and classical ML. Transformer sequence layers, MHA/GQA/MQA, RoPE/ALiBi, GPT-like, encoder classifier and encoder-decoder, KV caching, BPE/WordPiece, reference INT4/INT8 projections, local F32 SafeTensors subset.
+Float32 tensors, strided views, GEMM and linear algebra, dynamic autograd, conventional neural layers (including BatchNorm1D and classic Embedding), optimizers, data loaders, metrics and classical ML. High-level training in the core (`configure`, `fit` / `evaluate` / `predict`, callbacks, interchangeable metrics, model save/load) with direct access to layers, gradients and kernels. Transformer sequence layers, MHA/GQA/MQA, RoPE/ALiBi, GPT-like, encoder classifier and encoder-decoder, KV caching, BPE/WordPiece, reference INT4/INT8 projections, local F32 SafeTensors subset.
 
-The imported code is not a guarantee of production readiness. See [provenance](docs/PROVENANCE.md), [roadmap](docs/ROADMAP.md) and the Actions tab. Full model quantization, general checkpoint interoperability and full autograd integration remain open. No benchmark or portability claim without measured results.
+Research-only methods belong under `src/nimml/experimental/` (conventions in that folder’s README); they are not re-exported by `import nimml`.
+
+The imported code is not a guarantee of production readiness. See [provenance](docs/PROVENANCE.md), [roadmap](docs/ROADMAP.md) and the Actions tab. Full model quantization and broader checkpoint interoperability remain open. No benchmark or portability claim without measured results.

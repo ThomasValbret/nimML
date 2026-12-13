@@ -1,4 +1,5 @@
-## Façade NimML through T18 (tokenizer, quantization, safetensors).
+## Façade NimML — cœur public (tenseurs, NN, train, I/O, NLP, classic).
+## `experimental/` n'est pas réexporté ici (ML de recherche : import explicite).
 import nimml/core/[alloc, tensor, autograd, broadcast, token_ids]
 import nimml/ops/[simd, elementwise, reduce, gemm, linalg, functional,
                   nn_layers, losses]
@@ -7,16 +8,17 @@ import nimml/data/[rng, dataset, dataloader, transform]
 import nimml/nn/model
 import nimml/nn/[transformer_ops, attention, transformer, transformer_models]
 import nimml/nn/layers/lora
-import nimml/train/[metrics, fit, lm_eval]
+import nimml/train/[metrics, loss, configure, callbacks, fit, lm_eval]
 import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca]
 import nimml/parallel/pool
 import nimml/nlp/[tokenizer, sampling, pre_tokenizer, sentencepiece]
 import nimml/backend/quantization
-import nimml/io/safetensors
+import nimml/io/[safetensors, checkpoint]
 export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        gemm, linalg, functional, nn_layers, losses,
        optimizer, schedulers, rng, dataset, dataloader, transform,
        model, transformer_ops, attention, transformer, transformer_models, lora,
-       metrics, fit, lm_eval,
+       metrics, loss, configure, callbacks, fit, lm_eval,
        linear, kmeans, knn, naivebayes, tree, pca, pool,
-       tokenizer, sampling, pre_tokenizer, sentencepiece, quantization, safetensors
+       tokenizer, sampling, pre_tokenizer, sentencepiece, quantization,
+       safetensors, checkpoint

@@ -1,5 +1,6 @@
-## Container séquentiel + agrégation des paramètres.
+## Sequential container + parameter aggregation.
 ## Autograd bridge: bindAutograd + forward (applyLayer) + Tensor.backward.
+## `setup` is filled by `train/configure.configure` (typed as RootRef to avoid nn→train cycle).
 import std/strutils
 import ../core/tensor
 import ../ops/nn_layers
@@ -8,6 +9,7 @@ type
   Model* = ref object
     layers*: seq[Layer]
     name*: string
+    setup*: RootRef ## ModelSetup from train/configure when configured
 
 # ------------------------------------------------- construction
 proc sequential*(layers: varargs[Layer]): Model =
@@ -37,6 +39,23 @@ proc bindAutograd*(m: Model) =
 
 proc unbindAutograd*(m: Model) =
   for l in m.layers: unbindAutograd(l)
+
+proc hasAutogradBound*(m: Model): bool =
+  for l in m.layers:
+    if l.autogradBound: return true
+  false
+
+proc assertUniformDiffMode*(m: Model) =
+  ## Raises if some layers are autograd-bound and others with params are not.
+  var seenBound = false
+  var seenManual = false
+  for l in m.layers:
+    if l.params.len == 0: continue
+    if l.autogradBound: seenBound = true
+    else: seenManual = true
+  if seenBound and seenManual:
+    raise newException(ValueError,
+      "mixed differentiation modes on model layers; bind or unbind all")
 
 # ------------------------------------------------- forward / backward
 proc forward*(m: Model, x: Tensor): Tensor =

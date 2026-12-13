@@ -1,3 +1,4 @@
+## Free-function metrics + interchangeable Metric objects for fit/evaluate.
 import std/[math, strutils]
 import ../core/tensor
 
@@ -86,3 +87,68 @@ proc r2score*(pred, yb: Tensor): float =
     if ssRes == 0.0: 1.0 else: 0.0
   else:
     1.0 - ssRes / ssTot
+
+# ------------------------------------------------- Metric objects
+type
+  Metric* = ref object of RootObj
+    name*: string
+
+method reset*(m: Metric) {.base.} =
+  discard
+
+method update*(m: Metric, pred, yb: Tensor, weight: int = 1) {.base.} =
+  discard
+
+method result*(m: Metric): float32 {.base.} =
+  0.0'f32
+
+type
+  AccuracyMetric* = ref object of Metric
+    correct: float64
+    total: float64
+
+proc metricAccuracy*(name = "accuracy"): AccuracyMetric =
+  AccuracyMetric(name: name)
+
+method reset*(m: AccuracyMetric) =
+  m.correct = 0
+  m.total = 0
+
+method update*(m: AccuracyMetric, pred, yb: Tensor, weight: int = 1) =
+  let n = if weight > 0: weight else: pred.shape[0]
+  m.correct += accuracy(pred, yb) * float64(n)
+  m.total += float64(n)
+
+method result*(m: AccuracyMetric): float32 =
+  if m.total <= 0: 0.0'f32 else: float32(m.correct / m.total)
+
+type
+  MeanMetric* = ref object of Metric
+    ## Running mean of a scalar extracted by `score`.
+    score*: proc(pred, yb: Tensor): float {.gcsafe.}
+    sum: float64
+    total: float64
+
+proc metricMean*(name: string, score: proc(pred, yb: Tensor): float {.gcsafe.}): MeanMetric =
+  MeanMetric(name: name, score: score)
+
+method reset*(m: MeanMetric) =
+  m.sum = 0
+  m.total = 0
+
+method update*(m: MeanMetric, pred, yb: Tensor, weight: int = 1) =
+  let n = if weight > 0: weight else: pred.shape[0]
+  m.sum += m.score(pred, yb) * float64(n)
+  m.total += float64(n)
+
+method result*(m: MeanMetric): float32 =
+  if m.total <= 0: 0.0'f32 else: float32(m.sum / m.total)
+
+proc metricR2*(name = "r2"): MeanMetric =
+  metricMean(name, proc(pred, yb: Tensor): float {.gcsafe.} = r2score(pred, yb))
+
+proc resetAll*(metrics: openArray[Metric]) =
+  for m in metrics: reset(m)
+
+proc results*(metrics: openArray[Metric]): seq[(string, float32)] =
+  for m in metrics: result.add((m.name, result(m)))
