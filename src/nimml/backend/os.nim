@@ -1,8 +1,13 @@
-## Façade OS : sélectionne le module du système hôte.
-## Linux : `os/linux.nim`. Hors Linux : repli `os/common.nim` (macOS/Windows en PR suivante).
+## Façade OS : Linux / macOS / Windows.
 when defined(linux):
   import ./os/linux
   export linux
+elif defined(macosx):
+  import ./os/macos
+  export macos
+elif defined(windows):
+  import ./os/windows
+  export windows
 else:
   import ./os/common
   export common

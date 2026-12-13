@@ -1,6 +1,6 @@
 ## Free-function metrics + interchangeable Metric objects for fit/evaluate.
 import std/[math, strutils]
-import ../core/tensor
+import ../core/[alloc, tensor]
 
 proc extractLabels*(y: Tensor, N: int): seq[int] =
   result = newSeq[int](N)
@@ -146,6 +146,53 @@ method result*(m: MeanMetric): float32 =
 
 proc metricR2*(name = "r2"): MeanMetric =
   metricMean(name, proc(pred, yb: Tensor): float {.gcsafe.} = r2score(pred, yb))
+
+# ------------------------------------------------- précision jetons (LM)
+proc tokenAccuracy*(pred, yb: Tensor; ignoreId = -100): float =
+  ## Argmax sur logits `[B,T,V]` vs labels `[B,T]` (ignore `ignoreId`).
+  doAssert pred.shape.len == 3 and yb.shape == @[pred.shape[0], pred.shape[1]],
+           "tokenAccuracy shapes"
+  let v = pred.shape[2]
+  let z = pred.contiguous
+  let y = yb.contiguous
+  var ok = 0
+  var n = 0
+  for i in 0..<yb.numel:
+    if y.basePtr[i] == Scalar(ignoreId): continue
+    var best = 0
+    var bv = z.basePtr[i * v]
+    for j in 1..<v:
+      let x = z.basePtr[i * v + j]
+      if x > bv: bv = x; best = j
+    if best == int(y.basePtr[i]): inc ok
+    inc n
+  if n == 0: 0.0 else: float(ok) / float(n)
+
+type
+  TokenAccuracyMetric* = ref object of Metric
+    ignoreId*: int
+    correct: float64
+    total: float64
+
+proc metricTokenAccuracy*(ignoreId = -100; name = "accuracy"): TokenAccuracyMetric =
+  TokenAccuracyMetric(name: name, ignoreId: ignoreId)
+
+method reset*(m: TokenAccuracyMetric) =
+  m.correct = 0
+  m.total = 0
+
+method update*(m: TokenAccuracyMetric, pred, yb: Tensor, weight: int = 1) =
+  let acc = tokenAccuracy(pred, yb, m.ignoreId)
+  var nTok = 0
+  let y = yb.contiguous
+  for i in 0..<yb.numel:
+    if y.basePtr[i] != Scalar(m.ignoreId): inc nTok
+  let w = if nTok > 0: nTok else: (if weight > 0: weight else: 1)
+  m.correct += acc * float64(w)
+  m.total += float64(w)
+
+method result*(m: TokenAccuracyMetric): float32 =
+  if m.total <= 0: 0.0'f32 else: float32(m.correct / m.total)
 
 proc resetAll*(metrics: openArray[Metric]) =
   for m in metrics: reset(m)

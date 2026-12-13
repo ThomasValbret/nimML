@@ -104,4 +104,8 @@ proc pullAutogradGrads*(l: Layer) =
     if p != nil and p.requiresGrad and i < l.grads.len and l.grads[i] != nil:
       addGrad(p, l.grads[i])
 
+method afterTrainStep*(l: Layer) {.base.} =
+  ## Hook post-optimiseur (ex. invalider les caches KV d'un LM).
+  discard
+
 proc bridgeDepth*(): int {.inline.} = gBridgeDepth
