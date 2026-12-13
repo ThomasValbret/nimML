@@ -106,4 +106,26 @@ block long_seq_smoke:
   let yO = forward(onlineL, x)
   same(yD, yO, 2e-5, 2e-5)
 
+block tile_skip_causal:
+  ## Tuiles entièrement futures (j0 > q) doivent être sautées.
+  let a = attention(4, 2, 2, true)
+  doAssert tileFullyMasked(a, i = 3, j0 = 4, j1 = 8, qo = 0, ko = 0, keyLimit = 8)
+  doAssert not tileFullyMasked(a, i = 5, j0 = 0, j1 = 4, qo = 0, ko = 0, keyLimit = 8)
+  # Fenêtre : tuile trop ancienne.
+  let w = attention(4, 2, 2, true, window = 2)
+  doAssert tileFullyMasked(w, i = 7, j0 = 0, j1 = 4, qo = 0, ko = 0, keyLimit = 8)
+  doAssert not tileFullyMasked(w, i = 7, j0 = 6, j1 = 8, qo = 0, ko = 0, keyLimit = 8)
+
+block fused_tile_parity_window:
+  ## Tampon de scores + saut de tuiles : parité vs dense (fenêtre + RoPE).
+  let denseL = attention(8, 2, 1, true, window = 3, ropeBase = 10000.0,
+                         slopes = @[0.1, 0.2])
+  let onlineL = attention(8, 2, 1, true, window = 3, ropeBase = 10000.0,
+                          slopes = @[0.1, 0.2], kernel = akOnline, tileSize = 3)
+  copyWeights(onlineL, denseL)
+  let x = values([2, 12, 8], 0.15)
+  denseL.training = false
+  onlineL.training = false
+  same(forward(denseL, x), forward(onlineL, x), 2e-5, 2e-5)
+
 echo "attention online OK"

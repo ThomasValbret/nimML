@@ -1,11 +1,17 @@
 ## Attention en flux par tuiles (softmax online, audit E4r / P1).
 ## Même contrat numérique que `dense.core` ; pas de tenseur de probabilités dense.
 ## Le backward réutilise le recompute Q/K/V de `dense` (scratch O(Tk) par requête).
+##
+## Optimisations (banc long contexte) :
+## - scores de tuile mis en tampon (une seule passe `scoreDot` par clé) ;
+## - saut des tuiles entièrement masquées (causal / fenêtre / longueurs) ;
+## - tuile par défaut calibrée pour tenir K/V d'une tête dans L1 (~48 Kio).
 import std/math
 import ../../../core/[alloc, tensor]
 import ../../transformer_ops
 import ./dense
 
+## Tuile par défaut : ~64 clés × (K+V) × dh≈16 × 4 o ≈ 8 Kio + Q, marge L1.
 const DefaultOnlineTile* = 64
 
 proc scoreDot(q, k: Tensor; qi, ki, dh: int; scale, bias: float64): float64 {.inline.} =
@@ -14,10 +20,29 @@ proc scoreDot(q, k: Tensor; qi, ki, dh: int; scale, bias: float64): float64 {.in
     s += float64(q.basePtr[qi + z]) * float64(k.basePtr[ki + z])
   s * scale + bias
 
+proc tileFullyMasked*(l: AttentionLayer; i, j0, j1, qo, ko, keyLimit: int): bool {.inline.} =
+  ## Vrai si aucune clé de [j0, j1) n'est autorisée pour la requête `i`.
+  ## Couvre causal (j > q), fenêtre glissante et longueur de clés.
+  if j0 >= keyLimit: return true
+  let jEnd = min(j1, keyLimit)
+  if j0 >= jEnd: return true
+  # Causal : toutes les clés ont un index absolu > requête → tuile à droite du diagonal.
+  if l.causal:
+    let qAbs = qo + i
+    # Première clé de la tuile : ko + j0. Si ko+j0 > qAbs, toute la tuile est future.
+    if ko + j0 > qAbs: return true
+  # Fenêtre : toutes les clés trop anciennes (q - k >= window).
+  if l.window > 0:
+    let qAbs = qo + i
+    # Dernière clé de la tuile (jEnd-1) : si qAbs - (ko+jEnd-1) >= window, toute trop vieille.
+    if qAbs - (ko + jEnd - 1) >= l.window: return true
+  false
+
 proc coreOnline*(l: AttentionLayer; q, k, v: Tensor; keyCount: int;
                  qLen, kLen: openArray[int]; qo, ko: int;
                  tileSize: int): tuple[y: Tensor, active: seq[bool]] =
   ## Softmax online tuilé : maintient (m, ℓ, o) sans matérialiser toute la ligne.
+  ## Scores de tuile tamponnés → une seule évaluation du produit scalaire par clé.
   let bsz = q.shape[0]; let tq = q.shape[1]; let tk = k.shape[1]
   let d = l.d; let dh = l.dh; let kw = l.kvHeads * dh
   trCheck(keyCount > 0 and keyCount <= tk, "invalid key count")
@@ -29,7 +54,10 @@ proc coreOnline*(l: AttentionLayer; q, k, v: Tensor; keyCount: int;
   result.active = newSeq[bool](bsz * tq)
   let scale = 1.0 / sqrt(float64(dh))
   var outAcc = newSeq[float64](dh)
+  # Tampon de scores de la tuile courante (évite la double passe scoreDot).
+  var tileScores = newSeq[float64](tile)
   for b in 0..<bsz:
+    let keyLimit = min(keyCount, kl[b])
     for i in 0..<ql[b]:
       for h in 0..<l.heads:
         let kh = h div (l.heads div l.kvHeads)
@@ -41,13 +69,20 @@ proc coreOnline*(l: AttentionLayer; q, k, v: Tensor; keyCount: int;
         var j0 = 0
         while j0 < keyCount:
           let j1 = min(keyCount, j0 + tile)
-          # Pass 1 tuile : max local.
+          if tileFullyMasked(l, i, j0, j1, qo, ko, keyLimit):
+            j0 = j1
+            continue
+          # Une passe : scores + max local (tampon tileScores).
           var mTile = -Inf
-          for j in j0..<j1:
-            if j >= kl[b] or not allowed(l, i, j, qo, ko): continue
+          let n = j1 - j0
+          for t in 0..<n:
+            let j = j0 + t
+            tileScores[t] = -Inf
+            if j >= keyLimit or not allowed(l, i, j, qo, ko): continue
             let ki = (b * tk + j) * kw + kh * dh
             let s = scoreDot(q, k, qi, ki, dh, scale, bias(l, h, i, j, qo, ko))
             trCheck(s > -Inf and s < Inf, "non-finite attention score")
+            tileScores[t] = s
             mTile = max(mTile, s)
           if mTile == -Inf:
             j0 = j1
@@ -57,11 +92,12 @@ proc coreOnline*(l: AttentionLayer; q, k, v: Tensor; keyCount: int;
           # Rescale accumulateurs précédents.
           ell *= alpha
           for z in 0..<dh: outAcc[z] *= alpha
-          # Pass 2 tuile : contribution exp / V.
-          for j in j0..<j1:
-            if j >= kl[b] or not allowed(l, i, j, qo, ko): continue
+          # Contribution exp / V à partir des scores tamponnés.
+          for t in 0..<n:
+            let s = tileScores[t]
+            if s == -Inf: continue
+            let j = j0 + t
             let ki = (b * tk + j) * kw + kh * dh
-            let s = scoreDot(q, k, qi, ki, dh, scale, bias(l, h, i, j, qo, ko))
             let p = exp(s - mNew)
             ell += p
             for z in 0..<dh:
