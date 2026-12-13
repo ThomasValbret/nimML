@@ -8,6 +8,8 @@ type FeedForwardLayer* = ref object of Layer
   d*, hidden*: int
   kind*: FfnKind
   up*, gate*, down*: SeqLinearLayer
+  ## Optional INT4/INT8 overlays for eval (set via backend/quantization).
+  upQuant*, gateQuant*, downQuant*: Layer
   savedUp,savedGate: Tensor
 
 proc feedForward*(d,hidden: int, kind = ffGelu): FeedForwardLayer =
@@ -27,17 +29,27 @@ proc activationKind(l: FeedForwardLayer): SeqActKind =
   of ffGelu,ffGeGlu: saGelu
   of ffSwiGlu: saSilu
 
+proc ffnProj(floatL: SeqLinearLayer, quantL: Layer, x: Tensor,
+             training: bool): Tensor =
+  if quantL != nil:
+    trCheck(not training, "quantized FFN projections are eval-only")
+    quantL.training = false
+    return forward(quantL, x)
+  floatL.training = training
+  forward(floatL, x)
+
+proc feedForwardUsesQuant*(l: FeedForwardLayer): bool {.inline.} =
+  l.upQuant != nil or l.gateQuant != nil or l.downQuant != nil
+
 method forward*(l: FeedForwardLayer,x: Tensor): Tensor =
   seqShape(x,l.d)
-  l.up.training = l.training
-  l.down.training = l.training
-  let u = forward(l.up,x)
+  if l.training: trCheck(not feedForwardUsesQuant(l), "quantized FFN cannot train")
+  let u = ffnProj(l.up, l.upQuant, x, l.training)
   let z = empty(u.shape)
   let ak = activationKind(l)
   var g: Tensor = nil
   if l.gate != nil:
-    l.gate.training = l.training
-    g = forward(l.gate,x)
+    g = ffnProj(l.gate, l.gateQuant, x, l.training)
     for i in 0..<z.numel:
       z.basePtr[i] = u.basePtr[i]*Scalar(actValue(ak,float64(g.basePtr[i])))
   elif ak == saRelu:
@@ -47,7 +59,7 @@ method forward*(l: FeedForwardLayer,x: Tensor): Tensor =
     for i in 0..<z.numel: z.basePtr[i] = Scalar(actValue(ak,float64(u.basePtr[i])))
   l.savedUp = if l.training: u else: nil
   l.savedGate = if l.training: g else: nil
-  result = forward(l.down,z)
+  result = ffnProj(l.down, l.downQuant, z, l.training)
 
 method backward*(l: FeedForwardLayer,gy: Tensor): Tensor =
   trCheck(l.savedUp != nil,"FFN cache")

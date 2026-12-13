@@ -3,7 +3,8 @@ import ../../layer
 import ../../transformer_ops
 import ../../attention
 import ../../layers/feedforward
-export feedforward
+import ./kv_paged
+export feedforward, kv_paged
 
 type TransformerConfig* = object
   d*, heads*, kvHeads*, hidden*: int
@@ -83,6 +84,45 @@ proc cachedStep*(l: TransformerBlockLayer,x: Tensor,c: KVCache,revision: uint64)
   else:
     let z = forward(l.norm1,trAdd(x,l.attn.cachedStep(x,c,revision)))
     result = forward(l.norm2,trAdd(z,forward(l.ff,z)))
+  l.live = false
+
+proc cachedPrefill*(l: TransformerBlockLayer, x: Tensor, c: KVCache,
+                    revision: uint64): Tensor =
+  trCheck(not l.training and l.cfg.causal, "block prefill: eval causal only")
+  sync(l)
+  if l.cfg.preNorm:
+    let a = forward(l.norm1, x)
+    let z = trAdd(x, l.attn.cachedPrefill(a, c, revision))
+    result = trAdd(z, forward(l.ff, forward(l.norm2, z)))
+  else:
+    let z = forward(l.norm1, trAdd(x, l.attn.cachedPrefill(x, c, revision)))
+    result = forward(l.norm2, trAdd(z, forward(l.ff, z)))
+  l.live = false
+
+proc cachedStep*(l: TransformerBlockLayer, x: Tensor, c: PagedKVCache,
+                 revision: uint64): Tensor =
+  trCheck(not l.training and l.cfg.causal, "block paged cache: eval causal only")
+  sync(l)
+  if l.cfg.preNorm:
+    let a = forward(l.norm1, x)
+    let z = trAdd(x, l.attn.cachedStep(a, c, revision))
+    result = trAdd(z, forward(l.ff, forward(l.norm2, z)))
+  else:
+    let z = forward(l.norm1, trAdd(x, l.attn.cachedStep(x, c, revision)))
+    result = forward(l.norm2, trAdd(z, forward(l.ff, z)))
+  l.live = false
+
+proc cachedPrefill*(l: TransformerBlockLayer, x: Tensor, c: PagedKVCache,
+                    revision: uint64): Tensor =
+  trCheck(not l.training and l.cfg.causal, "block paged prefill: eval causal only")
+  sync(l)
+  if l.cfg.preNorm:
+    let a = forward(l.norm1, x)
+    let z = trAdd(x, l.attn.cachedPrefill(a, c, revision))
+    result = trAdd(z, forward(l.ff, forward(l.norm2, z)))
+  else:
+    let z = forward(l.norm1, trAdd(x, l.attn.cachedPrefill(x, c, revision)))
+    result = forward(l.norm2, trAdd(z, forward(l.ff, z)))
   l.live = false
 
 type DecoderBlockLayer* = ref object of Layer

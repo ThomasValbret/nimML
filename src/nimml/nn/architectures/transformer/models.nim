@@ -52,6 +52,7 @@ method backward*(m: TokenBackbone,gy: Tensor): Tensor =
 type LanguageModelLayer* = ref object of Layer
   backbone*: TokenBackbone
   head*: SeqLinearLayer
+  headQuant*: Layer ## optional INT4/INT8 LM head for eval
   revision*: uint64
 
 proc languageModel*(vocab,maxLen,depth: int,cfg: TransformerConfig,
@@ -62,15 +63,25 @@ proc languageModel*(vocab,maxLen,depth: int,cfg: TransformerConfig,
   result.head = seqLinear(cfg.d,vocab,"lmHead")
   attach(result,result.backbone); attach(result,result.head)
 
+proc lmHeadForward(m: LanguageModelLayer, h: Tensor): Tensor =
+  if m.headQuant != nil:
+    trCheck(not m.training, "quantized LM head is eval-only")
+    m.headQuant.training = false
+    return forward(m.headQuant, h)
+  m.head.training = m.training
+  forward(m.head, h)
+
 proc forwardMasked*(m: LanguageModelLayer,ids: TokenIds,lengths: seq[int]): Tensor =
-  m.backbone.training = m.training; m.head.training = m.training
-  forward(m.head,m.backbone.forwardMasked(ids,lengths))
+  m.backbone.training = m.training
+  if m.training: trCheck(m.headQuant == nil, "quantized LM cannot train")
+  lmHeadForward(m, m.backbone.forwardMasked(ids,lengths))
 
 proc forwardMasked*(m: LanguageModelLayer,ids: Tensor,lengths: seq[int]): Tensor =
   m.forwardMasked(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), lengths)
 
 method forward*(m: LanguageModelLayer,ids: Tensor): Tensor = m.forwardMasked(ids,@[])
 method backward*(m: LanguageModelLayer,gy: Tensor): Tensor =
+  trCheck(m.headQuant == nil, "quantized LM cannot train")
   backward(m.backbone,backward(m.head,gy))
 
 proc weightsChanged*(m: LanguageModelLayer) =
@@ -260,12 +271,40 @@ type LanguageCache* = ref object
   valid: bool
   layers: seq[KVCache]
 
+type PagedLanguageCache* = ref object
+  owner: LanguageModelLayer
+  revision: uint64
+  capacity*,batch*,pageSize*,used*: int
+  valid: bool
+  ring: bool
+  layers: seq[PagedKVCache]
+
 proc newLanguageCache*(m: LanguageModelLayer,batch,capacity: int): LanguageCache =
   trCheck(batch > 0 and capacity > 0 and capacity <= m.backbone.position.maxLen,
           "LM cache dimensions")
   result = LanguageCache(owner: m,revision: m.revision,capacity: capacity,batch: batch,valid: true)
   for b in m.backbone.blocks:
     result.layers.add(newKVCache(b.attn,batch,capacity,m.revision))
+
+proc languageCacheStorageBytes*(c: LanguageCache): int =
+  for layer in c.layers: result += kvCacheStorageBytes(layer)
+
+proc newPagedLanguageCache*(m: LanguageModelLayer; batch, capacity: int;
+                            pageSize = 16; ring = false): PagedLanguageCache =
+  trCheck(batch > 0 and capacity > 0 and capacity <= m.backbone.position.maxLen,
+          "paged LM cache dimensions")
+  result = PagedLanguageCache(owner: m, revision: m.revision, capacity: capacity,
+    batch: batch, pageSize: pageSize, valid: true, ring: ring)
+  for b in m.backbone.blocks:
+    result.layers.add(newPagedKVCache(b.attn, batch, capacity, pageSize,
+                                      m.revision, ring))
+
+proc pagedLanguageCacheStorageBytes*(c: PagedLanguageCache): int =
+  for layer in c.layers: result += pagedKVStorageBytes(layer)
+
+proc pagesAllocated*(c: PagedLanguageCache): int =
+  if c.layers.len == 0: return 0
+  pagesAllocated(c.layers[0])
 
 proc cachedStep*(m: LanguageModelLayer,ids: TokenIds,c: LanguageCache): Tensor =
   trCheck(not m.training and c != nil and c.valid and c.owner == m and
@@ -281,16 +320,104 @@ proc cachedStep*(m: LanguageModelLayer,ids: TokenIds,c: LanguageCache): Tensor =
   for i,b in bb.blocks:
     b.training = false
     result = b.cachedStep(result,c.layers[i],m.revision)
-  result = forward(m.head,forward(bb.norm,result))
+  result = lmHeadForward(m, forward(bb.norm,result))
   inc c.used
   c.valid = true
 
 proc cachedStep*(m: LanguageModelLayer,ids: Tensor,c: LanguageCache): Tensor =
   m.cachedStep(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), c)
 
+proc cachedPrefill*(m: LanguageModelLayer, ids: TokenIds,
+                    c: LanguageCache): Tensor =
+  ## Batched prompt prefill into a contiguous KV cache; returns logits for all T.
+  let t = ids.shape[1]
+  trCheck(not m.training and c != nil and c.valid and c.owner == m and
+    c.revision == m.revision and t > 0 and c.used + t <= c.capacity and
+    ids.shape[0] == c.batch, "invalid LM prefill")
+  for k in c.layers: trCheck(k.used == c.used, "cache layers out of sync")
+  c.valid = false
+  let bb = m.backbone
+  bb.embedding.training = false; bb.position.training = false
+  bb.norm.training = false
+  let start = c.used
+  result = bb.position.forwardAt(embedTokens(bb.embedding, ids), start)
+  for i, b in bb.blocks:
+    b.training = false
+    result = b.cachedPrefill(result, c.layers[i], m.revision)
+  result = lmHeadForward(m, forward(bb.norm, result))
+  c.used = start + t
+  c.valid = true
+
+proc cachedPrefill*(m: LanguageModelLayer, ids: Tensor,
+                    c: LanguageCache): Tensor =
+  m.cachedPrefill(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), c)
+
+proc cachedStep*(m: LanguageModelLayer, ids: TokenIds,
+                 c: PagedLanguageCache): Tensor =
+  trCheck(not m.training and c != nil and c.valid and c.owner == m and
+    c.revision == m.revision and ids.shape == @[c.batch, 1],
+    "invalid paged LM cache/step")
+  if not c.ring: trCheck(c.used < c.capacity, "paged LM cache full")
+  for k in c.layers: trCheck(k.used == c.used, "paged cache layers out of sync")
+  c.valid = false
+  let bb = m.backbone
+  bb.embedding.training = false; bb.position.training = false
+  bb.norm.training = false
+  let pos = if c.ring: c.layers[0].absPos else: c.used
+  # RoPE / absolute positions follow the paged cache cursor.
+  result = bb.position.forwardAt(embedTokens(bb.embedding, ids),
+    if c.ring: pos mod m.backbone.position.maxLen else: pos)
+  for i, b in bb.blocks:
+    b.training = false
+    result = b.cachedStep(result, c.layers[i], m.revision)
+  result = lmHeadForward(m, forward(bb.norm, result))
+  c.used = c.layers[0].used
+  c.valid = true
+
+proc cachedStep*(m: LanguageModelLayer, ids: Tensor,
+                 c: PagedLanguageCache): Tensor =
+  m.cachedStep(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), c)
+
+proc cachedPrefill*(m: LanguageModelLayer, ids: TokenIds,
+                    c: PagedLanguageCache): Tensor =
+  let t = ids.shape[1]
+  trCheck(not m.training and c != nil and c.valid and c.owner == m and
+    c.revision == m.revision and t > 0 and ids.shape[0] == c.batch,
+    "invalid paged LM prefill")
+  if not c.ring: trCheck(c.used + t <= c.capacity, "paged LM prefill capacity")
+  for k in c.layers: trCheck(k.used == c.used, "paged cache layers out of sync")
+  c.valid = false
+  let bb = m.backbone
+  bb.embedding.training = false; bb.position.training = false
+  bb.norm.training = false
+  let start = if c.ring: c.layers[0].absPos else: c.used
+  result = bb.position.forwardAt(embedTokens(bb.embedding, ids),
+    if c.ring: start mod m.backbone.position.maxLen else: start)
+  for i, b in bb.blocks:
+    b.training = false
+    result = b.cachedPrefill(result, c.layers[i], m.revision)
+  result = lmHeadForward(m, forward(bb.norm, result))
+  c.used = c.layers[0].used
+  c.valid = true
+
+proc cachedPrefill*(m: LanguageModelLayer, ids: Tensor,
+                    c: PagedLanguageCache): Tensor =
+  m.cachedPrefill(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), c)
+
+proc lastTokenLogits(z: Tensor, vocab: int): Tensor =
+  ## Keep the final time step as [B,1,V] for decode sampling.
+  trCheck(z.shape.len == 3 and z.shape[2] == vocab and z.shape[1] >= 1,
+          "logits shape")
+  let bsz = z.shape[0]; let t = z.shape[1]
+  result = empty([bsz, 1, vocab])
+  for b in 0..<bsz:
+    for j in 0..<vocab:
+      result.basePtr[b*vocab + j] = z.basePtr[(b*t + (t-1))*vocab + j]
+
 proc generate*(m: LanguageModelLayer, prompt: openArray[int], maxNew: int,
                cfg: SamplingConfig, eos = -1, seed = 42'u64): seq[int] =
   ## Decode with full sampling config (penalties use the growing prefix).
+  ## Prompt tokens are filled via batched prefill, then decode steps.
   let vocab = m.backbone.embedding.vocab
   let maxLen = m.backbone.position.maxLen
   trCheck(prompt.len > 0 and maxNew >= 0 and prompt.len <= maxLen and
@@ -304,11 +431,9 @@ proc generate*(m: LanguageModelLayer, prompt: openArray[int], maxNew: int,
   let r = newRng(seed)
   try:
     let c = newLanguageCache(m, 1, prompt.len + maxNew)
+    var promptIds = tokenIds([1, prompt.len], prompt)
+    var z = lastTokenLogits(m.cachedPrefill(promptIds, c), vocab)
     var stepIds = tokenIds([1, 1], [0])
-    var z: Tensor
-    for id in prompt:
-      stepIds.data[0] = TokenId(id)
-      z = m.cachedStep(stepIds, c)
     var logits = newSeq[Scalar](vocab)
     for i in 0..<maxNew:
       for j in 0..<vocab: logits[j] = z.basePtr[j]
