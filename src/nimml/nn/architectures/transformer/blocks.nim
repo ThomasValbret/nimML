@@ -3,8 +3,9 @@ import ../../layer
 import ../../transformer_ops
 import ../../attention
 import ../../layers/feedforward
+import ../../layers/rope
 import ./kv_paged
-export feedforward, kv_paged
+export feedforward, kv_paged, rope
 
 type TransformerConfig* = object
   d*, heads*, kvHeads*, hidden*: int
@@ -12,13 +13,19 @@ type TransformerConfig* = object
   norm*: SeqNormKind
   ffn*: FfnKind
   dropout*, eps*, ropeBase*: float64
+  rope*: RopeConfig              ## Config RoPE complète (NTK / YaRN / …).
   window*: int
   slopes*: seq[float64]
 
 proc transformerConfig*(d,heads,hidden: int, causal = false): TransformerConfig =
   TransformerConfig(d: d,heads: heads,kvHeads: heads,hidden: hidden,
     causal: causal,preNorm: true,norm: snLayer,ffn: ffGelu,
-    dropout: 0.0,eps: 1e-5,ropeBase: 0.0,window: 0)
+    dropout: 0.0,eps: 1e-5,ropeBase: 0.0,rope: ropeDisabled(),window: 0)
+
+proc effectiveRope(cfg: TransformerConfig): RopeConfig =
+  if cfg.rope.base != 0.0: return cfg.rope
+  if cfg.ropeBase != 0.0: return ropeConfig(cfg.ropeBase)
+  ropeDisabled()
 
 type TransformerBlockLayer* = ref object of Layer
   cfg*: TransformerConfig
@@ -31,7 +38,7 @@ type TransformerBlockLayer* = ref object of Layer
 proc transformerBlock*(cfg: TransformerConfig): TransformerBlockLayer =
   result = TransformerBlockLayer(name: "transformerBlock",training: true,cfg: cfg)
   result.attn = attention(cfg.d,cfg.heads,cfg.kvHeads,cfg.causal,
-    cfg.window,cfg.ropeBase,cfg.slopes)
+    cfg.window,cfg.ropeBase,cfg.slopes, rope = effectiveRope(cfg))
   result.norm1 = seqNorm(cfg.d,cfg.norm,cfg.eps)
   result.norm2 = seqNorm(cfg.d,cfg.norm,cfg.eps)
   result.ff = feedForward(cfg.d,cfg.hidden,cfg.ffn)
@@ -138,7 +145,7 @@ proc decoderBlock*(cfg: TransformerConfig): DecoderBlockLayer =
   trCheck(cfg.causal and cfg.preNorm,"cross decoder requires causal pre-norm")
   result = DecoderBlockLayer(name: "decoderBlock",training: true,cfg: cfg)
   result.selfAttn = attention(cfg.d,cfg.heads,cfg.kvHeads,true,
-    cfg.window,cfg.ropeBase,cfg.slopes)
+    cfg.window,cfg.ropeBase,cfg.slopes, rope = effectiveRope(cfg))
   result.crossAttn = attention(cfg.d,cfg.heads,cfg.kvHeads,false)
   result.n1 = seqNorm(cfg.d,cfg.norm,cfg.eps)
   result.n2 = seqNorm(cfg.d,cfg.norm,cfg.eps)
