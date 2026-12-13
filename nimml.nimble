@@ -21,6 +21,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_layer_autograd tests/test_layer_autograd.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_m5_f2_f4 tests/test_m5_f2_f4.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_attention_recompute tests/test_attention_recompute.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_attention_online tests/test_attention_online.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_sampling tests/test_sampling.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_cpu_accel tests/test_cpu_accel.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_sentencepiece tests/test_sentencepiece.nim"
@@ -46,6 +47,7 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU required; whole-binary fla
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_layer_autograd tests/test_layer_autograd.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_m5_f2_f4 tests/test_m5_f2_f4.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_attention_recompute tests/test_attention_recompute.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_attention_online tests/test_attention_online.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_sampling tests/test_sampling.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_cpu_accel tests/test_cpu_accel.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -o:build/test_sentencepiece tests/test_sentencepiece.nim"
@@ -66,6 +68,9 @@ task benchCpu, "Reproducible CPU bench (GEMM + residual + seqLinear)":
 
 task benchCpuSimd, "Reproducible CPU bench with AVX2/FMA":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm --passC:-mavx2 --passC:-mfma -d:avx2 -o:build/bench_cpu_avx2 tools/bench_cpu.nim"
+
+task benchAttention, "Banc attention dense vs online (ms, tok/s, RSS)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_attention tools/bench_attention.nim"
 
 task nimmlTest, "Compatibility alias for original nimblue task":
   testTask()

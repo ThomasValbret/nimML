@@ -1,29 +1,45 @@
 ## Multi-head / GQA attention, RoPE, ALiBi, KV cache.
 ## Training keeps Q/K/V (O(B·T·D)) and recomputes attention weights in backward;
 ## the dense B·H·Tq·Tk probability tensor is never materialised (audit E4).
+## Noyau dense (softmax par ligne) ou online tuilé (E4r) via `AttentionKernel`.
 import std/math
 import ../../../core/[alloc,tensor]
 import ../../layer
 import ../../transformer_ops
 
-type AttentionLayer* = ref object of Layer
-  d*, heads*, kvHeads*, dh*: int
-  causal*: bool
-  window*: int                 # 0 = full, otherwise causal sliding window
-  ropeBase*: float64           # 0 = disabled; else interleaved rotary pairs
-  slopes*: seq[float64]        # optional explicit ALiBi slopes, one per query head
-  qProj*, kProj*, vProj*, oProj*: SeqLinearLayer
-  ## Optional INT4/INT8 overlays for eval (set via backend/quantization).
-  qQuant*, kQuant*, vQuant*, oQuant*: Layer
-  qSave,kSave,vSave: Tensor
-  active: seq[bool]
-  qLens,kLens: seq[int]
-  keyCount: int
-  qOffset,kOffset: int
+type
+  AttentionKernel* = enum
+    akDense  ## Softmax dense par requête (oracle / défaut).
+    akOnline ## Softmax en flux par tuiles (`online.nim`).
+
+  AttentionLayer* = ref object of Layer
+    d*, heads*, kvHeads*, dh*: int
+    causal*: bool
+    window*: int                 # 0 = full, otherwise causal sliding window
+    ropeBase*: float64           # 0 = disabled; else interleaved rotary pairs
+    slopes*: seq[float64]        # optional explicit ALiBi slopes, one per query head
+    kernel*: AttentionKernel     ## Sélection du noyau d'attention (défaut dense).
+    tileSize*: int               ## Taille de tuile pour `akOnline` (0 → défaut module).
+    qProj*, kProj*, vProj*, oProj*: SeqLinearLayer
+    ## Optional INT4/INT8 overlays for eval (set via backend/quantization).
+    qQuant*, kQuant*, vQuant*, oQuant*: Layer
+    qSave,kSave,vSave: Tensor
+    active: seq[bool]
+    qLens,kLens: seq[int]
+    keyCount: int
+    qOffset,kOffset: int
+
+  ## Hook enregistré par `online.nim` pour éviter un import circulaire.
+  AttentionOnlineCore* = proc(l: AttentionLayer; q, k, v: Tensor; keyCount: int;
+    qLen, kLen: openArray[int]; qo, ko: int; tileSize: int):
+    tuple[y: Tensor, active: seq[bool]] {.nimcall.}
+
+var gOnlineCore*: AttentionOnlineCore
 
 proc attention*(d, heads: int, kvHeads = 0, causal = false,
                 window = 0, ropeBase = 0.0,
-                slopes: seq[float64] = @[]): AttentionLayer =
+                slopes: seq[float64] = @[],
+                kernel = akDense, tileSize = 0): AttentionLayer =
   let kh = if kvHeads == 0: heads else: kvHeads
   trCheck(d > 0 and heads > 0 and kh > 0, "attention dimensions")
   trCheck(d mod heads == 0 and heads mod kh == 0, "head divisibility")
@@ -33,15 +49,28 @@ proc attention*(d, heads: int, kvHeads = 0, causal = false,
           "RoPE requires even head dimension")
   trCheck(slopes.len == 0 or slopes.len == heads, "ALiBi slopes")
   for s in slopes: trCheck(s >= 0 and s < Inf, "invalid ALiBi slope")
+  trCheck(tileSize >= 0, "tileSize")
+  if kernel == akOnline:
+    trCheck(gOnlineCore != nil,
+            "akOnline requires import of nn/layers/attention/online")
   result = AttentionLayer(name: "attention", training: true, d: d,
     heads: heads, kvHeads: kh, dh: dh, causal: causal, window: window,
-    ropeBase: ropeBase, slopes: slopes)
+    ropeBase: ropeBase, slopes: slopes, kernel: kernel, tileSize: tileSize)
   result.qProj = seqLinear(d,d,"q")
   result.kProj = seqLinear(d,kh*dh,"k")
   result.vProj = seqLinear(d,kh*dh,"v")
   result.oProj = seqLinear(d,d,"o")
   for p in [result.qProj,result.kProj,result.vProj,result.oProj]:
     attach(result,p)
+
+proc setAttentionKernel*(l: AttentionLayer; kernel: AttentionKernel;
+                         tileSize = -1) =
+  ## Change le noyau sans reconstruire la couche (API existante préservée).
+  if kernel == akOnline:
+    trCheck(gOnlineCore != nil,
+            "akOnline requires import of nn/layers/attention/online")
+  l.kernel = kernel
+  if tileSize >= 0: l.tileSize = tileSize
 
 proc attentionTrainingCacheBytes*(bsz, tq, tk, d, kvHeads, dh: int): int =
   ## Peak activation bytes retained for a training backward (Q/K/V only).
@@ -80,7 +109,7 @@ proc rotary(x: Tensor, heads, dh, offset: int, base: float64, inverse = false) =
           x.basePtr[k] = Scalar(u*c-v*s)
           x.basePtr[k+1] = Scalar(u*s+v*c)
 
-proc lengthsOrFull(lengths: openArray[int], bsz,t: int): seq[int] =
+proc lengthsOrFull*(lengths: openArray[int], bsz,t: int): seq[int] =
   if lengths.len == 0:
     result = newSeq[int](bsz)
     for i in 0..<bsz: result[i] = t
@@ -89,17 +118,17 @@ proc lengthsOrFull(lengths: openArray[int], bsz,t: int): seq[int] =
     result = @lengths
     for n in result: trCheck(n >= 0 and n <= t,"length outside sequence")
 
-proc allowed(l: AttentionLayer, i,j,qo,ko: int): bool =
+proc allowed*(l: AttentionLayer, i,j,qo,ko: int): bool =
   let q = qo+i; let k = ko+j
   if l.causal and k > q: return false
   if l.window > 0 and q-k >= l.window: return false
   true
 
-proc bias(l: AttentionLayer, h,i,j,qo,ko: int): float64 =
+proc bias*(l: AttentionLayer, h,i,j,qo,ko: int): float64 =
   if l.slopes.len == 0: return 0
   -l.slopes[h]*float64(abs((qo+i)-(ko+j)))
 
-proc rowProbs(l: AttentionLayer, q, k: Tensor, b, i, h, keyCount, tk, qo, ko: int,
+proc rowProbs*(l: AttentionLayer, q, k: Tensor, b, i, h, keyCount, tk, qo, ko: int,
               ql, kl: openArray[int], scores: var seq[float64]): bool =
   ## Softmax attention weights for one (batch, query, head) into `scores`.
   ## Returns false when the row is fully masked (scores left unspecified).
@@ -127,9 +156,10 @@ proc rowProbs(l: AttentionLayer, q, k: Tensor, b, i, h, keyCount, tk, qo, ko: in
   for j in 0..<keyCount: scores[j] /= denom
   true
 
-proc core*(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
-           qLen,kLen: openArray[int], qo,ko: int):
-           tuple[y: Tensor, active: seq[bool]] =
+proc coreDense*(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
+                qLen,kLen: openArray[int], qo,ko: int):
+                tuple[y: Tensor, active: seq[bool]] =
+  ## Softmax dense par requête (scratch O(keyCount)).
   let bsz = q.shape[0]; let tq = q.shape[1]; let tk = k.shape[1]
   let d = l.d; let dh = l.dh; let kw = l.kvHeads*dh
   trCheck(keyCount > 0 and keyCount <= tk,"invalid key count")
@@ -152,6 +182,15 @@ proc core*(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
             if scores[j] == 0: continue
             s += scores[j]*float64(v.basePtr[(b*tk+j)*kw+kh*dh+z])
           result.y.basePtr[qi+z] = Scalar(s)
+
+proc core*(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
+           qLen,kLen: openArray[int], qo,ko: int):
+           tuple[y: Tensor, active: seq[bool]] =
+  ## Dispatch dense / online selon `l.kernel` (défaut dense = API inchangée).
+  if l.kernel == akOnline:
+    trCheck(gOnlineCore != nil, "online attention hook not registered")
+    return gOnlineCore(l, q, k, v, keyCount, qLen, kLen, qo, ko, l.tileSize)
+  coreDense(l, q, k, v, keyCount, qLen, kLen, qo, ko)
 
 proc zeroInactive*(y: Tensor, active: openArray[bool]) =
   let d = y.shape[^1]
