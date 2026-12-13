@@ -45,4 +45,6 @@ Aucun retrait de symbole M9.
 | NEON/SVE | `backend/arm/`, aarch64 / Apple Silicon |
 | OS Linux | pages larges, affinité, topologie |
 | macOS/Windows | modules OS + jobs CI |
+| OS Linux | `backend/os/linux.nim` : alloc alignée, huge pages, affinité, topologie, timer |
+| macOS/Windows | modules OS + jobs CI |
 | INT8 | VNNI / dotprod pour QuantLinear |
