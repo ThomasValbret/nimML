@@ -118,3 +118,50 @@ jobs:
       - name: Codes de sortie
         if: always()
         run: echo "job=test-pool-stress conclusion=${{ job.status }}"
+  test-macos:
+    # Qualification OS macOS (sous-ensemble : ISA + couche OS). N'altère pas les jobs Linux.
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.4.0'
+      - run: nim --version
+      - run: uname -m
+      - name: Publier ISA détectée
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
+      - name: Couche OS hôte
+        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_os_host tests/test_os_host.nim
+      - name: Suite portable (smoke)
+        run: nimble test -y
+      - name: Codes de sortie
+        if: always()
+        run: echo "job=test-macos conclusion=${{ job.status }}"
+  test-windows:
+    # Qualification OS Windows (sous-ensemble). N'altère pas les jobs Linux.
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.4.0'
+      - run: nim --version
+      - name: Publier ISA détectée
+        shell: bash
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
+      - name: Couche OS hôte
+        shell: bash
+        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_os_host tests/test_os_host.nim
+      - name: Suite portable (smoke)
+        shell: bash
+        run: nimble test -y
+      - name: Codes de sortie
+        if: always()
+        shell: bash
+        run: echo "job=test-windows conclusion=${{ job.status }}"

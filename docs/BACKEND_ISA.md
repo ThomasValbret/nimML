@@ -46,5 +46,5 @@ Aucun retrait de symbole M9.
 | OS Linux | pages larges, affinité, topologie |
 | macOS/Windows | modules OS + jobs CI |
 | OS Linux | `backend/os/linux.nim` : alloc alignée, huge pages, affinité, topologie, timer |
-| macOS/Windows | modules OS + jobs CI |
+| macOS/Windows | `backend/os/macos.nim`, `windows.nim` + jobs CI `test-macos` / `test-windows` |
 | INT8 | VNNI / dotprod pour QuantLinear |
