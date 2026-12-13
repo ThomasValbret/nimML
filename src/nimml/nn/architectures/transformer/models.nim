@@ -1,6 +1,7 @@
 ## T15 — LM / classifier / seq2seq + génération + pertes tokens.
 import std/math
 import ../../../core/[alloc,tensor,token_ids]
+import ../../../ops/gemm
 import ../../layer
 import ../../../optim/optimizer
 import ../../../data/rng
@@ -49,18 +50,75 @@ method backward*(m: TokenBackbone,gy: Tensor): Tensor =
     result = backward(m.blocks[i],result)
   result = backward(m.embedding,backward(m.position,result))
 
+type TiedLmHeadLayer* = ref object of SeqLinearLayer
+  ## LM head with W = Eᵀ (shared embedding table). Own params = bias only.
+  embedding*: TokenEmbeddingLayer
+  cacheX: Tensor
+
+proc tiedLmHead*(emb: TokenEmbeddingLayer, name = "lmHead"): TiedLmHeadLayer =
+  trCheck(emb != nil and emb.vocab > 0 and emb.d > 0, "tied head embedding")
+  result = TiedLmHeadLayer(name: name, training: true, inF: emb.d, outF: emb.vocab,
+                           embedding: emb)
+  result.params = @[zeros([emb.vocab])]
+  result.grads = @[zeros([emb.vocab])]
+
+method forward*(l: TiedLmHeadLayer, x: Tensor): Tensor =
+  ## y = x @ Eᵀ + b  (E is [V,D]).
+  trCheck(x.shape.len in {2,3} and x.shape[^1] == l.inF, "tied head shape")
+  let rows = x.numel div l.inF
+  trCheck(rows > 0, "empty tied projection")
+  let xc = x.contiguous
+  let x2 = xc.reshape([rows, l.inF])
+  let y2 = zeros([rows, l.outF])
+  matmulBA(y2, x2, l.embedding.params[0])
+  for i in 0..<rows:
+    for j in 0..<l.outF:
+      y2.basePtr[i*l.outF+j] += l.params[0].basePtr[j]
+  var shape = x.shape
+  shape[^1] = l.outF
+  result = y2.reshape(shape)
+  l.cacheX = if l.training: trCopy(xc) else: nil
+
+method backward*(l: TiedLmHeadLayer, gy: Tensor): Tensor =
+  trCheck(l.cacheX != nil, "tied head backward without training forward")
+  var expected = l.cacheX.shape
+  expected[^1] = l.outF
+  trCheck(gy.shape == expected, "tied head gradient shape")
+  let rows = l.cacheX.numel div l.inF
+  let x2 = l.cacheX.reshape([rows, l.inF])
+  let gc = gy.contiguous
+  let g2 = gc.reshape([rows, l.outF])
+  let dx = zeros([rows, l.inF])
+  # dx = gy @ E
+  matmul(dx, g2, l.embedding.params[0])
+  # dE = gyᵀ @ x  (E is [V,D])
+  let gt = g2.transpose.contiguous
+  matmulAccum(l.embedding.grads[0], gt, x2)
+  for i in 0..<rows:
+    for j in 0..<l.outF:
+      l.grads[0].basePtr[j] += g2.basePtr[i*l.outF+j]
+  result = dx.reshape(l.cacheX.shape)
+  l.cacheX = nil
+
 type LanguageModelLayer* = ref object of Layer
   backbone*: TokenBackbone
   head*: SeqLinearLayer
   headQuant*: Layer ## optional INT4/INT8 LM head for eval
+  tiedEmbeddings*: bool
+  loraHead*: Layer ## optional LoRA wrapper around `head` (see nn/layers/lora)
   revision*: uint64
 
 proc languageModel*(vocab,maxLen,depth: int,cfg: TransformerConfig,
-                    pos = pkLearned,padId = -1): LanguageModelLayer =
+                    pos = pkLearned,padId = -1,
+                    tieEmbeddings = false): LanguageModelLayer =
   trCheck(cfg.causal,"language model needs causal attention")
-  result = LanguageModelLayer(name: "languageModel",training: true)
+  result = LanguageModelLayer(name: "languageModel",training: true,
+                              tiedEmbeddings: tieEmbeddings)
   result.backbone = tokenBackbone(vocab,maxLen,depth,cfg,pos,padId)
-  result.head = seqLinear(cfg.d,vocab,"lmHead")
+  if tieEmbeddings:
+    result.head = tiedLmHead(result.backbone.embedding, "lmHead")
+  else:
+    result.head = seqLinear(cfg.d,vocab,"lmHead")
   attach(result,result.backbone); attach(result,result.head)
 
 proc lmHeadForward(m: LanguageModelLayer, h: Tensor): Tensor =
@@ -68,12 +126,20 @@ proc lmHeadForward(m: LanguageModelLayer, h: Tensor): Tensor =
     trCheck(not m.training, "quantized LM head is eval-only")
     m.headQuant.training = false
     return forward(m.headQuant, h)
+  if m.loraHead != nil:
+    m.loraHead.training = m.training
+    return forward(m.loraHead, h)
   m.head.training = m.training
   forward(m.head, h)
+
+proc lmHeadBackward(m: LanguageModelLayer, gy: Tensor): Tensor =
+  trCheck(m.headQuant == nil, "quantized LM cannot train")
+  if m.loraHead != nil: backward(m.loraHead, gy) else: backward(m.head, gy)
 
 proc forwardMasked*(m: LanguageModelLayer,ids: TokenIds,lengths: seq[int]): Tensor =
   m.backbone.training = m.training
   if m.training: trCheck(m.headQuant == nil, "quantized LM cannot train")
+  if m.loraHead != nil: m.loraHead.training = m.training
   lmHeadForward(m, m.backbone.forwardMasked(ids,lengths))
 
 proc forwardMasked*(m: LanguageModelLayer,ids: Tensor,lengths: seq[int]): Tensor =
@@ -82,7 +148,7 @@ proc forwardMasked*(m: LanguageModelLayer,ids: Tensor,lengths: seq[int]): Tensor
 method forward*(m: LanguageModelLayer,ids: Tensor): Tensor = m.forwardMasked(ids,@[])
 method backward*(m: LanguageModelLayer,gy: Tensor): Tensor =
   trCheck(m.headQuant == nil, "quantized LM cannot train")
-  backward(m.backbone,backward(m.head,gy))
+  backward(m.backbone, lmHeadBackward(m, gy))
 
 proc weightsChanged*(m: LanguageModelLayer) =
   trCheck(m.revision < high(uint64),"revision overflow")
