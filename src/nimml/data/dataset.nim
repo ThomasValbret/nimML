@@ -28,6 +28,12 @@ method len*(ds: Dataset): int {.base.} = ds.n
 method get*(ds: Dataset, i: int): tuple[x, y: Tensor] {.base.} =
   raise newException(ValueError, "get: méthode abstraite")
 
+method copySampleInto*(ds: Dataset, i: int, xDst, yDst: Tensor) {.base.} =
+  ## Copie l'échantillon i dans des destinations préallouées (évite alloc batch).
+  let (x, y) = ds.get(i)
+  xDst.copyInto(x)
+  yDst.copyInto(y)
+
 # -------------------------------------------------------- TensorDataset
 proc tensorDataset*(x, y: Tensor, desc = ""): TensorDataset =
   doAssert x.shape.len >= 1 and x.shape[0] == y.shape[0]
@@ -46,6 +52,20 @@ method get*(ds: TensorDataset, i: int): tuple[x, y: Tensor] =
   y.copyInto(ySl.contiguous)
   (x, y)
 
+method copySampleInto*(ds: TensorDataset, i: int, xDst, yDst: Tensor) =
+  doAssert i >= 0 and i < ds.n
+  let xSl = ds.xs.slice(0, i, i + 1)
+  let ySl = ds.ys.slice(0, i, i + 1)
+  ## xDst/yDst : formes per-sample ou [1, …] (ligne de batch).
+  if xDst.shape == xSl.shape:
+    xDst.copyInto(xSl)
+  else:
+    xDst.copyInto(xSl.contiguous.reshape(xDst.shape))
+  if yDst.shape == ySl.shape:
+    yDst.copyInto(ySl)
+  else:
+    yDst.copyInto(ySl.contiguous.reshape(yDst.shape))
+
 # -------------------------------------------------------- Subset
 proc subset*(parent: Dataset, indices: seq[int]): Subset =
   for i in indices: doAssert i >= 0 and i < parent.len
@@ -55,6 +75,9 @@ proc subset*(parent: Dataset, indices: seq[int]): Subset =
 method len*(ds: Subset): int = ds.n
 method get*(ds: Subset, i: int): tuple[x, y: Tensor] =
   ds.parent.get(ds.indices[i])
+
+method copySampleInto*(ds: Subset, i: int, xDst, yDst: Tensor) =
+  ds.parent.copySampleInto(ds.indices[i], xDst, yDst)
 
 # -------------------------------------------------------- Concat
 proc concatDatasets*(parts: seq[Dataset]): Concat =
@@ -70,6 +93,12 @@ method get*(ds: Concat, i: int): tuple[x, y: Tensor] =
   while k > 0 and ds.offsets[k] > i: dec k
   ds.parts[k].get(i - ds.offsets[k])
 
+method copySampleInto*(ds: Concat, i: int, xDst, yDst: Tensor) =
+  doAssert i >= 0 and i < ds.n
+  var k = ds.offsets.len - 1
+  while k > 0 and ds.offsets[k] > i: dec k
+  ds.parts[k].copySampleInto(i - ds.offsets[k], xDst, yDst)
+
 # -------------------------------------------------------- Mapped
 proc mapped*(parent: Dataset, fnx: TransformFn, fny: TransformFn = nil): MappedDataset =
   MappedDataset(n: parent.len, parent: parent, fnx: fnx, fny: fny,
@@ -81,6 +110,12 @@ method get*(ds: MappedDataset, i: int): tuple[x, y: Tensor] =
   result = ds.parent.get(i)
   if not ds.fnx.isNil: result.x = ds.fnx(result.x)
   if not ds.fny.isNil: result.y = ds.fny(result.y)
+
+method copySampleInto*(ds: MappedDataset, i: int, xDst, yDst: Tensor) =
+  ## Transformes : chemin get (peut allouer) puis copie.
+  let (x, y) = ds.get(i)
+  xDst.copyInto(x)
+  yDst.copyInto(y)
 
 # -------------------------------------------------------- Split
 proc trainTestSplit*(ds: Dataset, testFrac: float32,

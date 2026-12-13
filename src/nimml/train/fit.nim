@@ -87,11 +87,21 @@ proc stepGrads(model: Model): seq[Tensor] =
     return s.scratch
   model.grads
 
+proc accumStepsOf(model: Model): int =
+  let s = getSetup(model)
+  if s != nil and s.accumSteps > 1: s.accumSteps else: 1
+
 proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
-                mode: DiffMode, clipMax: Scalar): float32 =
-  ## Une étape d'entraînement. Exposée pour les tests (équivalence / prepare).
+                mode: DiffMode, clipMax: Scalar,
+                accumIndex = 0, doStep = true,
+                accumScale = 0.0'f32): float32 =
+  ## Une étape d'entraînement. `accumIndex` / `doStep` : micro-lots
+  ## (zéro au premier, fusedStep au dernier si doStep).
+  ## `accumScale` : facteur appliqué aux grads avant step (0 → 1/N config).
   assertUniformDiffMode(model)
-  zeroModelGrads(model)
+  let accumN = accumStepsOf(model)
+  if accumIndex == 0:
+    zeroModelGrads(model)
   case mode
   of dmManual:
     if model.hasAutogradBound:
@@ -102,9 +112,13 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
     let lg = computeGrad(loss, pred, yb)
     discard backward(model, lg)
     let gs = stepGrads(model)
-    if clipMax > 0.0'f32:
-      discard clipGradNorm(model.params, gs, clipMax)
-    step(opt, model.params, gs)
+    if doStep:
+      var sc = accumScale
+      if sc == 0.0'f32 and accumN > 1:
+        sc = 1.0'f32 / Scalar(accumIndex + 1)
+      if sc > 0.0'f32 and sc != 1.0'f32:
+        scaleGrads(gs, sc)
+      fusedStep(opt, model.params, gs, clipMax, zeroAfter = true)
   of dmAutograd:
     if not model.hasAutogradBound:
       bindAutograd(model)
@@ -113,9 +127,13 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
     result = lossT.basePtr[0]
     backward(lossT)
     let gs = stepGrads(model)
-    if clipMax > 0.0'f32:
-      discard clipGradNorm(model.params, gs, clipMax)
-    step(opt, model.params, gs)
+    if doStep:
+      var sc = accumScale
+      if sc == 0.0'f32 and accumN > 1:
+        sc = 1.0'f32 / Scalar(accumIndex + 1)
+      if sc > 0.0'f32 and sc != 1.0'f32:
+        scaleGrads(gs, sc)
+      fusedStep(opt, model.params, gs, clipMax, zeroAfter = true)
 
 proc ensureCallbacks(cbs: var seq[Callback], valDl: DataLoader,
                      earlyStopPatience: int, earlyStopMinDelta: float32,
@@ -207,12 +225,22 @@ proc fit*(model: Model,
     var sumLoss: float64 = 0
     var seen = 0
     ctx.batches = trainDl.numBatches
+    let accumN = accumStepsOf(model)
+    var accumIdx = 0
     try:
       for k in 0..<trainDl.numBatches:
         ctx.batch = k
         fireBatchBegin(cbs, ctx)
         let (xb, yb) = takeBatch(trainDl, k)
-        let batchLoss = trainStep(model, xb, yb, loss, opt, mode, clipMax)
+        let isLastBatch = k + 1 == trainDl.numBatches
+        let doOpt = (accumIdx + 1 >= accumN) or isLastBatch
+        let sc =
+          if doOpt and accumN > 1: 1.0'f32 / Scalar(accumIdx + 1)
+          else: 0.0'f32
+        let batchLoss = trainStep(model, xb, yb, loss, opt, mode, clipMax,
+                                  accumIdx, doOpt, sc)
+        if doOpt: accumIdx = 0
+        else: inc accumIdx
         let n = xb.shape[0]
         sumLoss += float64(batchLoss) * float64(n)
         seen += n

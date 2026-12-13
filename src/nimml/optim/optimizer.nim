@@ -143,3 +143,59 @@ proc clipGradValue*(grads: openArray[Tensor], lo, hi: Scalar) =
     for i in 0..<g.numel:
       if p[i] < lo: p[i] = lo
       elif p[i] > hi: p[i] = hi
+
+proc fusedStep*(o: Optimizer, params, grads: openArray[Tensor],
+                clipMax: Scalar = 0.0'f32, zeroAfter = true) =
+  ## Clip (si demandé) + Adam/SGD + zéro des gradients en une passe sur chaque tenseur.
+  ## Le calcul de la norme globale (clip) reste une passe préalable O(params).
+  doAssert params.len == grads.len, "fusedStep: params/grads de tailles différentes"
+  var scale = 1.0'f32
+  if clipMax > 0.0'f32:
+    let nrm = gradNorm(params, grads)
+    if nrm > clipMax:
+      scale = clipMax / (nrm + 1e-6'f32)
+
+  inc o.t
+  let bc1 = Scalar(1.0 - pow(float64(o.beta1), float64(o.t)))
+  let bc2 = Scalar(1.0 - pow(float64(o.beta2), float64(o.t)))
+
+  for k in 0..<params.len:
+    let p = params[k]
+    let g = grads[k]
+    if p == nil or g == nil: continue
+    if p.shape != g.shape or not p.isContiguous or not g.isContiguous:
+      raise newException(ValueError, "fusedStep: param/grad de tailles différentes")
+    let n = p.numel
+    if n == 0: continue
+    if scale != 1.0'f32:
+      scalePS(g.basePtr, g.basePtr, scale, n)
+    let key = k
+    case o.kind
+    of oSGD:
+      if o.momentum == 0.0'f32:
+        if o.wd != 0.0'f32:
+          scaleInPlace(p, Scalar(1.0 - float64(o.lr) * float64(o.wd)))
+        axpy(p, g, -o.lr)
+      else:
+        if not o.stateM.hasKey(key): o.stateM[key] = zeros(p.shape)
+        sgdMomPS(p.basePtr, g.basePtr, o.stateM[key].basePtr, n,
+                 o.lr, o.momentum, o.wd)
+    of oRMSProp:
+      if not o.stateV.hasKey(key): o.stateV[key] = zeros(p.shape)
+      rmspropPS(p.basePtr, g.basePtr, o.stateV[key].basePtr, n,
+                o.lr, o.beta2, o.eps, o.wd)
+    of oAdam, oAdamW:
+      if not o.stateM.hasKey(key):
+        o.stateM[key] = zeros(p.shape)
+        o.stateV[key] = zeros(p.shape)
+      adamPS(p.basePtr, g.basePtr, o.stateM[key].basePtr, o.stateV[key].basePtr,
+             n, o.lr, o.beta1, o.beta2, o.eps, bc1, bc2, o.wd,
+             o.kind == oAdamW)
+    if zeroAfter:
+      g.fill(0.0)
+
+proc scaleGrads*(grads: openArray[Tensor], s: Scalar) =
+  ## Multiplie tous les gradients (ex. 1/N pour micro-lots).
+  if s == 1.0'f32: return
+  for g in grads:
+    if g != nil: scaleInPlace(g, s)

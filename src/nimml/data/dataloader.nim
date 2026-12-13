@@ -1,7 +1,8 @@
 ## DataLoader : itérateur de (xb, yb) avec shuffle optionnel.
 ## Prefetch (M6r) : thread producteur, file bornée, arrêt propre,
 ## propagation d'erreurs. `prefetchDepth == 0` = synchrone (défaut).
-## `makeBatch` alloue un batch frais (sûr pour fit).
+## `fillBatch` remplit les buffers préalloués (chemin sync 0-alloc batch) ;
+## `makeBatch` alloue un batch frais (prefetch / API legacy).
 import std/locks
 import ../core/tensor
 import ./[rng, dataset]
@@ -26,6 +27,7 @@ type
     indices*: seq[int]
     epoch*: int
     prefetchDepth*: int
+    fillSlot: int ## alterne xb/xb2 pour fillBatch
     # État prefetch (initialisé seulement si prefetchDepth > 0).
     pfLock: Lock
     pfCanPush, pfCanPop: Cond
@@ -68,6 +70,25 @@ proc makeBatch*(dl: DataLoader, k: int): tuple[x, y: Tensor] =
     let (x, y) = dl.ds.get(dl.indices[start + i])
     result.x.slice(0, i, i + 1).copyInto(x)
     result.y.slice(0, i, i + 1).copyInto(y)
+
+proc fillBatch*(dl: DataLoader, k: int): tuple[x, y: Tensor] =
+  ## Remplit un buffer préalloué (xb/yb ou xb2/yb2) — sans allouer le batch.
+  ## Retourne une vue [n, …] (n ≤ batchSize) sur ce buffer.
+  doAssert k >= 0 and k < dl.numBatches
+  let start = k * dl.batchSize
+  let stop = min(start + dl.batchSize, dl.ds.len)
+  let n = stop - start
+  let slot = dl.fillSlot and 1
+  dl.fillSlot = 1 - slot
+  let xb = if slot == 0: dl.xb else: dl.xb2
+  let yb = if slot == 0: dl.yb else: dl.yb2
+  for i in 0..<n:
+    copySampleInto(dl.ds, dl.indices[start + i],
+                   xb.slice(0, i, i + 1), yb.slice(0, i, i + 1))
+  if n == dl.batchSize:
+    (xb, yb)
+  else:
+    (xb.slice(0, 0, n), yb.slice(0, 0, n))
 
 proc pfPush(dl: DataLoader, msg: PrefetchMsg) =
   acquire(dl.pfLock)
@@ -161,9 +182,9 @@ proc startPrefetch*(dl: DataLoader) =
   dl.pfThreadActive = true
 
 proc takeBatch*(dl: DataLoader, k: int): tuple[x, y: Tensor] =
-  ## Prochain batch de l'époque : file prefetch si active, sinon `makeBatch`.
+  ## Prochain batch de l'époque : file prefetch si active, sinon `fillBatch`.
   if dl.prefetchDepth <= 0:
-    return makeBatch(dl, k)
+    return fillBatch(dl, k)
   doAssert k == dl.pfConsume, "takeBatch: ordre prefetch violé"
   let msg = pfPop(dl)
   if msg.err.len > 0:
