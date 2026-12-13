@@ -108,21 +108,25 @@ proc hardwareNeon*: bool =
   else:
     false
 
+when (defined(arm64) or defined(aarch64)) and defined(linux):
+  # Sans header dans importc : l'emit+auxv provoquait « incompatible implicit declaration »
+  # sur aarch64-linux (glibc). Constantes AT_HWCAP / AT_HWCAP2 = 16 / 26.
+  proc getauxval(atype: culong): culong {.importc: "getauxval", cdecl.}
+  const
+    AtHwcap = 16.culong
+    AtHwcap2 = 26.culong
+    HwcapSve = 1.culong shl 22
+    Hwcap2Asimddp = 1.culong shl 4
+
 proc hardwareSve*: bool =
   ## SVE via AT_HWCAP (Linux). Absent sur Apple Silicon actuel.
   when defined(arm64) or defined(aarch64):
     when defined(macosx):
       false
+    elif defined(linux):
+      (getauxval(AtHwcap) and HwcapSve) != 0
     else:
-      var hw: culong
-      {.emit: """
-        #include <sys/auxv.h>
-        #ifndef HWCAP_SVE
-        #define HWCAP_SVE (1 << 22)
-        #endif
-        `hw` = (unsigned long)getauxval(AT_HWCAP);
-      """.}
-      (hw and (1.culong shl 22)) != 0
+      false
   else:
     false
 
@@ -131,16 +135,10 @@ proc hardwareDotProd*: bool =
   when defined(arm64) or defined(aarch64):
     when defined(macosx):
       true
+    elif defined(linux):
+      (getauxval(AtHwcap2) and Hwcap2Asimddp) != 0
     else:
-      var hw2: culong
-      {.emit: """
-        #include <sys/auxv.h>
-        #ifndef HWCAP2_ASIMDDP
-        #define HWCAP2_ASIMDDP (1 << 4)
-        #endif
-        `hw2` = (unsigned long)getauxval(AT_HWCAP2);
-      """.}
-      (hw2 and (1.culong shl 4)) != 0
+      false
   else:
     false
 
