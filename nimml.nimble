@@ -73,8 +73,8 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_mlp_fused tests/test_mlp_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_train_fused tests/test_train_fused.nim"
 
-# M8r: ASan/UBSan sur un sous-ensemble (pool, prefetch, safetensors, hygiène).
-# gcc (pas clang) : la TU AVX2 s'appuie sur #pragma GCC target.
+# M8r: ASan/UBSan sur un sous-ensemble (pool, prefetch, safetensors, hygiène, ISA).
+# gcc (pas clang) : les TU AVX2/AVX-512 s'appuient sur #pragma GCC target.
 # -fno-sanitize=null : faux positif UBSan sur le threadvar nimErrorFlag de Nim.
 task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanitizer":
   let san = "--passC:-fsanitize=address,undefined --passC:-fno-sanitize=null --passL:-fsanitize=address,undefined"
@@ -92,6 +92,8 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
        " -o:build/test_mlp_fused_asan tests/test_mlp_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_train_fused_asan tests/test_train_fused.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_isa_dispatch_asan tests/test_isa_dispatch.nim"
 
 # M8r: bornes runtime (pas de -d:release ni -d:danger).
 task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
@@ -109,6 +111,8 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_mlp_fused_bounds tests/test_mlp_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_train_fused_bounds tests/test_train_fused.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_isa_dispatch_bounds tests/test_isa_dispatch.nim"
 
 task testPoolStress, "Stress répété du pool de threads (M8r, alternative TSan)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm " &

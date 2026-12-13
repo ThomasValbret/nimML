@@ -1,8 +1,8 @@
-## Banc reproductible CPU (GEMM + residual/linear) — audit v2 P2/P3.
+## Banc reproductible CPU (GEMM + bande passante).
 ## Usage:
 ##   nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release \
 ##     --passC:-O3 --passL:-lm -o:build/bench_cpu tools/bench_cpu.nim
-##   nim c -r ... --passC:-mavx2 --passC:-mfma -o:build/bench_cpu_avx2 tools/bench_cpu.nim
+## Le scaling threads détaillé arrive avec la couche OS (affinité / taille de pool).
 import std/[times, strformat, algorithm, cpuinfo]
 import nimml
 
@@ -55,11 +55,29 @@ proc benchSeqLinear(batch, seqLen, dIn, dOut, warmup, reps: int): float64 =
     samples[i] = epochTime() - t0
   median(samples) * 1e3
 
+proc benchBandwidth(nWords, warmup, reps: int): float64 =
+  ## Lecture-écriture séquentielle (Go/s approximatif).
+  var a = empty([nWords]); a.randomUniformInPlace(-1.0, 1.0)
+  var b = empty([nWords])
+  let pa = a.basePtr
+  let pb = b.basePtr
+  for _ in 0..<warmup:
+    for i in 0..<nWords: pb[i] = pa[i]
+  var samples = newSeq[float64](reps)
+  for r in 0..<reps:
+    let t0 = epochTime()
+    for i in 0..<nWords: pb[i] = pa[i]
+    samples[r] = epochTime() - t0
+  let med = median(samples)
+  if med <= 0: return 0.0
+  # 2 × float32 octets
+  (2.0 * float64(nWords) * 4.0) / (med * 1e9)
+
 proc main() =
-  let profile =
-    when defined(avx2): "avx2-dispatch"
-    else: "portable"
-  echo &"nimML CPU bench profile={profile} isa={cpuIsaName(activeIsa())} nim={NimVersion} cpus={countProcessors()}"
+  let cache = detectCpuCacheInfo()
+  echo &"nimML CPU bench isa={cpuIsaName(activeIsa())} nim={NimVersion} cpus={countProcessors()}"
+  echo &"features avx2={hardwareAvx2Fma()} avx512={hardwareAvx512Fma()} vnni={hardwareAvx512Vnni()} bf16={hardwareAvx512Bf16()}"
+  echo &"cache_bytes L1d={cache.l1Data} L2={cache.l2} L3={cache.l3}"
   echo "shape,ms_median,gflops_median"
   for (m, k, n) in [(64, 64, 64), (256, 256, 256), (512, 512, 512), (128, 1024, 128)]:
     let (ms, gf) = benchMatmul(m, k, n, warmup = 3, reps = 9)
@@ -68,6 +86,8 @@ proc main() =
   echo &"residual_1M,{rMs:.4f},0"
   let lMs = benchSeqLinear(8, 64, 256, 256, warmup = 3, reps = 9)
   echo &"seqLinear_8x64x256,{lMs:.4f},0"
+  let bw = benchBandwidth(1 shl 22, warmup = 2, reps = 7)
+  echo &"bandwidth_16MiB_GBs,{bw:.3f},0"
 
 when isMainModule:
   main()

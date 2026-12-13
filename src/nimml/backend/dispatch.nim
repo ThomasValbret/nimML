@@ -1,9 +1,12 @@
-## Dispatch ISA à l'exécution : scalaire toujours, AVX2/FMA si détecté (M9).
+## Dispatch ISA à l'exécution : scalaire → AVX2 → AVX-512 (repli portable).
+## Contrat public stable : mêmes signatures `dispatch*PS` / `dispatchMicro8x8`.
+## API étendue (non cassante) : `isaAvx512Fma`, `hardwareAvx512*`, `detectCpuCacheInfo`.
 import ../core/alloc
 import ./cpu_features
 import ./scalar/kernels
 when defined(amd64) or defined(i386):
   import ./x86/kernels_avx2
+  import ./x86/kernels_avx512
 
 export cpu_features
 
@@ -23,12 +26,24 @@ proc activeIsa*: CpuIsa =
   gActiveIsa
 
 proc forceIsaForTests*(isa: CpuIsa) =
-  ## Tests : force le chemin (AVX2 ignoré si matériel incapable).
-  if isa == isaAvx2Fma and not hardwareAvx2Fma():
+  ## Tests : force le chemin (ISA ignorée si matériel incapable).
+  case isa
+  of isaAvx512Fma:
+    if hardwareAvx512Fma(): gActiveIsa = isaAvx512Fma
+    elif hardwareAvx2Fma(): gActiveIsa = isaAvx2Fma
+    else: gActiveIsa = isaScalar
+  of isaAvx2Fma:
+    if hardwareAvx2Fma(): gActiveIsa = isaAvx2Fma
+    else: gActiveIsa = isaScalar
+  of isaScalar:
     gActiveIsa = isaScalar
-  else:
-    gActiveIsa = isa
   gDispatchReady = true
+
+template useAvx512(): bool =
+  when defined(amd64) or defined(i386):
+    activeIsa() == isaAvx512Fma
+  else:
+    false
 
 template useAvx2(): bool =
   when defined(amd64) or defined(i386):
@@ -38,96 +53,128 @@ template useAvx2(): bool =
 
 proc dispatchAddPS*(d, a, b: P; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_add_ps(d, a, b, n.int64); return
     if useAvx2():
       nml_avx2_add_ps(d, a, b, n.int64); return
   scalarAddPS(d, a, b, n)
 
 proc dispatchSubPS*(d, a, b: P; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_sub_ps(d, a, b, n.int64); return
     if useAvx2():
       nml_avx2_sub_ps(d, a, b, n.int64); return
   scalarSubPS(d, a, b, n)
 
 proc dispatchMulPS*(d, a, b: P; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_mul_ps(d, a, b, n.int64); return
     if useAvx2():
       nml_avx2_mul_ps(d, a, b, n.int64); return
   scalarMulPS(d, a, b, n)
 
 proc dispatchScalePS*(d, a: P; s: Scalar; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_scale_ps(d, a, s, n.int64); return
     if useAvx2():
       nml_avx2_scale_ps(d, a, s, n.int64); return
   scalarScalePS(d, a, s, n)
 
 proc dispatchAxpyPS*(y, x: P; a: Scalar; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_axpy_ps(y, x, a, n.int64); return
     if useAvx2():
       nml_avx2_axpy_ps(y, x, a, n.int64); return
   scalarAxpyPS(y, x, a, n)
 
 proc dispatchSumRangePS*(p: P; n: int): Scalar =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      return nml_avx512_sum_range_ps(p, n.int64)
     if useAvx2():
       return nml_avx2_sum_range_ps(p, n.int64)
   scalarSumRangePS(p, n)
 
 proc dispatchDotRangePS*(a, b: P; n: int): Scalar =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      return nml_avx512_dot_range_ps(a, b, n.int64)
     if useAvx2():
       return nml_avx2_dot_range_ps(a, b, n.int64)
   scalarDotRangePS(a, b, n)
 
 proc dispatchExpPS*(d, a: P; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_exp_ps(d, a, n.int64); return
     if useAvx2():
       nml_avx2_exp_ps(d, a, n.int64); return
   scalarExpPS(d, a, n)
 
 proc dispatchLogPS*(d, a: P; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_log_ps(d, a, n.int64); return
     if useAvx2():
       nml_avx2_log_ps(d, a, n.int64); return
   scalarLogPS(d, a, n)
 
 proc dispatchSigmoidPS*(d, a: P; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_sigmoid_ps(d, a, n.int64); return
     if useAvx2():
       nml_avx2_sigmoid_ps(d, a, n.int64); return
   scalarSigmoidPS(d, a, n)
 
 proc dispatchTanhPS*(d, a: P; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_tanh_ps(d, a, n.int64); return
     if useAvx2():
       nml_avx2_tanh_ps(d, a, n.int64); return
   scalarTanhPS(d, a, n)
 
 proc dispatchReluPS*(d, a: P; n: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_relu_ps(d, a, n.int64); return
     if useAvx2():
       nml_avx2_relu_ps(d, a, n.int64); return
   scalarReluPS(d, a, n)
 
 proc dispatchAddBiasRowsPS*(y, bias: P; rows, cols: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_add_bias_rows_ps(y, bias, rows.int64, cols.int64); return
     if useAvx2():
       nml_avx2_add_bias_rows_ps(y, bias, rows.int64, cols.int64); return
   scalarAddBiasRowsPS(y, bias, rows, cols)
 
 proc dispatchAddBiasRowsGradPS*(gb, gy: P; rows, cols: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_add_bias_rows_grad_ps(gb, gy, rows.int64, cols.int64); return
     if useAvx2():
       nml_avx2_add_bias_rows_grad_ps(gb, gy, rows.int64, cols.int64); return
   scalarAddBiasRowsGradPS(gb, gy, rows, cols)
 
 proc dispatchSgdMomPS*(p, g, buf: P; n: int; lr, momentum, wd: Scalar) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_sgd_mom_ps(p, g, buf, n.int64, lr, momentum, wd); return
     if useAvx2():
       nml_avx2_sgd_mom_ps(p, g, buf, n.int64, lr, momentum, wd); return
   scalarSgdMomPS(p, g, buf, n, lr, momentum, wd)
 
 proc dispatchRmspropPS*(p, g, v: P; n: int; lr, alpha, eps, wd: Scalar) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_rmsprop_ps(p, g, v, n.int64, lr, alpha, eps, wd); return
     if useAvx2():
       nml_avx2_rmsprop_ps(p, g, v, n.int64, lr, alpha, eps, wd); return
   scalarRmspropPS(p, g, v, n, lr, alpha, eps, wd)
@@ -135,6 +182,9 @@ proc dispatchRmspropPS*(p, g, v: P; n: int; lr, alpha, eps, wd: Scalar) =
 proc dispatchAdamPS*(p, g, m, v: P; n: int; lr, b1, b2, eps, bc1, bc2, wd: Scalar;
                      decoupled: bool) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_adam_ps(p, g, m, v, n.int64, lr, b1, b2, eps, bc1, bc2, wd,
+                         cint(if decoupled: 1 else: 0)); return
     if useAvx2():
       nml_avx2_adam_ps(p, g, m, v, n.int64, lr, b1, b2, eps, bc1, bc2, wd,
                        cint(if decoupled: 1 else: 0)); return
@@ -142,6 +192,8 @@ proc dispatchAdamPS*(p, g, m, v: P; n: int; lr, b1, b2, eps, bc1, bc2, wd: Scala
 
 proc dispatchMicro8x8*(c: P; ldc: int; ap, b: P; ldb, kc: int) =
   when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_micro8x8(c, ldc.int64, ap, b, ldb.int64, kc.int64); return
     if useAvx2():
       nml_avx2_micro8x8(c, ldc.int64, ap, b, ldb.int64, kc.int64); return
   scalarMicro8x8(c, ldc, ap, b, ldb, kc)
