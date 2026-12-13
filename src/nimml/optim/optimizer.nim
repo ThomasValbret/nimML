@@ -1,6 +1,8 @@
 ## Optimiseurs : SGD(+momentum), RMSProp, Adam, AdamW.
-## L'état momentané est indexé par l'identité (`pointer`) du tenseur paramètre :
-## remplacer un paramètre sans `resetState` laisse une entrée orpheline.
+## L'état momentané est indexé par la clé stable `paramIndex` (position dans
+## la liste plate `params` passée à `step`) — pas par pointeur Tensor.
+## Remplacer / réordonner les paramètres sans `resetState` / `warmState`
+## laisse des entrées orphelines ou mal alignées.
 import std/[tables, math]
 import ../core/[alloc, tensor]
 import ../ops/[simd, elementwise, reduce]
@@ -17,30 +19,71 @@ type
     eps*: Scalar
     wd*: Scalar
     t*: int
-    stateM*: Table[pointer, Tensor]
-    stateV*: Table[pointer, Tensor]
+    stateM*: Table[int, Tensor]
+    stateV*: Table[int, Tensor]
+
+  ## Instantané des moments (reprise / restore best).
+  OptStateSnap* = object
+    t*: int
+    stateM*: Table[int, Tensor]
+    stateV*: Table[int, Tensor]
 
 proc sgd*(lr = 1e-2'f32, momentum = 0.0'f32, wd = 0.0'f32): Optimizer =
   Optimizer(kind: oSGD, lr: lr, momentum: momentum, wd: wd,
-            stateM: initTable[pointer, Tensor](), stateV: initTable[pointer, Tensor]())
+            stateM: initTable[int, Tensor](), stateV: initTable[int, Tensor]())
 
 proc rmsprop*(lr = 1e-3'f32, beta2 = 0.99'f32, eps = 1e-8'f32,
               wd = 0.0'f32): Optimizer =
   Optimizer(kind: oRMSProp, lr: lr, beta2: beta2, eps: eps, wd: wd,
-            stateM: initTable[pointer, Tensor](), stateV: initTable[pointer, Tensor]())
+            stateM: initTable[int, Tensor](), stateV: initTable[int, Tensor]())
 
 proc adam*(lr = 1e-3'f32, beta1 = 0.9'f32, beta2 = 0.999'f32,
            eps = 1e-8'f32, wd = 0.0'f32): Optimizer =
   Optimizer(kind: oAdam, lr: lr, beta1: beta1, beta2: beta2, eps: eps, wd: wd,
-            stateM: initTable[pointer, Tensor](), stateV: initTable[pointer, Tensor]())
+            stateM: initTable[int, Tensor](), stateV: initTable[int, Tensor]())
 
 proc adamw*(lr = 1e-3'f32, beta1 = 0.9'f32, beta2 = 0.999'f32,
             eps = 1e-8'f32, wd = 1e-2'f32): Optimizer =
   Optimizer(kind: oAdamW, lr: lr, beta1: beta1, beta2: beta2, eps: eps, wd: wd,
-            stateM: initTable[pointer, Tensor](), stateV: initTable[pointer, Tensor]())
+            stateM: initTable[int, Tensor](), stateV: initTable[int, Tensor]())
 
 proc resetState*(o: Optimizer) =
   o.stateM.clear(); o.stateV.clear(); o.t = 0
+
+proc cloneStateTable(src: Table[int, Tensor]): Table[int, Tensor] =
+  result = initTable[int, Tensor]()
+  for k, t in src.pairs:
+    if t == nil: continue
+    var c = empty(t.shape)
+    c.copyInto(t)
+    result[k] = c
+
+proc snapshotState*(o: Optimizer): OptStateSnap =
+  ## Copie profonde des moments (clés = indices de paramètres).
+  OptStateSnap(t: o.t, stateM: cloneStateTable(o.stateM),
+               stateV: cloneStateTable(o.stateV))
+
+proc restoreState*(o: Optimizer, snap: OptStateSnap) =
+  ## Remplace l'état momentané par un instantané (après restore des poids).
+  o.t = snap.t
+  o.stateM = cloneStateTable(snap.stateM)
+  o.stateV = cloneStateTable(snap.stateV)
+
+proc warmState*(o: Optimizer, params: openArray[Tensor]) =
+  ## Pré-alloue les buffers de moments alignés sur les indices stables.
+  for k, p in params:
+    if p == nil: continue
+    case o.kind
+    of oSGD:
+      if o.momentum != 0.0'f32 and not o.stateM.hasKey(k):
+        o.stateM[k] = zeros(p.shape)
+    of oRMSProp:
+      if not o.stateV.hasKey(k):
+        o.stateV[k] = zeros(p.shape)
+    of oAdam, oAdamW:
+      if not o.stateM.hasKey(k):
+        o.stateM[k] = zeros(p.shape)
+        o.stateV[k] = zeros(p.shape)
 
 proc step*(o: Optimizer, params, grads: openArray[Tensor]) =
   doAssert params.len == grads.len, "step: params/grads de tailles différentes"
@@ -56,6 +99,7 @@ proc step*(o: Optimizer, params, grads: openArray[Tensor]) =
       raise newException(ValueError, "step: param/grad de tailles différentes")
     let n = p.numel
     if n == 0: continue
+    let key = k ## clé stable = index dans la liste plate
     case o.kind
     of oSGD:
       if o.momentum == 0.0'f32:
@@ -63,17 +107,14 @@ proc step*(o: Optimizer, params, grads: openArray[Tensor]) =
           scaleInPlace(p, Scalar(1.0 - float64(o.lr) * float64(o.wd)))
         axpy(p, g, -o.lr)
       else:
-        let key = cast[pointer](p)
         if not o.stateM.hasKey(key): o.stateM[key] = zeros(p.shape)
         sgdMomPS(p.basePtr, g.basePtr, o.stateM[key].basePtr, n,
                  o.lr, o.momentum, o.wd)
     of oRMSProp:
-      let key = cast[pointer](p)
       if not o.stateV.hasKey(key): o.stateV[key] = zeros(p.shape)
       rmspropPS(p.basePtr, g.basePtr, o.stateV[key].basePtr, n,
                 o.lr, o.beta2, o.eps, o.wd)
     of oAdam, oAdamW:
-      let key = cast[pointer](p)
       if not o.stateM.hasKey(key):
         o.stateM[key] = zeros(p.shape)
         o.stateV[key] = zeros(p.shape)

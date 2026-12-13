@@ -33,6 +33,9 @@ type
 
 proc defaultMetrics(): seq[Metric] = @[Metric(metricAccuracy())]
 
+proc sameLossConfig(a, b: Loss): bool =
+  a.kind == b.kind and a.gamma == b.gamma and a.alpha == b.alpha
+
 proc evaluate*(model: Model, dl: DataLoader, loss: Loss,
                metrics: openArray[Metric] = []): EvalResult =
   let wasTraining = model.isTraining
@@ -52,7 +55,7 @@ proc evaluate*(model: Model, dl: DataLoader, loss: Loss,
       sumL += float64(computeValue(loss, pred, yb)) * float64(n)
       for m in mets: update(m, pred, yb, n)
       seen += n
-    if seen == 0: raise newException(ValueError, "evaluate: dataset vide")
+    if seen == 0: raise newException(ValueError, "evaluate: jeu de données vide")
     result.loss = float32(sumL / float64(seen))
     result.metrics = results(mets)
     result.acc = 0.0'f32
@@ -72,22 +75,31 @@ proc predict*(model: Model, x: Tensor): Tensor =
   finally:
     if prev: train(model)
 
-proc trainStep(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
-               mode: DiffMode, clipMax: Scalar): float32 =
+proc stepGrads(model: Model): seq[Tensor] =
+  ## Gradients passés à `step` : miroirs préparés si `prepareOptimizations`.
+  let s = getSetup(model)
+  if s != nil and s.prepareOptimizations and s.scratch.len == model.params.len:
+    return s.scratch
+  model.grads
+
+proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
+                mode: DiffMode, clipMax: Scalar): float32 =
+  ## Une étape d'entraînement. Exposée pour les tests (équivalence / prepare).
   assertUniformDiffMode(model)
   zeroModelGrads(model)
   case mode
   of dmManual:
     if model.hasAutogradBound:
       raise newException(ValueError,
-        "fit(dmManual): model has autograd-bound layers")
+        "fit(dmManual): le modèle a des couches liées à l'autograd")
     let pred = forward(model, xb)
     result = computeValue(loss, pred, yb)
     let lg = computeGrad(loss, pred, yb)
     discard backward(model, lg)
+    let gs = stepGrads(model)
     if clipMax > 0.0'f32:
-      discard clipGradNorm(model.params, model.grads, clipMax)
-    step(opt, model.params, model.grads)
+      discard clipGradNorm(model.params, gs, clipMax)
+    step(opt, model.params, gs)
   of dmAutograd:
     if not model.hasAutogradBound:
       bindAutograd(model)
@@ -95,15 +107,20 @@ proc trainStep(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
     let lossT = computeLossTensor(loss, pred, yb)
     result = lossT.basePtr[0]
     backward(lossT)
+    let gs = stepGrads(model)
     if clipMax > 0.0'f32:
-      discard clipGradNorm(model.params, model.grads, clipMax)
-    step(opt, model.params, model.grads)
+      discard clipGradNorm(model.params, gs, clipMax)
+    step(opt, model.params, gs)
 
 proc ensureCallbacks(cbs: var seq[Callback], valDl: DataLoader,
                      earlyStopPatience: int, earlyStopMinDelta: float32,
                      sched: Scheduler, verbose: bool) =
   if earlyStopPatience > 0 and not valDl.isNil:
-    cbs.add(Callback(earlyStopping(earlyStopPatience, earlyStopMinDelta)))
+    var hasEarly = false
+    for c in cbs:
+      if c of EarlyStopping: hasEarly = true
+    if not hasEarly:
+      cbs.add(Callback(earlyStopping(earlyStopPatience, earlyStopMinDelta)))
   if sched != nil:
     var hasSched = false
     for c in cbs:
@@ -129,8 +146,8 @@ proc fit*(model: Model,
           callbacks: seq[Callback] = @[],
           metrics: seq[Metric] = @[],
           diffMode = dmManual): History =
-  ## High-level training. Prefer `configure` then `fit(model, dl, epochs)`;
-  ## this overload keeps explicit loss/opt for existing callers.
+  ## Entraînement haut niveau. Préférer `configure` puis `fit(model, dl, epochs)` ;
+  ## cette surcharge garde loss/opt explicites pour les appelants existants.
   doAssert epochs >= 1
   doAssert opt != nil
   assertUniformDiffMode(model)
@@ -138,13 +155,18 @@ proc fit*(model: Model,
   var mode = diffMode
   let s = getSetup(model)
   if s != nil and s.configured:
+    # M-API2 : ne pas mélanger silencieusement loss/opt de configure avec des args.
+    if not sameLossConfig(loss, s.loss) or opt != s.opt:
+      raise newException(ValueError,
+        "fit: modèle déjà configuré — utilisez fit(model, dl, epochs) " &
+        "ou passez la même loss/opt que configure")
     mode = s.diffMode
 
   if mode == dmAutograd:
     bindAutograd(model)
   elif model.hasAutogradBound:
     raise newException(ValueError,
-      "fit(dmManual): unbindAutograd(model) or configure(..., dmAutograd)")
+      "fit(dmManual): unbindAutograd(model) ou configure(..., dmAutograd)")
 
   var cbs = callbacks
   ensureCallbacks(cbs, valDl, earlyStopPatience, earlyStopMinDelta, sched, verbose)
@@ -190,7 +212,7 @@ proc fit*(model: Model,
       seen += n
       fireBatchEnd(cbs, ctx)
 
-    if seen == 0: raise newException(ValueError, "fit: dataset vide")
+    if seen == 0: raise newException(ValueError, "fit: jeu de données vide")
     result.trainLoss[epoch] = float32(sumLoss / float64(seen))
     result.wallSec[epoch] = float32((getMonoTime() - t0).inNanoseconds) / 1e9
     completed = epoch + 1
@@ -229,7 +251,7 @@ proc fit*(model: Model, trainDl: DataLoader, epochs: int,
           earlyStopMinDelta: float32 = 0.0'f32,
           verbose: bool = true,
           callbacks: seq[Callback] = @[]): History =
-  ## Uses optimizer/loss/metrics/diffMode from `configure`.
+  ## Utilise optimiseur / perte / métriques / DiffMode issus de `configure`.
   let s = requireSetup(model)
   fit(model, trainDl, s.loss, s.opt, epochs, valDl, sched, clipMax,
       earlyStopPatience, earlyStopMinDelta, verbose, callbacks, s.metrics,

@@ -13,6 +13,15 @@ type
 const
   DefaultAlign* = 64
 
+## Compteur thread-local pour mesurer les allocations (tests prepareOptimizations).
+var gBufferAllocCount {.threadvar.}: int
+
+proc resetBufferAllocCount*() =
+  gBufferAllocCount = 0
+
+proc bufferAllocCount*(): int =
+  gBufferAllocCount
+
 proc `=destroy`(b: var BufferObj) =
   if b.base != nil:
     deallocShared(b.base)
@@ -35,4 +44,5 @@ proc newBuffer*(n: int, alignment: int = DefaultAlign, zeroed: bool = true): Buf
   # ni une adresse alignée sur une page. Backend mmap optionnel à qualifier.
   let rawAddr = cast[uint](raw)
   let aligned = (rawAddr + uint(alignment)) and not uint(alignment - 1)
+  inc gBufferAllocCount
   Buffer(base: raw, data: cast[ptr UncheckedArray[Scalar]](aligned), len: n)
