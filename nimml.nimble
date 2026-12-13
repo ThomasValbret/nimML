@@ -135,7 +135,7 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_train_fused_bounds tests/test_train_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_isa_dispatch_bounds tests/test_isa_dispatch.nim"
-  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm --passC:\"-fbounds-checking\" " &
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_int8_kernels_bounds tests/test_int8_kernels.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_os_linux_bounds tests/test_os_linux.nim"
