@@ -1,4 +1,5 @@
-## Compatibility facade for the former monolithic NN layer module.
+## Façade de compatibilité (N4) : réexporte les couches NN découpées.
+## Garder batch_norm / embedding alignés avec `nn/layers/*` à chaque ajout.
 import ../nn/layer
 import ../nn/layers/[initialization,linear,activation,flatten,dropout,normalization,
                      convolution,pooling,batch_norm,embedding]

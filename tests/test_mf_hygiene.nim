@@ -33,14 +33,17 @@ block rngUnbiasedBounds:
   except ValueError: rejected = true
   doAssert rejected
 
-block prefetchRejected:
+block prefetchQualified:
+  ## M6r : prefetchDepth > 0 est supporté (voir aussi test_ci_robustesse).
   var X = ones([4, 2])
   var Y = zeros([4, 1])
   let ds = tensorDataset(X, Y)
-  var rejected = false
-  try: discard dataLoader(ds, 2, prefetchDepth = 1)
-  except ValueError: rejected = true
-  doAssert rejected
+  let dl = dataLoader(ds, 2, shuffle = false, prefetchDepth = 1)
+  var n = 0
+  for (xb, yb) in dl.batches():
+    doAssert xb.shape[0] == 2
+    inc n
+  doAssert n == 2
   discard dataLoader(ds, 2, prefetchDepth = 0)
 
 block batchNormAndEmbedding:

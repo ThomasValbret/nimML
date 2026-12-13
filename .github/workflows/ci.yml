@@ -18,6 +18,10 @@ jobs:
         with:
           nim-version: '2.4.0'
       - run: nim --version
+      - name: Publier ISA détectée
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
       - name: Portable suite
         if: matrix.profile == 'portable'
         run: nimble test -y
@@ -30,8 +34,12 @@ jobs:
           grep -qw avx2 /proc/cpuinfo
           grep -qw fma /proc/cpuinfo
           nimble testSimd -y
+      - name: Codes de sortie
+        if: always()
+        run: |
+          echo "job=test profile=${{ matrix.profile }} conclusion=${{ job.status }}"
   test-arm:
-    # M8: portable qualification on aarch64 (no AVX2 profile here).
+    # M8: qualification portable aarch64 (pas de profil AVX2 ici).
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -41,4 +49,72 @@ jobs:
           nim-version: '2.4.0'
       - run: nim --version
       - run: uname -m
+      - name: Publier ISA détectée
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
       - run: nimble test -y
+      - name: Codes de sortie
+        if: always()
+        run: echo "job=test-arm conclusion=${{ job.status }}"
+  test-sanitize:
+    # M8r: ASan + UBSan via --passC/--passL -fsanitize=address,undefined.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.4.0'
+      - run: nim --version
+      - run: gcc --version
+      - name: Publier ISA détectée
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
+      - name: Suite ASan/UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: nimble testSanitize -y
+      - name: Codes de sortie
+        if: always()
+        run: echo "job=test-sanitize conclusion=${{ job.status }}"
+  test-bounds:
+    # M8r: contrôles de bornes Nim (sans -d:danger, sans -d:release).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.4.0'
+      - run: nim --version
+      - name: Publier ISA détectée
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm -o:build/print_isa tools/print_isa.nim
+      - name: Suite bornes
+        run: nimble testBounds -y
+      - name: Codes de sortie
+        if: always()
+        run: echo "job=test-bounds conclusion=${{ job.status }}"
+  test-pool-stress:
+    # M8r: stress répété du pool (alternative pragmatique à TSan).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.4.0'
+      - run: nim --version
+      - name: Publier ISA détectée
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
+      - name: Stress pool
+        run: nimble testPoolStress -y
+      - name: Codes de sortie
+        if: always()
+        run: echo "job=test-pool-stress conclusion=${{ job.status }}"
