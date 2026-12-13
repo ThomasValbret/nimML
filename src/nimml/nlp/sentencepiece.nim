@@ -212,10 +212,8 @@ proc trainUnigram*(corpus: openArray[string], vocabSize: int,
 
   trCheck(pieces.len > 4, "empty SP vocabulary after specials")
   # Log-prob scores for non-specials; specials keep sentinel.
-  var seen = 0.0
   for i in 4..<pieces.len:
     let c = float64(counts[pieces[i]])
-    seen += c
     scores.add(ln(c / total))
 
   result = SentencePieceModel(
