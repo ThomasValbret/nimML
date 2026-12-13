@@ -108,13 +108,13 @@ proc hardwareNeon*: bool =
   else:
     false
 
-when (defined(arm64) or defined(aarch64)) and not defined(macosx):
-  ## Un seul prototype C — deux `{.emit.}` getauxval provoquent une erreur
-  ## « incompatible implicit declaration » sous gcc aarch64.
-  proc getauxval(t: culong): culong {.importc, header: "<sys/auxv.h>".}
+when (defined(arm64) or defined(aarch64)) and defined(linux):
+  # Sans header dans importc : l'emit+auxv provoquait « incompatible implicit declaration »
+  # sur aarch64-linux (glibc). Constantes AT_HWCAP / AT_HWCAP2 = 16 / 26.
+  proc getauxval(atype: culong): culong {.importc: "getauxval", cdecl.}
   const
-    AtHwcap = 16.culong   ## AT_HWCAP
-    AtHwcap2 = 26.culong  ## AT_HWCAP2
+    AtHwcap = 16.culong
+    AtHwcap2 = 26.culong
     HwcapSve = 1.culong shl 22
     Hwcap2Asimddp = 1.culong shl 4
 
@@ -123,8 +123,10 @@ proc hardwareSve*: bool =
   when defined(arm64) or defined(aarch64):
     when defined(macosx):
       false
-    else:
+    elif defined(linux):
       (getauxval(AtHwcap) and HwcapSve) != 0
+    else:
+      false
   else:
     false
 
@@ -133,8 +135,10 @@ proc hardwareDotProd*: bool =
   when defined(arm64) or defined(aarch64):
     when defined(macosx):
       true
-    else:
+    elif defined(linux):
       (getauxval(AtHwcap2) and Hwcap2Asimddp) != 0
+    else:
+      false
   else:
     false
 
