@@ -1,6 +1,6 @@
 import std/math
 import ../../core/[alloc,tensor]
-import ../../ops/gemm
+import ../../ops/simd
 import ../../data/rng
 import ../layer
 
@@ -17,12 +17,24 @@ proc trCopy*(x: Tensor): Tensor =
   result.copyInto(x)
 
 proc trAdd*(a, b: Tensor): Tensor =
+  ## Residual add SIMD (P3) — alloue la sortie une fois.
   trCheck(a.shape == b.shape, "residual shape mismatch")
   let ac = a.contiguous
   let bc = b.contiguous
   result = empty(a.shape)
-  for i in 0..<a.numel:
-    result.basePtr[i] = ac.basePtr[i] + bc.basePtr[i]
+  let n = a.numel
+  if n > 0:
+    addPS(result.basePtr, ac.basePtr, bc.basePtr, n)
+
+proc trAddInto*(dst, a, b: Tensor) =
+  ## dst = a + b (formes identiques, dst contigu).
+  trCheck(a.shape == b.shape and dst.shape == a.shape, "residual shape mismatch")
+  let ac = a.contiguous
+  let bc = b.contiguous
+  trCheck(dst.isContiguous, "trAddInto: dst contigu requis")
+  let n = a.numel
+  if n > 0:
+    addPS(dst.basePtr, ac.basePtr, bc.basePtr, n)
 
 proc initWeight*(shape: openArray[int], fanIn, fanOut: int): Tensor =
   trCheck(fanIn > 0 and fanOut > 0, "invalid fan")
@@ -37,4 +49,3 @@ proc attach*(parent, child: Layer) =
   for i, p in child.params:
     parent.params.add(p)
     parent.grads.add(child.grads[i])
-

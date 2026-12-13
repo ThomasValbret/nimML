@@ -1,4 +1,5 @@
 import ../../core/[alloc,tensor]
+import ../../ops/simd
 import ../layer
 import ../transformer_ops
 
@@ -39,6 +40,9 @@ method forward*(l: FeedForwardLayer,x: Tensor): Tensor =
     g = forward(l.gate,x)
     for i in 0..<z.numel:
       z.basePtr[i] = u.basePtr[i]*Scalar(actValue(ak,float64(g.basePtr[i])))
+  elif ak == saRelu:
+    ## Fusion linear→ReLU sans boucle scalaire (P3).
+    reluPS(z.basePtr, u.basePtr, z.numel)
   else:
     for i in 0..<z.numel: z.basePtr[i] = Scalar(actValue(ak,float64(u.basePtr[i])))
   l.savedUp = if l.training: u else: nil

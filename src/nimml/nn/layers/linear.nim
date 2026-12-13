@@ -1,7 +1,7 @@
 import std/math
 import ../../core/[alloc,tensor,autograd]
 import ../../data/rng
-import ../../ops/[elementwise,gemm,linalg,functional]
+import ../../ops/[elementwise,gemm,linalg,functional,simd]
 import ../layer
 import ./initialization
 
@@ -23,23 +23,14 @@ proc forwardDense(l: DenseLayer, x: Tensor): Tensor =
   # y = xW + b  (manuel : pas de graphe autograd sur params)
   result = zeros([x.shape[0], l.W.shape[1]])
   matmul(result, x, l.W)
-  let pb = l.b.basePtr
-  let pr = result.basePtr
-  let outF = l.W.shape[1]
-  for i in 0..<x.shape[0]:
-    for j in 0..<outF:
-      pr[i * outF + j] += pb[j]
+  addBiasRows(result, l.b)
 
 proc backwardDense(l: DenseLayer, gy: Tensor): Tensor =
   let x = l.cacheX
   var xT = empty([x.shape[1], x.shape[0]])
   transpose2D(xT, x)
   matmulAccum(l.grads[0], xT, gy)
-  let gb = l.grads[1]
-  for i in 0..<gy.shape[0]:
-    let rp = i * gy.shape[1]
-    for j in 0..<gy.shape[1]:
-      gb.basePtr[j] += gy.basePtr[rp + j]
+  addBiasRowsGradPS(l.grads[1].basePtr, gy.basePtr, gy.shape[0], gy.shape[1])
   # gx dim = inF = W.shape[0] (correctif revue)
   var gx = zeros([x.shape[0], l.W.shape[0]])
   matmulBA(gx, gy, l.W)

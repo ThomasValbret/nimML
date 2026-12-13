@@ -1,6 +1,6 @@
 import std/math
 import ../../core/[alloc,tensor]
-import ../../ops/gemm
+import ../../ops/[gemm, simd]
 import ../../data/rng
 import ../layer
 import ./sequence_common
@@ -24,9 +24,7 @@ method forward*(l: SeqLinearLayer, x: Tensor): Tensor =
   let x2 = xc.reshape([rows, l.inF])
   let y2 = zeros([rows, l.outF])
   matmul(y2, x2, l.params[0])
-  for i in 0..<rows:
-    for j in 0..<l.outF:
-      y2.basePtr[i*l.outF+j] += l.params[1].basePtr[j]
+  addBiasRows(y2, l.params[1])
   var shape = x.shape
   shape[^1] = l.outF
   result = y2.reshape(shape)
@@ -45,9 +43,7 @@ method backward*(l: SeqLinearLayer, gy: Tensor): Tensor =
   matmulBA(dx, g2, l.params[0])
   let xt = x2.transpose.contiguous
   matmulAccum(l.grads[0], xt, g2)
-  for i in 0..<rows:
-    for j in 0..<l.outF:
-      l.grads[1].basePtr[j] += g2.basePtr[i*l.outF+j]
+  addBiasRowsGradPS(l.grads[1].basePtr, g2.basePtr, rows, l.outF)
   result = dx.reshape(l.saved.shape)
   l.saved = nil
 
