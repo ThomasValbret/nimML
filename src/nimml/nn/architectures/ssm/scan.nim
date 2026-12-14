@@ -1,0 +1,222 @@
+## Scan SSM diagonal : récurrence séquentielle (référence) + backward.
+##
+##   h_t = ABar_t ⊙ h_{t-1} + BuX_t
+##   y_t = ⟨C_t, h_t⟩ + D ⊙ x_t
+##
+## Layouts (contigus) :
+##   aBar, buX, hSeq : [B, T, D, N]   (hSeq stocke h_1..h_T)
+##   c               : [B, T, N]
+##   dSkip           : [D]   (peut être nil → pas de skip)
+##   x               : [B, T, D]  (pour D⊙x ; nil si pas de skip)
+##   y               : [B, T, D]
+##   h0              : [B, D, N]  (nil = zéros)
+##
+## Pas d'allocation dans la boucle temps : buffers préalloués par l'appelant.
+import ../../../core/[alloc, tensor]
+
+proc ssmScanSequential*(
+    y: Tensor;
+    aBar, buX, c: Tensor;
+    dSkip, x: Tensor;
+    h0: Tensor;
+    hSeq: Tensor) =
+  ## Forward scan séquentiel. Écrit `y` et `hSeq` (états h_1..h_T).
+  doAssert aBar.shape.len == 4
+  let B = aBar.shape[0]
+  let T = aBar.shape[1]
+  let D = aBar.shape[2]
+  let N = aBar.shape[3]
+  doAssert buX.shape == aBar.shape and hSeq.shape == aBar.shape
+  doAssert c.shape == @[B, T, N]
+  doAssert y.shape == @[B, T, D]
+  let useSkip = dSkip != nil
+  if useSkip:
+    doAssert dSkip.shape == @[D] and x != nil and x.shape == @[B, T, D]
+    doAssert dSkip.isContiguous and x.isContiguous
+  if h0 != nil:
+    doAssert h0.shape == @[B, D, N] and h0.isContiguous
+  doAssert aBar.isContiguous and buX.isContiguous and c.isContiguous
+  doAssert y.isContiguous and hSeq.isContiguous
+
+  let pA = aBar.basePtr
+  let pBu = buX.basePtr
+  let pC = c.basePtr
+  let pY = y.basePtr
+  let pH = hSeq.basePtr
+  let pD = if useSkip: dSkip.basePtr else: nil
+  let pX = if useSkip: x.basePtr else: nil
+
+  # hPrev scratch on stack for small N, else use first row pattern via locals
+  var hPrev = newSeq[Scalar](N)
+
+  for bi in 0..<B:
+    for d in 0..<D:
+      # load h0
+      if h0 != nil:
+        let pH0 = h0.basePtr
+        let off0 = (bi * D + d) * N
+        for n in 0..<N: hPrev[n] = pH0[off0 + n]
+      else:
+        for n in 0..<N: hPrev[n] = Scalar(0)
+
+      for t in 0..<T:
+        let base = ((bi * T + t) * D + d) * N
+        let cBase = (bi * T + t) * N
+        var acc = Scalar(0)
+        for n in 0..<N:
+          let hv = pA[base + n] * hPrev[n] + pBu[base + n]
+          pH[base + n] = hv
+          hPrev[n] = hv
+          acc += pC[cBase + n] * hv
+        if useSkip:
+          acc += pD[d] * pX[(bi * T + t) * D + d]
+        pY[(bi * T + t) * D + d] = acc
+
+proc ssmScanSequentialFinalState*(hOut, hSeq: Tensor) =
+  ## Copie h_T depuis hSeq [B,T,D,N] vers hOut [B,D,N].
+  doAssert hSeq.shape.len == 4 and hOut.shape.len == 3
+  let B = hSeq.shape[0]
+  let T = hSeq.shape[1]
+  let D = hSeq.shape[2]
+  let N = hSeq.shape[3]
+  doAssert hOut.shape == @[B, D, N]
+  doAssert T >= 1
+  doAssert hSeq.isContiguous and hOut.isContiguous
+  let pS = hSeq.basePtr
+  let pO = hOut.basePtr
+  let t = T - 1
+  for bi in 0..<B:
+    for d in 0..<D:
+      let src = ((bi * T + t) * D + d) * N
+      let dst = (bi * D + d) * N
+      for n in 0..<N:
+        pO[dst + n] = pS[src + n]
+
+proc ssmScanSequentialBwd*(
+    gy: Tensor;
+    aBar, buX, c: Tensor;
+    dSkip, x: Tensor;
+    h0: Tensor;
+    hSeq: Tensor;
+    gaBar, gBuX, gC: Tensor;
+    gDSkip, gX: Tensor;
+    gH0: Tensor) =
+  ## Backward du scan séquentiel. Accumulе dans gaBar/gBuX/gC/(gDSkip/gX)/gH0.
+  ## Nécessite hSeq du forward. ga*/g* préalloués (typ. zéros ou accum).
+  doAssert aBar.shape.len == 4
+  let B = aBar.shape[0]
+  let T = aBar.shape[1]
+  let D = aBar.shape[2]
+  let N = aBar.shape[3]
+  doAssert gy.shape == @[B, T, D]
+  doAssert buX.shape == aBar.shape and hSeq.shape == aBar.shape
+  doAssert c.shape == @[B, T, N]
+  doAssert gaBar.shape == aBar.shape and gBuX.shape == aBar.shape
+  doAssert gC.shape == c.shape
+  let useSkip = dSkip != nil
+  if useSkip:
+    doAssert dSkip.shape == @[D] and x != nil and x.shape == @[B, T, D]
+    doAssert gDSkip != nil and gX != nil
+    doAssert gDSkip.shape == @[D] and gX.shape == @[B, T, D]
+  if h0 != nil:
+    doAssert gH0 != nil and gH0.shape == @[B, D, N]
+
+  let pGy = gy.contiguous.basePtr
+  let pA = aBar.basePtr
+  let pH = hSeq.basePtr
+  let pC = c.basePtr
+  let pGA = gaBar.basePtr
+  let pGBu = gBuX.basePtr
+  let pGC = gC.basePtr
+  let pD = if useSkip: dSkip.basePtr else: nil
+  let pX = if useSkip: x.basePtr else: nil
+  let pGD = if useSkip: gDSkip.basePtr else: nil
+  let pGX = if useSkip: gX.basePtr else: nil
+  let pH0 = if h0 != nil: h0.basePtr else: nil
+  let pGH0 = if gH0 != nil: gH0.basePtr else: nil
+
+  var gh = newSeq[Scalar](N)      # adjoint courant
+  var hPrev = newSeq[Scalar](N)
+
+  for bi in 0..<B:
+    for d in 0..<D:
+      for n in 0..<N: gh[n] = Scalar(0)
+
+      for t in countdown(T - 1, 0):
+        let base = ((bi * T + t) * D + d) * N
+        let cBase = (bi * T + t) * N
+        let gyd = pGy[(bi * T + t) * D + d]
+
+        # y = ⟨C, h⟩ + D x  →  gC += gy * h ; gh += gy * C ; gD/gX
+        for n in 0..<N:
+          let ht = pH[base + n]
+          pGC[cBase + n] += gyd * ht
+          gh[n] += gyd * pC[cBase + n]
+
+        if useSkip:
+          let xv = pX[(bi * T + t) * D + d]
+          pGD[d] += gyd * xv
+          pGX[(bi * T + t) * D + d] += gyd * pD[d]
+
+        # h_t = ABar ⊙ h_{t-1} + BuX
+        # resolve h_{t-1}
+        if t > 0:
+          let prevBase = ((bi * T + (t - 1)) * D + d) * N
+          for n in 0..<N: hPrev[n] = pH[prevBase + n]
+        elif pH0 != nil:
+          let off0 = (bi * D + d) * N
+          for n in 0..<N: hPrev[n] = pH0[off0 + n]
+        else:
+          for n in 0..<N: hPrev[n] = Scalar(0)
+
+        for n in 0..<N:
+          let ght = gh[n]
+          pGA[base + n] += ght * hPrev[n]
+          pGBu[base + n] += ght
+          # gh for previous step: ABar * gh
+          gh[n] = ght * pA[base + n]
+
+      if pGH0 != nil:
+        let off0 = (bi * D + d) * N
+        for n in 0..<N:
+          pGH0[off0 + n] += gh[n]
+
+proc ssmScanStep*(
+    y: Tensor;
+    h: Tensor;
+    aBar, buX, c: Tensor;
+    dSkip, x: Tensor) =
+  ## Un pas récurrent in-place sur `h` [B,D,N].
+  ## aBar, buX : [B, D, N]  (un pas)
+  ## c : [B, N] ; y, x : [B, D] ; dSkip : [D] ou nil
+  doAssert h.shape.len == 3
+  let B = h.shape[0]
+  let D = h.shape[1]
+  let N = h.shape[2]
+  doAssert aBar.shape == @[B, D, N] and buX.shape == @[B, D, N]
+  doAssert c.shape == @[B, N] and y.shape == @[B, D]
+  let useSkip = dSkip != nil
+  if useSkip:
+    doAssert dSkip.shape == @[D] and x != nil and x.shape == @[B, D]
+  doAssert h.isContiguous and aBar.isContiguous and buX.isContiguous
+  doAssert c.isContiguous and y.isContiguous
+
+  let pH = h.basePtr
+  let pA = aBar.basePtr
+  let pBu = buX.basePtr
+  let pC = c.basePtr
+  let pY = y.basePtr
+  let pD = if useSkip: dSkip.basePtr else: nil
+  let pX = if useSkip: x.basePtr else: nil
+
+  for bi in 0..<B:
+    for d in 0..<D:
+      let base = (bi * D + d) * N
+      var acc = Scalar(0)
+      for n in 0..<N:
+        let hv = pA[base + n] * pH[base + n] + pBu[base + n]
+        pH[base + n] = hv
+        acc += pC[bi * N + n] * hv
+      if useSkip:
+        acc += pD[d] * pX[bi * D + d]
+      pY[bi * D + d] = acc
