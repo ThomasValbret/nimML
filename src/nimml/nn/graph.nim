@@ -344,20 +344,30 @@ proc concatForward(xs: seq[Tensor]; axis: int; nodeName: string;
             addGrad(p, gSlice)
           off += n)
 
-proc forward*(g: CompiledGraph; x: Tensor; useAutograd: bool): Tensor =
-  ## Mono-I/O forward (exactly one input and one output).
-  if g.inputs.len != 1 or g.outputs.len != 1:
-    graphError("mono forward requires 1 input and 1 output (got " &
-               $g.inputs.len & " / " & $g.outputs.len & ")")
-  let inNode = g.nodes[g.inputs[0]]
-  if inNode.shapeHint.len > 0 and x.shape != inNode.shapeHint:
-    graphError("input '" & inNode.name & "': shape " & $x.shape &
-               " != hint " & $inNode.shapeHint)
+proc runForward(g: CompiledGraph; inputs: Table[string, Tensor];
+                useAutograd: bool): Table[string, Tensor] =
+  ## Execute the DAG; keys are input / output node names.
+  for id in g.inputs:
+    let name = g.nodes[id].name
+    if not inputs.hasKey(name):
+      graphError("missing input '" & name & "'")
+  for k, _ in inputs:
+    var known = false
+    for id in g.inputs:
+      if g.nodes[id].name == k: known = true; break
+    if not known:
+      graphError("unknown input '" & k & "'")
 
   let run = GraphRun(
     values: newSeq[Tensor](g.nodes.len),
     ctxs: newSeq[LayerCtx](g.nodes.len))
-  run.values[inNode.id] = x
+  for id in g.inputs:
+    let node = g.nodes[id]
+    let x = inputs[node.name]
+    if node.shapeHint.len > 0 and x.shape != node.shapeHint:
+      graphError("input '" & node.name & "': shape " & $x.shape &
+                 " != hint " & $node.shapeHint)
+    run.values[id] = x
 
   for id in g.order:
     let node = g.nodes[id]
@@ -368,7 +378,7 @@ proc forward*(g: CompiledGraph; x: Tensor; useAutograd: bool): Tensor =
       let xin = readPred(run, g.nodes, node.preds[0])
       if useAutograd and node.layer.autogradBound:
         run.values[id] = applyLayer(node.layer, xin)
-        run.ctxs[id] = nil ## owned by Autograd closure
+        run.ctxs[id] = nil
       else:
         let pair = forwardCtx(node.layer, xin)
         run.values[id] = pair.y
@@ -406,17 +416,39 @@ proc forward*(g: CompiledGraph; x: Tensor; useAutograd: bool): Tensor =
       run.values[id] = readPred(run, g.nodes, node.preds[0])
 
   g.lastRun = run
-  result = run.values[g.outputs[0]]
+  result = initTable[string, Tensor]()
+  for id in g.outputs:
+    result[g.nodes[id].name] = run.values[id]
 
-proc backward*(g: CompiledGraph; gy: Tensor): Tensor =
-  ## Manual topo backward. Requires a prior manual forward (`lastRun`).
+proc forward*(g: CompiledGraph; inputs: Table[string, Tensor];
+              useAutograd: bool): Table[string, Tensor] =
+  ## Multi-input / multi-output forward (named ports).
+  runForward(g, inputs, useAutograd)
+
+proc forward*(g: CompiledGraph; x: Tensor; useAutograd: bool): Tensor =
+  ## Mono-I/O forward (exactly one input and one output).
+  if g.inputs.len != 1 or g.outputs.len != 1:
+    graphError("mono forward requires 1 input and 1 output (got " &
+               $g.inputs.len & " / " & $g.outputs.len &
+               "); use forward(graph, inputsTable, …)")
+  var tab = initTable[string, Tensor]()
+  tab[g.nodes[g.inputs[0]].name] = x
+  let outs = runForward(g, tab, useAutograd)
+  result = outs[g.nodes[g.outputs[0]].name]
+
+proc runBackward(g: CompiledGraph;
+                 gys: Table[string, Tensor]): Table[string, Tensor] =
+  ## Manual topo backward from named output grads → named input grads.
   if g.lastRun.isNil:
     graphError("backward without forward")
-  if g.outputs.len != 1 or g.inputs.len != 1:
-    graphError("mono backward requires 1 input and 1 output")
+  for id in g.outputs:
+    let name = g.nodes[id].name
+    if not gys.hasKey(name):
+      graphError("missing output grad '" & name & "'")
   let run = g.lastRun
   var grads = newSeq[Tensor](g.nodes.len)
-  grads[g.outputs[0]] = gy
+  for id in g.outputs:
+    grads[id] = gys[g.nodes[id].name]
 
   for ii in countdown(g.order.len - 1, 0):
     let id = g.order[ii]
@@ -458,10 +490,28 @@ proc backward*(g: CompiledGraph; gy: Tensor): Tensor =
     of nkInput:
       discard
 
-  result = grads[g.inputs[0]]
-  if result == nil:
-    graphError("internal: no gradient reached input")
+  result = initTable[string, Tensor]()
+  for id in g.inputs:
+    let gx = grads[id]
+    if gx == nil:
+      graphError("internal: no gradient reached input '" &
+                 g.nodes[id].name & "'")
+    result[g.nodes[id].name] = gx
   g.lastRun = nil
+
+proc backward*(g: CompiledGraph;
+               gys: Table[string, Tensor]): Table[string, Tensor] =
+  ## Multi-output manual backward.
+  runBackward(g, gys)
+
+proc backward*(g: CompiledGraph; gy: Tensor): Tensor =
+  ## Mono-I/O manual backward.
+  if g.outputs.len != 1 or g.inputs.len != 1:
+    graphError("mono backward requires 1 input and 1 output; use named grads")
+  var tab = initTable[string, Tensor]()
+  tab[g.nodes[g.outputs[0]].name] = gy
+  let gins = runBackward(g, tab)
+  result = gins[g.nodes[g.inputs[0]].name]
 
 proc `$`*(g: CompiledGraph): string =
   "CompiledGraph(nodes=" & $g.nodes.len & ", layers=" &

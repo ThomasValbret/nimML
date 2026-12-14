@@ -1,5 +1,5 @@
-## G1: graph builder validation + mono-I/O forward/backward vs Sequential.
-import std/math
+## G1–G3: graph builder, merges, multi I/O, shared-weight grad checks.
+import std/[math, tables]
 import nimml
 import nimml/nn/layers/linear as denseLayers
 
@@ -237,5 +237,108 @@ block reject_add_arity:
     raised = true
   doAssert raised
   echo "OK reject concat arity"
+
+block two_inputs_add:
+  setGlobalSeed(51)
+  let d = denseLayers.dense(3, 3, "d")
+  let g = graph("tin")
+  let a = g.input("a")
+  let b = g.input("b")
+  let za = g.node(d, a, name = "za")
+  # second branch identity via add of zeros-path: just add za + projected b
+  let zb = g.node(d, b, name = "zb")  # shared dense
+  discard g.output(g.add(za, zb, name = "sum"))
+  let m = build(g)
+  doAssert m.layers.len == 1
+  var xa = empty([2, 3]); fillSin(xa, 0.1'f32)
+  var xb = empty([2, 3]); fillSin(xb, 0.2'f32)
+  var ins = initTable[string, Tensor]()
+  ins["a"] = xa
+  ins["b"] = xb
+  let outs = forward(m, ins)
+  doAssert outs.hasKey("output")
+  doAssert outs["output"].shape == @[2, 3]
+  var gys = initTable[string, Tensor]()
+  gys["output"] = ones([2, 3])
+  zeroModelGrads(m)
+  discard forward(m, ins)
+  let gins = backward(m, gys)
+  doAssert gins.hasKey("a") and gins.hasKey("b")
+  echo "OK two inputs shared dense"
+
+block siamese_shared_finite_diff:
+  ## Shared encoder; loss = 0.5 ||za + zb||^2 ; check W grads numerically.
+  setGlobalSeed(61)
+  let enc = denseLayers.dense(4, 3, "enc")
+  let g = graph("siam")
+  let a = g.input("a")
+  let b = g.input("b")
+  let za = g.node(enc, a, name = "enc_a")
+  let zb = g.node(enc, b, name = "enc_b")
+  discard g.output(g.add(za, zb, name = "sum"))
+  let m = build(g)
+  bindAutograd(m)
+
+  var xa = empty([2, 4]); fillSin(xa, 0.15'f32)
+  var xb = empty([2, 4]); fillSin(xb, 0.22'f32)
+  var ins = initTable[string, Tensor]()
+  ins["a"] = xa
+  ins["b"] = xb
+
+  zeroModelGrads(m)
+  let outs = forward(m, ins)
+  let s = outs["output"]
+  backward(s, s)  # d(0.5||s||^2)/ds = s
+  let gW = empty(enc.params[0].grad.shape)
+  gW.copyInto(enc.params[0].grad)
+
+  let eps = 1e-3'f32
+  proc lossAt(): Scalar =
+    # Fresh forward values only (no autograd).
+    let ya = forward(enc, xa)
+    let yb = forward(enc, xb)
+    var acc = 0.0'f32
+    for i in 0..<ya.numel:
+      let v = ya.basePtr[i] + yb.basePtr[i]
+      acc += v * v
+    Scalar(0.5'f32 * acc)
+
+  for idx in [0, 2, enc.W.numel - 1]:
+    let old = enc.W.basePtr[idx]
+    enc.W.basePtr[idx] = old + eps
+    let lp = lossAt()
+    enc.W.basePtr[idx] = old - eps
+    let lm = lossAt()
+    enc.W.basePtr[idx] = old
+    let num = (lp - lm) / (2.0'f32 * eps)
+    close(gW.basePtr[idx], num, 2e-2'f32)
+  echo "OK siamese shared finite-diff"
+
+block multi_head_outputs:
+  setGlobalSeed(71)
+  let trunk = denseLayers.dense(4, 4, "trunk")
+  let h1 = denseLayers.dense(4, 2, "h1")
+  let h2 = denseLayers.dense(4, 3, "h2")
+  let g = graph("heads")
+  let x = g.input("input")
+  let t = g.node(trunk, x, name = "t")
+  discard g.output(g.node(h1, t, name = "o1"), "logits")
+  discard g.output(g.node(h2, t, name = "o2"), "aux")
+  let m = build(g)
+  doAssert m.graph.outputs.len == 2
+  var xb = empty([2, 4]); fillSin(xb, 0.1'f32)
+  var ins = initTable[string, Tensor]()
+  ins["input"] = xb
+  let outs = forward(m, ins)
+  doAssert outs["logits"].shape == @[2, 2]
+  doAssert outs["aux"].shape == @[2, 3]
+  var gys = initTable[string, Tensor]()
+  gys["logits"] = ones([2, 2])
+  gys["aux"] = ones([2, 3])
+  zeroModelGrads(m)
+  discard forward(m, ins)
+  let gins = backward(m, gys)
+  doAssert gins["input"].shape == xb.shape
+  echo "OK multi-head outputs"
 
 echo "ALL test_model_graph passed"
