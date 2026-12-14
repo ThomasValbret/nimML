@@ -5,6 +5,7 @@
 import std/[strutils, tables]
 import ../core/tensor
 import ../ops/nn_layers
+import ./parameter
 import ./graph
 export graph
 
@@ -148,6 +149,22 @@ proc grads*(m: Model): seq[Tensor] =
   for l in m.layers:
     for g in l.grads:
       result.add(g)
+
+proc parameters*(m: Model): seq[Parameter] =
+  ## Flat Parameter list in layer order (may contain duplicates if tied later).
+  for l in m.layers:
+    for p in l.parameters:
+      result.add(p)
+
+proc uniqueParameters*(m: Model): seq[Parameter] =
+  ## Deduped by ParameterId (first occurrence wins) — basis for optimizer registry.
+  var seen = initTable[ParameterId, bool]()
+  for l in m.layers:
+    for p in l.parameters:
+      if p == nil: continue
+      if seen.hasKey(p.id): continue
+      seen[p.id] = true
+      result.add(p)
 
 proc numParams*(m: Model): int =
   for l in m.layers:

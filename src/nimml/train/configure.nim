@@ -42,12 +42,17 @@ proc requireSetup*(m: Model): ModelSetup =
 
 proc installScratchAsGrads(m: Model, s: ModelSetup) =
   ## Branche les miroirs préparés sur chaque `Layer.grads` (réemploi par trainStep).
+  ## Couches canoniques : le scratch devient aussi `Parameter.grad` / `value.grad`.
   var i = 0
   for l in m.layers:
     for j in 0..<l.grads.len:
       if i >= s.scratch.len: return
       if s.scratch[i] != nil:
         l.grads[j] = s.scratch[i]
+        if j < l.parameters.len and l.parameters[j] != nil:
+          l.parameters[j].grad = s.scratch[i]
+          if l.parameters[j].value != nil:
+            l.parameters[j].value.grad = s.scratch[i]
       inc i
 
 proc prepareScratch(m: Model, s: ModelSetup) =

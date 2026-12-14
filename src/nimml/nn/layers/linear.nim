@@ -1,7 +1,6 @@
 import ../../core/tensor
 import ../../ops/[gemm,linalg,simd]
 import ../layer
-import ./initialization
 
 type
   DenseCtx* = ref object of LayerCtx
@@ -9,14 +8,16 @@ type
 
   DenseLayer* = ref object of Layer
     W*, b*: Tensor
+    pW*, pB*: Parameter
 
 # ============================================================ Dense
 proc dense*(inF, outF: int, name = ""): DenseLayer =
   result = DenseLayer(name: name, training: true)
-  result.W = paramInit([inF, outF], "he")
-  result.b = zeros([outF])
-  result.params = @[result.W, result.b]
-  result.grads = @[zeros([inF, outF]), zeros([outF])]
+  result.pW = makeParameter([inF, outF], "he")
+  result.pB = makeParameterZeros([outF])
+  result.W = result.pW.value
+  result.b = result.pB.value
+  installParameterSlots(result, [result.pW, result.pB])
 
 proc forwardDenseCtx(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   let ctx = DenseCtx(cacheX: x)
