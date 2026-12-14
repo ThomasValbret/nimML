@@ -1,0 +1,135 @@
+## Shared-weight / deferred-backward via LayerCtx (Dense first).
+import std/math
+import nimml
+import nimml/nn/layers/linear as denseLayers
+
+proc close(a, b: Scalar, tol = 1e-5'f32) =
+  doAssert abs(a - b) <= tol + 1e-5'f32 * max(abs(a), abs(b)),
+    $a & " != " & $b
+
+proc closeT(a, b: Tensor, tol = 1e-5'f32) =
+  doAssert a.shape == b.shape
+  let ac = a.contiguous
+  let bc = b.contiguous
+  for i in 0..<a.numel:
+    close(ac.basePtr[i], bc.basePtr[i], tol)
+
+proc fillSin(t: Tensor, scale = 0.1'f32) =
+  for i in 0..<t.numel:
+    t.basePtr[i] = Scalar(scale * float32(sin(float64(i + 1))))
+
+block denseSharedWeightsBridge:
+  ## Same Dense applied twice; grads == sum of two distinct equal-weight layers.
+  setGlobalSeed(42)
+  let shared = denseLayers.dense(8, 8, "shared")
+  setGlobalSeed(42)
+  let a = denseLayers.dense(8, 8, "a")
+  setGlobalSeed(42)
+  let b = denseLayers.dense(8, 8, "b")
+  closeT(shared.W, a.W)
+  closeT(shared.W, b.W)
+
+  var x1 = empty([4, 8])
+  var x2 = empty([4, 8])
+  fillSin(x1, 0.07'f32)
+  fillSin(x2, 0.11'f32)
+  let gy = ones([4, 8])
+
+  bindAutograd(shared)
+  zeroLayerGrads(shared)
+  let x1t = empty(x1.shape)
+  x1t.copyInto(x1)
+  x1t.requiresGrad = true
+  let x2t = empty(x2.shape)
+  x2t.copyInto(x2)
+  x2t.requiresGrad = true
+  let y1 = applyLayer(shared, x1t)
+  let y2 = applyLayer(shared, x2t)
+  # Loss depends on both outputs; deferred backward must keep distinct cacheX.
+  let tracked = y1 + y2
+  backward(tracked, gy)
+
+  zeroLayerGrads(a)
+  zeroLayerGrads(b)
+  discard forward(a, x1)
+  discard backward(a, gy)
+  discard forward(b, x2)
+  discard backward(b, gy)
+  var expectW = empty(a.grads[0].shape)
+  expectW.copyInto(a.grads[0])
+  axpy(expectW, b.grads[0], 1.0)
+  var expectB = empty(a.grads[1].shape)
+  expectB.copyInto(a.grads[1])
+  axpy(expectB, b.grads[1], 1.0)
+  closeT(shared.params[0].grad, expectW, 1e-4'f32)
+  closeT(shared.params[1].grad, expectB, 1e-4'f32)
+
+block denseSharedFiniteDiff:
+  setGlobalSeed(7)
+  let shared = denseLayers.dense(3, 2, "fd")
+  bindAutograd(shared)
+  var x1 = empty([2, 3])
+  var x2 = empty([2, 3])
+  fillSin(x1, 0.2'f32)
+  fillSin(x2, 0.3'f32)
+  let eps = 1e-3'f32
+
+  proc lossAt(): Scalar =
+    # Valeurs forward uniquement (runCtx écrasé n'affecte pas y1/y2 matérialisés).
+    let y1 = forward(shared, x1)
+    let y2 = forward(shared, x2)
+    var acc = 0.0'f32
+    for i in 0..<y1.numel:
+      let v = y1.basePtr[i] + y2.basePtr[i]
+      acc += v * v
+    Scalar(0.5'f32 * acc)
+
+  # Analytic grads via autograd (seed = y for 0.5||y||^2).
+  zeroLayerGrads(shared)
+  let y1 = applyLayer(shared, x1)
+  let y2 = applyLayer(shared, x2)
+  let s = y1 + y2
+  backward(s, s) # d(0.5||s||^2)/ds = s
+
+  let gW = empty(shared.params[0].grad.shape)
+  gW.copyInto(shared.params[0].grad)
+  let gb = empty(shared.params[1].grad.shape)
+  gb.copyInto(shared.params[1].grad)
+
+  # Finite-diff a few W entries.
+  for idx in [0, 3, shared.W.numel - 1]:
+    let orig = shared.W.basePtr[idx]
+    shared.W.basePtr[idx] = orig + eps
+    let lp = lossAt()
+    shared.W.basePtr[idx] = orig - eps
+    let lm = lossAt()
+    shared.W.basePtr[idx] = orig
+    let fd = Scalar((lp - lm) / (2.0'f32 * eps))
+    close(gW.basePtr[idx], fd, 2e-2'f32)
+
+  for idx in [0, shared.b.numel - 1]:
+    let orig = shared.b.basePtr[idx]
+    shared.b.basePtr[idx] = orig + eps
+    let lp = lossAt()
+    shared.b.basePtr[idx] = orig - eps
+    let lm = lossAt()
+    shared.b.basePtr[idx] = orig
+    let fd = Scalar((lp - lm) / (2.0'f32 * eps))
+    close(gb.basePtr[idx], fd, 2e-2'f32)
+
+block denseManualCtxRoundtrip:
+  ## Simple forward/backward still works via runCtx.
+  setGlobalSeed(1)
+  let l = denseLayers.dense(4, 3)
+  let x = ones([2, 4])
+  fillSin(x)
+  let y = forward(l, x)
+  doAssert l.runCtx != nil
+  let gy = ones(y.shape)
+  let dx = backward(l, gy)
+  doAssert l.runCtx == nil
+  doAssert dx.shape == x.shape
+  doAssert l.grads[0] != nil
+
+shutdownPool()
+echo "layer ctx dense OK"
