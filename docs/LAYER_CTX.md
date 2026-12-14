@@ -31,6 +31,7 @@ method backwardCtx*(l: Layer, ctx: LayerCtx, gy: Tensor): Tensor
 
 Migration status:
 - Done: Dense, DenseFused, Activation, Dropout, Flatten, Pooling, BatchNorm,
-  LayerNorm, Embedding, Conv1D/Conv2D, SeqLinear, TiedLmHead, LoRA, QLoRA.
-- Pending: Recurrent (BPTT buffers — see #75), sequence/transformer blocks,
-  fusions.
+  LayerNorm, Embedding, Conv1D/Conv2D, SeqLinear, TiedLmHead, LoRA, QLoRA,
+  Recurrent (RNN/GRU/LSTM BPTT in `RecurrentCtx`; GEMM scratch + sync
+  `poolCtx` stay on the layer).
+- Pending: sequence/transformer blocks, fusions.
