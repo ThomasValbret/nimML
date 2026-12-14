@@ -2,7 +2,7 @@
 ## Lecture F32 / F16 / BF16 → tenseurs F32 ; écriture F32 uniquement.
 ## Bornes strictes sur en-tête, offsets et tailles (M4r) ; pas un parseur
 ## générique pour fichiers non fiables (pas de mmap / verrou).
-import std/[json, tables, os, algorithm, sets]
+import std/[json, tables, os, algorithm, sets, strutils]
 import ../core/tensor
 import ../ops/nn_layers
 import ../nn/[transformer_ops, transformer_models]
@@ -214,6 +214,82 @@ proc loadF32*(path: string, maxBytes = 256*1024*1024,
     var extra: char
     trCheck(f.readBuffer(addr extra, 1) == 0, "file grew while reading")
   finally: close(f)
+
+proc loadF32Index*(indexPath: string, maxBytes = 256*1024*1024,
+                   maxHeader = 4*1024*1024): Table[string, Tensor] =
+  ## Charge un index HuggingFace `*.safetensors.index.json` + ses shards.
+  ## `weight_map` : nom de tenseur → nom de fichier shard (relatif au dossier
+  ## de l'index). Chaque shard est lu une fois via `loadF32`.
+  ## `maxBytes` borne la **somme** des tailles des fichiers shards.
+  trCheck(maxBytes >= 8 and maxHeader > 0, "checkpoint budget")
+  trCheck(fileExists(indexPath), "index missing: " & indexPath)
+  let raw = readFile(indexPath)
+  trCheck(raw.len > 0 and raw.len <= maxHeader, "index size")
+  let root = parseJson(raw)
+  trCheck(root.kind == JObject and root.hasKey("weight_map") and
+          root["weight_map"].kind == JObject, "weight_map object")
+  if root.hasKey("metadata"):
+    trCheck(root["metadata"].kind == JObject, "metadata type")
+  let baseDir = parentDir(indexPath)
+  var shardOf = initTable[string, string]()
+  var shards: seq[string]
+  var seenShard = initHashSet[string]()
+  for name, node in root["weight_map"].pairs:
+    trCheck(name.len > 0 and name.len <= 4096 and node.kind == JString,
+            "weight_map entry")
+    let shard = node.getStr()
+    trCheck(shard.len > 0 and not shard.contains('\0'), "shard name")
+    trCheck(not shardOf.hasKey(name), "duplicate tensor in index: " & name)
+    shardOf[name] = shard
+    if not seenShard.contains(shard):
+      seenShard.incl(shard)
+      shards.add(shard)
+  trCheck(shards.len > 0 and shards.len <= 10_000, "shard count")
+  var totalBytes = 0'i64
+  for shard in shards:
+    let p = baseDir / shard
+    trCheck(fileExists(p), "shard missing: " & p)
+    let sz = getFileSize(p)
+    trCheck(sz >= 8, "shard too small: " & p)
+    trCheck(totalBytes <= int64(maxBytes) - sz, "shards exceed maxBytes")
+    totalBytes += sz
+  result = initTable[string, Tensor]()
+  for shard in shards:
+    let p = baseDir / shard
+    let part = loadF32(p, maxBytes = maxBytes, maxHeader = maxHeader)
+    for name, t in part:
+      trCheck(shardOf.hasKey(name), "shard tensor not in weight_map: " & name)
+      trCheck(shardOf[name] == shard, "tensor mapped to other shard: " & name)
+      trCheck(not result.hasKey(name), "duplicate tensor across shards: " & name)
+      result[name] = t
+  for name, _ in shardOf:
+    trCheck(result.hasKey(name), "tensor missing after shards: " & name)
+
+proc loadF32Path*(path: string, maxBytes = 256*1024*1024,
+                  maxHeader = 4*1024*1024): Table[string, Tensor] =
+  ## Dispatch fichier `.safetensors`, index `*.index.json`, ou répertoire HF.
+  trCheck(path.len > 0, "empty path")
+  if dirExists(path):
+    let single = path / "model.safetensors"
+    if fileExists(single):
+      return loadF32(single, maxBytes = maxBytes, maxHeader = maxHeader)
+    let index = path / "model.safetensors.index.json"
+    if fileExists(index):
+      return loadF32Index(index, maxBytes = maxBytes, maxHeader = maxHeader)
+    var found: seq[string]
+    for kind, p in walkDir(path):
+      if kind == pcFile and p.endsWith(".safetensors"):
+        found.add(p)
+    trCheck(found.len == 1,
+            "directory needs model.safetensors, index.json, or one .safetensors")
+    return loadF32(found[0], maxBytes = maxBytes, maxHeader = maxHeader)
+  trCheck(fileExists(path), "path missing: " & path)
+  if path.endsWith(".safetensors"):
+    return loadF32(path, maxBytes = maxBytes, maxHeader = maxHeader)
+  if path.endsWith(".index.json") or path.endsWith("safetensors.index.json"):
+    return loadF32Index(path, maxBytes = maxBytes, maxHeader = maxHeader)
+  raise newException(ValueError,
+    "loadF32Path: expected .safetensors, *.index.json, or directory")
 
 proc saveF32*(path: string, tensors: Table[string, Tensor], maxBytes = 256*1024*1024,
               maxHeader = 4*1024*1024) =

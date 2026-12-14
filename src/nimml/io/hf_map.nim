@@ -31,6 +31,8 @@ proc putParamViews(dst: var Table[string, Tensor]; prefix: string; l: Layer) =
 
 proc languageModelNamedWeightViews*(m: LanguageModelLayer): Table[string, Tensor] =
   ## Vues live vers les tenseurs du LM (pour chargement in-place).
+  ## Tête tied (`TiedLmHeadLayer`) : biais seul sous `model.lm_head.bias`
+  ## (le poids est `model.embed.weight`, partagé — jamais exposé en double).
   result = initTable[string, Tensor]()
   let bb = m.backbone
   putParamViews(result, "model.embed", bb.embedding)
@@ -48,7 +50,12 @@ proc languageModelNamedWeightViews*(m: LanguageModelLayer): Table[string, Tensor
     if blk.ff.gate != nil:
       putParamViews(result, p & ".ff.gate", blk.ff.gate)
   putParamViews(result, "model.norm", bb.norm)
-  putParamViews(result, "model.lm_head", m.head)
+  if m.tiedEmbeddings:
+    trCheck(m.head of TiedLmHeadLayer and m.head.params.len == 1,
+            "tied LM head attend un biais unique")
+    result["model.lm_head.bias"] = m.head.params[0]
+  else:
+    putParamViews(result, "model.lm_head", m.head)
 
 proc languageModelNamedWeights*(m: LanguageModelLayer): Table[string, Tensor] =
   ## État nommé stable (copies), distinct des clés plates `p0`… de `layerWeights`.
@@ -58,7 +65,7 @@ proc languageModelNamedWeights*(m: LanguageModelLayer): Table[string, Tensor] =
 
 proc gpt2LikeNameMap*(depth: int): HfNameMap =
   ## Aliases GPT-2-like pour projections **séparées** Q/K/V (pas de c_attn fusionné).
-  ## Les clés `c_attn` fusionnées ne sont pas supportées ici.
+  ## Pour un vrai checkpoint GPT-2 HF (`c_attn`), utiliser `io/gpt2.nim`.
   result = hfNameMap()
   result.addAlias("transformer.wte.weight", "model.embed.weight")
   result.addAlias("transformer.wpe.weight", "model.pos.weight")
