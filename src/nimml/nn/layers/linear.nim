@@ -18,6 +18,12 @@ proc dense*(inF, outF: int, name = ""): DenseLayer =
   result.W = result.pW.value
   result.b = result.pB.value
   installParameterSlots(result, [result.pW, result.pB])
+  # Provisional unique keys; `assignModelStableKeys` rewrites to architecture paths.
+  let prefix =
+    if name.len > 0: name
+    else: "anon." & $uint64(result.pW.id)
+  setStableKey(result.pW, paramStableKey(prefix, "W"))
+  setStableKey(result.pB, paramStableKey(prefix, "b"))
 
 proc forwardDenseCtx(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   let ctx = DenseCtx(cacheX: x)

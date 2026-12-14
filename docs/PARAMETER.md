@@ -4,12 +4,37 @@ Trainable weights are represented by `Parameter` (`nn/parameter.nim`):
 
 ```nim
 type Parameter = ref object
-  id: ParameterId
+  id: ParameterId      ## process-local runtime handle (optional in manifests)
+  stableKey: string    ## architecture path — primary checkpoint key
   value: Tensor
   grad: Tensor
   trainable: bool
   version: uint64
 ```
+
+## Identity (frozen for checkpoint lot)
+
+| Field | Role |
+|-------|------|
+| `stableKey` | **Primary** key across processes / manifests |
+| `ParameterId` | Optional process-local counter — **not** sole persisted identity |
+
+### Path grammar
+
+```
+<layerPath>.<slot>
+```
+
+- ASCII, no spaces.
+- `layerPath`: unique non-empty `Layer.name`, else `layers.<index>` (Sequential).
+- `slot`: role name (`W`, `b`, `gamma`, `A`, …), not a bare ordinal alone.
+- Builder: `paramStableKey(layerPath, slot)`.
+- Model assign: `assignModelStableKeys(model)` (Dense → `.W` / `.b`).
+
+Weight tying: one shared `Parameter` object ⇒ one `stableKey` (canonical owner path).
+
+Manifest contract (for checkpoint worker): index tensors / opt state by `stableKey`;
+may record `ParameterId` / `version` as optional metadata.
 
 ## Contract
 
@@ -17,15 +42,15 @@ type Parameter = ref object
   accumulate into it. Zero only via `zeroGrad` / `zeroLayerGrads` / optimizer.
 - Migrated layers keep `params[i] == parameters[i].value` and
   `grads[i] == parameters[i].grad` for compatibility with `configure` / `fit`.
-- Autograd bridge: when `Layer.parameters.len > 0`, do not reset grads per
-  contribution and do not `addGrad` into a second leaf buffer.
-- `Model.uniqueParameters` dedupes by `ParameterId` (weight tying / optimizers).
+- Autograd bridge uses contribution scratch then accumulates into durable
+  `Parameter.grad` / `Layer.grads`.
+- `Model.uniqueParameters` dedupes by `stableKey` (else `ParameterId`).
 
 ## Migration
 
 | Layer | Status |
 |-------|--------|
-| Dense | Done |
+| Dense | Done (`stableKey` + grads) |
 | Other layers | Legacy `params`/`grads` until later PRs |
 
 High-level `configure` / `fit` API unchanged.

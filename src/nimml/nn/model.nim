@@ -6,6 +6,7 @@ import std/[strutils, tables]
 import ../core/tensor
 import ../ops/nn_layers
 import ./parameter
+import ./layers/linear
 import ./graph
 export graph
 
@@ -157,14 +158,45 @@ proc parameters*(m: Model): seq[Parameter] =
       result.add(p)
 
 proc uniqueParameters*(m: Model): seq[Parameter] =
-  ## Deduped by ParameterId (first occurrence wins) — basis for optimizer registry.
-  var seen = initTable[ParameterId, bool]()
+  ## Deduped by stableKey when set, else ParameterId (first occurrence wins).
+  var seenId = initTable[ParameterId, bool]()
+  var seenKey = initTable[string, bool]()
   for l in m.layers:
     for p in l.parameters:
       if p == nil: continue
-      if seen.hasKey(p.id): continue
-      seen[p.id] = true
+      if p.stableKey.len > 0:
+        if seenKey.hasKey(p.stableKey): continue
+        seenKey[p.stableKey] = true
+      else:
+        if seenId.hasKey(p.id): continue
+        seenId[p.id] = true
       result.add(p)
+
+proc layerStablePath*(m: Model, layerIndex: int): string =
+  ## Sequential path segment for checkpoints: prefer unique `name`, else index.
+  doAssert layerIndex >= 0 and layerIndex < m.layers.len
+  let l = m.layers[layerIndex]
+  if l.name.len > 0:
+    var count = 0
+    for x in m.layers:
+      if x.name == l.name: inc count
+    if count == 1: return l.name
+  "layers." & $layerIndex
+
+proc assignModelStableKeys*(m: Model) =
+  ## Assign architecture-path `stableKey`s for migrated layers (Dense: W/b).
+  ## Primary identity for checkpoint manifests; `ParameterId` stays process-local.
+  for li, l in m.layers:
+    if not hasCanonicalParameters(l): continue
+    let base = layerStablePath(m, li)
+    if l of DenseLayer:
+      let d = DenseLayer(l)
+      setStableKey(d.pW, paramStableKey(base, "W"))
+      setStableKey(d.pB, paramStableKey(base, "b"))
+    else:
+      for pi, p in l.parameters:
+        if p == nil: continue
+        setStableKey(p, paramStableKey(base, "p" & $pi))
 
 proc numParams*(m: Model): int =
   for l in m.layers:

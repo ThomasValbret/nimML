@@ -31,9 +31,28 @@ block dense_has_canonical_parameters:
 block unique_parameters_on_model:
   let d = denseLayers.dense(2, 2)
   let m = sequential(d, activationLayer("relu"), denseLayers.dense(2, 1))
+  assignModelStableKeys(m)
   doAssert m.parameters.len == 4
   doAssert m.uniqueParameters.len == 4
   echo "OK model.uniqueParameters"
+
+block stable_key_architecture_path:
+  ## Checkpoint primary key = stableKey (path), not process-local ParameterId.
+  let m = sequential(denseLayers.dense(3, 2, "enc"), denseLayers.dense(2, 1))
+  assignModelStableKeys(m)
+  let ps = m.uniqueParameters
+  doAssert ps.len == 4
+  doAssert stableKey(ps[0]) == "enc.W"
+  doAssert stableKey(ps[1]) == "enc.b"
+  doAssert stableKey(ps[2]) == "layers.1.W"
+  doAssert stableKey(ps[3]) == "layers.1.b"
+  doAssert paramStableKey("layers.0", "W") == "layers.0.W"
+  # Registry lookup by stableKey
+  let r = defaultParameterRegistry()
+  doAssert lookup(r, "enc.W") == m.layers[0].parameters[0]
+  # ParameterId differs across objects; stableKey is the portable identity.
+  doAssert uint64(ps[0].id) != uint64(ps[1].id)
+  echo "OK stableKey architecture paths"
 
 block microbatch_manual_vs_autograd:
   ## Two micro-lots then one fused step: Autograd must keep both contributions
