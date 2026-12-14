@@ -6,6 +6,12 @@ workers s’appuient dessus.
 
 ## Dispatch runtime
 
+Initialisation thread-safe (`ensureDispatch`) : double-checked locking +
+`Atomic[bool]` (`moAcquire` / `moRelease`). Après la première publication,
+le chemin chaud ne prend pas de verrou (un load atomique). `forceIsaForTests`
+prend le même verrou. Pas de table de pointeurs de fonction : branchement
+sur `activeIsa()`.
+
 Ordre de préférence sur x86_64 :
 
 1. `isaAvx512Fma` — si CPUID annonce AVX-512F+DQ+BW+VL, FMA, et XCR0 ZMM/opmask
