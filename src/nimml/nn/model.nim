@@ -34,6 +34,36 @@ proc build*(g: GraphBuilder): Model =
 
 proc isSequential*(m: Model): bool {.inline.} = m.graph.isNil
 
+proc graphLayerStablePath*(m: Model; layer: Layer): string =
+  ## Checkpoint layerPath for a unique layer in a graph (ACK #50).
+  ## Unique `Layer.name` → that name; else `nodes.<firstNodeId>`.
+  if m.graph.isNil:
+    raise newException(ValueError, "graphLayerStablePath requires a graph model")
+  if layer == nil:
+    raise newException(ValueError, "graphLayerStablePath: nil layer")
+  var firstNode = ""
+  for id in m.graph.order:
+    let n = m.graph.nodes[id]
+    if n.kind == nkLayer and n.layer == layer:
+      firstNode = n.name
+      break
+  if firstNode.len == 0:
+    raise newException(ValueError, "layer not found in graph")
+  if layer.name.len > 0:
+    var count = 0
+    for u in m.graph.uniqueLayers:
+      if u.name == layer.name: inc count
+    if count == 1: return layer.name
+  "nodes." & firstNode
+
+proc assignGraphStableKeys*(m: Model) =
+  ## Align each unique layer's `name` with its stable layerPath so that
+  ## Parameter.assignModelStableKeys (#40) can use unique names as paths.
+  ## No-op for Sequential models.
+  if m.graph.isNil: return
+  for layer in m.graph.uniqueLayers:
+    layer.name = graphLayerStablePath(m, layer)
+
 proc `$`*(m: Model): string =
   if m.graph != nil:
     "Model(" & m.name & ", graph, " & $m.layers.len & " layers)"

@@ -341,4 +341,26 @@ block multi_head_outputs:
   doAssert gins["input"].shape == xb.shape
   echo "OK multi-head outputs"
 
+block assign_graph_stable_keys:
+  let enc = denseLayers.dense(3, 3, "enc")
+  let g = graph("keys")
+  let a = g.input("a")
+  let b = g.input("b")
+  discard g.output(g.add(g.node(enc, a, name = "enc_a"),
+                          g.node(enc, b, name = "enc_b")), "output")
+  let m = build(g)
+  doAssert graphLayerStablePath(m, enc) == "enc"
+  assignGraphStableKeys(m)
+  doAssert enc.name == "enc"
+  # Unnamed layer → nodes.<firstNode>
+  let anon = denseLayers.dense(2, 2, "")
+  let g2 = graph("anon")
+  let x = g2.input("input")
+  discard g2.output(g2.node(anon, x, name = "n0"))
+  let m2 = build(g2)
+  doAssert graphLayerStablePath(m2, anon) == "nodes.n0"
+  assignGraphStableKeys(m2)
+  doAssert anon.name == "nodes.n0"
+  echo "OK assignGraphStableKeys"
+
 echo "ALL test_model_graph passed"

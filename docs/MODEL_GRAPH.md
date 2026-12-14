@@ -5,7 +5,14 @@ named nodes with ports. **G1–G3** cover `input` → `node(layer)` /
 `add` / `mul` / `concat` → `output`, mono or **named multi I/O**,
 shared layer instances, and construction checks.
 
-Checkpoint `architectureDesc` / rebuild land in G4.
+## Checkpoints / architecture
+
+`architectureDesc(model)` emits `kind: "graph"` with `graphSchema: 1`,
+`inputs`, `outputs` (`from: [nodeId, port]`), unique `layers[]`, and
+`nodes[]`. `rebuildFromDesc` rebuilds the DAG (shared layer ids ⇒ shared
+weights). Call `assignGraphStableKeys(model)` so each unique layer's
+`name` matches its checkpoint layerPath (`<name>` or `nodes.<firstNodeId>`).
+
 
 ## Quick start
 

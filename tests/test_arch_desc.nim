@@ -1,5 +1,5 @@
 ## Descripteur d'architecture + loadModel(path) rebuild.
-import std/[os, math, json]
+import std/[os, math, json, tables]
 import nimml
 import nimml/nn/architectures/mlp
 import nimml/nn/architectures/rnn
@@ -76,14 +76,49 @@ block rebuild_language_model:
   cmpParams(m, m2)
   echo "OK rebuild languageModel"
 
-block unknown_kind_clean_fail:
+block graph_roundtrip:
+  setGlobalSeed(9)
+  let enc = dense(4, 3, "enc")
+  let g = graph("siam")
+  let a = g.input("a")
+  let b = g.input("b")
+  let za = g.node(enc, a, name = "enc_a")
+  let zb = g.node(enc, b, name = "enc_b")
+  discard g.output(g.add(za, zb, name = "sum"), "output")
+  let m = build(g)
+  assignGraphStableKeys(m)
+  for p in m.params: p.randomNormalInPlace()
+  let desc = architectureDesc(m)
+  doAssert desc["kind"].getStr() == "graph"
+  doAssert desc["graphSchema"].getInt() == 1
+  doAssert desc["layers"].len == 1
+  doAssert desc["inputs"].len == 2
+  doAssert desc["outputs"].len == 1
+  let m2 = rebuildFromDesc(desc)
+  doAssert not m2.isSequential
+  doAssert m2.layers.len == 1
+  # Same topology: forward shapes match
+  var xa = zeros([2, 4])
+  var xb = zeros([2, 4])
+  var ins = {"a": xa, "b": xb}.toTable
+  let y1 = forward(m, ins)["output"]
+  # Copy weights
+  for i in 0..<m.params.len:
+    m2.params[i].copyInto(m.params[i])
+  let y2 = forward(m2, ins)["output"]
+  doAssert y1.shape == y2.shape
+  for i in 0..<y1.numel:
+    doAssert abs(y1.basePtr[i] - y2.basePtr[i]) < 1e-5'f32
+  echo "OK graph rebuild roundtrip"
+
+block graph_desc_incomplete_fails:
   var raised = false
   try:
     discard rebuildFromDesc(%*{"kind": "graph", "nodes": []})
   except ValueError:
     raised = true
   doAssert raised
-  echo "OK unknown graph kind"
+  echo "OK graph incomplete fails"
 
 block dropout_activation_roundtrip:
   setGlobalSeed(5)
