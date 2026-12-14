@@ -14,16 +14,19 @@ import std/[tables, json, os, strutils, sequtils, times, algorithm]
 import ../core/[alloc, tensor]
 import ../nn/model
 import ../optim/[optimizer, schedulers]
-import ../data/rng
+import ../data/[rng, dataloader]
+import ../runtime/execution_context
 import ./safetensors
 import ./hash_sha256
 import ./atomic_fs
 import ./arch_desc
+import ./checkpoint_components
 
 export atomic_fs.gAtomicFailHook, atomic_fs.AtomicFailHook
 export atomic_fs.checkpointDirFor, atomic_fs.resolveCheckpointDir
 export arch_desc.architectureDesc, arch_desc.rebuildFromDesc, arch_desc.describeLayer,
        arch_desc.rebuildLayer
+export checkpoint_components.modelBufferDict, checkpoint_components.isBufferKey
 
 const
   CkptFormatV2* = "nimml-ckpt-v2"
@@ -70,12 +73,19 @@ proc restoreModelParams*(m: Model, snap: openArray[Tensor]) =
     p.copyInto(snap[i])
 
 # --------------------------------------------------------------------------- state dict helpers
-proc modelStateDict*(m: Model): Table[string, Tensor] =
+proc modelParamDict(m: Model): Table[string, Tensor] =
   result = initTable[string, Tensor]()
   for li, l in m.layers:
     for pi, p in l.params:
       if p != nil:
         result["layer" & $li & ".p" & $pi] = p
+
+proc modelStateDict*(m: Model): Table[string, Tensor] =
+  ## Paramètres + buffers durables (BN runningMean/Var). Clés legacy `layer{i}…`
+  ## jusqu'à `Parameter.stableKey` (#40).
+  result = modelParamDict(m)
+  for k, t in modelBufferDict(m).pairs:
+    result[k] = t
 
 proc modelMetaJson*(m: Model): string =
   var layers = newJArray()
@@ -150,19 +160,8 @@ proc loadOptStateDict(o: Optimizer, tensors: Table[string, Tensor]) =
       c.copyInto(t)
       o.stateV[idx] = c
 
-proc rngToJson(r: Rng): JsonNode =
-  %*{
-    "state": $r.st.state,
-    "inc": $r.st.inc,
-    "spareGauss": r.spareGauss,
-    "hasSpareGauss": r.hasSpareGauss
-  }
-
 proc applyRngJson(r: Rng, rj: JsonNode) =
-  r.st.state = uint64(parseBiggestUInt(rj["state"].getStr()))
-  r.st.inc = uint64(parseBiggestUInt(rj["inc"].getStr()))
-  r.spareGauss = Scalar(rj["spareGauss"].getFloat())
-  r.hasSpareGauss = rj["hasSpareGauss"].getBool()
+  rngFromJson(r, rj)
 
 proc snapshotRng(r: Rng): JsonNode =
   if r == nil: newJNull() else: rngToJson(r)
@@ -213,12 +212,14 @@ proc validateTensorsAgainstModel(m: Model, tensors: Table[string, Tensor]) =
       let key = "layer" & $li & ".p" & $pi
       check(tensors.hasKey(key), "tenseur manquant " & key)
       check(tensors[key].shape == p.shape, "forme incompatible " & key)
+  validateBuffersAgainstModel(m, tensors)
 
 proc applyTensorsToModel(m: Model, tensors: Table[string, Tensor]) =
   for li, l in m.layers:
     for pi, p in l.params:
       if p == nil: continue
       p.copyInto(tensors["layer" & $li & ".p" & $pi])
+  applyBuffersToModel(m, tensors)
 
 proc layersMetaNode(m: Model): JsonNode =
   ## Fallback shapes-only (compat) si `architectureDesc` échoue.
@@ -247,8 +248,9 @@ proc architectureNode(m: Model): JsonNode =
       "layers": layersMetaNode(m)
     }
 
-proc tensorManifestEntries(tensors: Table[string, Tensor], file: string,
-                           role: string, doHash: bool): JsonNode =
+proc tensorManifestEntries(tensors: Table[string, Tensor], file: string;
+                           role: string; doHash: bool;
+                           autoBufferRole = false): JsonNode =
   result = newJArray()
   var names = toSeq(tensors.keys)
   sort(names)
@@ -256,9 +258,12 @@ proc tensorManifestEntries(tensors: Table[string, Tensor], file: string,
     let t = tensors[name].contiguous
     var sh = newJArray()
     for d in t.shape: sh.add(%d)
+    let resolvedRole =
+      if autoBufferRole and isBufferKey(name): "buffer"
+      else: role
     var entry = %*{
       "key": name,
-      "role": role,
+      "role": resolvedRole,
       "dtype": "F32",
       "shape": sh,
       "nbytes": t.numel * 4,
@@ -300,7 +305,8 @@ proc maybeFailAtomic(step: string) =
 proc buildManifest(m: Model; opt: Optimizer; epoch: int; sched: Scheduler;
                    rng: Rng; opts: SaveOpts;
                    weightEntries, optEntries: JsonNode;
-                   fileHashes: JsonNode): JsonNode =
+                   fileHashes: JsonNode; components: JsonNode;
+                   batchIndex: int): JsonNode =
   result = %*{
     "format": CkptFormatV2,
     "libVersion": CkptLibVersion,
@@ -314,6 +320,7 @@ proc buildManifest(m: Model; opt: Optimizer; epoch: int; sched: Scheduler;
   if not opts.weightsOnly:
     var train = %*{
       "epoch": epoch,
+      "batchIndex": batchIndex,
       "opt": {
         "kind": optKindName(opt.kind),
         "lr": opt.lr,
@@ -340,19 +347,21 @@ proc buildManifest(m: Model; opt: Optimizer; epoch: int; sched: Scheduler;
       let r = if rng != nil: rng else: globalRng()
       train["rng"] = rngToJson(r)
     result["train"] = train
+    var comps = newJArray()
     if optEntries != nil:
-      var comps = newJArray()
-      comps.add(%*{
-        "id": "optimizer",
-        "file": OptName
-      })
-      result["components"] = comps
-      # Merger opt tensor entries into tensors list for hashing.
+      comps.add(%*{"id": "optimizer", "file": OptName})
       for e in optEntries.items:
         result["tensors"].add(e)
+    if components != nil:
+      for c in components.items:
+        comps.add(c)
+    if comps.len > 0:
+      result["components"] = comps
 
 proc writeCheckpointV2(m: Model; opt: Optimizer; path: string; epoch: int;
-                       sched: Scheduler; rng: Rng; opts: SaveOpts) =
+                       sched: Scheduler; rng: Rng; opts: SaveOpts;
+                       execCtx: ExecutionContext = nil;
+                       dl: DataLoader = nil; batchIndex = 0) =
   let finalDir = checkpointDirFor(path)
   let staging = stagingDirName(finalDir)
   if dirExists(staging): removeDir(staging)
@@ -374,8 +383,34 @@ proc writeCheckpointV2(m: Model; opt: Optimizer; path: string; epoch: int;
       fsyncPath(oPath)
       optEntries = tensorManifestEntries(optTensors, OptName, "opt", opts.hashes)
 
+    var compsMeta = newJArray()
+    if not opts.weightsOnly:
+      let needCompDir = execCtx != nil or dl != nil
+      if needCompDir:
+        createDir(staging / ComponentsDir)
+      if execCtx != nil and opts.includeRng:
+        let rngsPath = rngsComponentPath(staging)
+        writeFile(rngsPath, $saveRngState(execCtx))
+        maybeFailAtomic("v2.afterRngCtx")
+        fsyncPath(rngsPath)
+        compsMeta.add(%*{
+          "id": "rng.ctx",
+          "file": ComponentsDir & "/" & RngsFile
+        })
+      if dl != nil:
+        stopPrefetch(dl)
+        let bi = if batchIndex >= 0: batchIndex else: dl.cursor
+        let dlPath = dataLoaderComponentPath(staging)
+        writeFile(dlPath, $dataLoaderToJson(dl, bi))
+        maybeFailAtomic("v2.afterDataLoader")
+        fsyncPath(dlPath)
+        compsMeta.add(%*{
+          "id": "dataloader",
+          "file": ComponentsDir & "/" & DataLoaderFile
+        })
+
     let weightEntries = tensorManifestEntries(weights, WeightsName, "param",
-                                              opts.hashes)
+                                              opts.hashes, autoBufferRole = true)
     var fileHashes = newJObject()
     if opts.hashes:
       fileHashes[WeightsName] = %*{"sha256": sha256File(wPath),
@@ -383,10 +418,21 @@ proc writeCheckpointV2(m: Model; opt: Optimizer; path: string; epoch: int;
       if optTensors.len > 0:
         fileHashes[OptName] = %*{"sha256": sha256File(staging / OptName),
                                 "size": getFileSize(staging / OptName)}
+      if execCtx != nil and opts.includeRng and not opts.weightsOnly:
+        let rel = ComponentsDir & "/" & RngsFile
+        fileHashes[rel] = %*{"sha256": sha256File(rngsComponentPath(staging)),
+                             "size": getFileSize(rngsComponentPath(staging))}
+      if dl != nil and not opts.weightsOnly:
+        let rel = ComponentsDir & "/" & DataLoaderFile
+        fileHashes[rel] = %*{
+          "sha256": sha256File(dataLoaderComponentPath(staging)),
+          "size": getFileSize(dataLoaderComponentPath(staging))
+        }
 
+    let biSave = if dl != nil and batchIndex < 0: dl.cursor else: batchIndex
     var manifest = buildManifest(m, opt, epoch, sched, rng, opts,
-                                 weightEntries, optEntries, fileHashes)
-    # Empreinte du manifeste hors auto-référence.
+                                 weightEntries, optEntries, fileHashes,
+                                 compsMeta, biSave)
     let manifestBody = $manifest
     if opts.hashes:
       fileHashes[ManifestName] = %*{"sha256": sha256(manifestBody)}
@@ -404,7 +450,9 @@ proc writeCheckpointV2(m: Model; opt: Optimizer; path: string; epoch: int;
 
 # --------------------------------------------------------------------------- v2 load (validate then commit)
 proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
-                      sched: Scheduler; rng: Rng; opts: LoadOpts): int =
+                      sched: Scheduler; rng: Rng; opts: LoadOpts;
+                      execCtx: ExecutionContext = nil;
+                      dl: DataLoader = nil): int =
   let manifestPath = dir / ManifestName
   check(fileExists(manifestPath), "MANIFEST.json manquant")
   let raw = readFile(manifestPath)
@@ -416,25 +464,10 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
     let files = meta["files"]
     for name, info in files.pairs:
       if name == ManifestName:
-        # Recompute hash of body without relying on stored self-hash mismatch:
-        # verify by stripping files.MANIFEST and rehashing is awkward; instead
-        # verify the stored digest matches hashing the on-disk file after
-        # confirming other files, OR hash the JSON with files.MANIFEST removed.
-        var copy = parseJson(raw)
-        if copy.hasKey("files") and copy["files"].hasKey(ManifestName):
-          copy["files"].delete(ManifestName)
         let expected = info["sha256"].getStr()
-        # Manifest hash was computed on JSON **before** injecting MANIFEST entry
-        # in save path — reconstruct that body.
         var pre = parseJson(raw)
         if pre.hasKey("files") and pre["files"].hasKey(ManifestName):
           pre["files"].delete(ManifestName)
-        # Save wrote hash of manifestBody before adding MANIFEST key; after add,
-        # the file contains the key. So expected == sha256(pre with files sans MANIFEST
-        # but that pre still has other file hashes). Actually save did:
-        #   manifestBody = $manifest (without MANIFEST in files)
-        #   then fileHashes[ManifestName]=sha256(manifestBody); manifest["files"]=fileHashes
-        # So hash the JSON with MANIFEST entry removed from files.
         check(sha256($pre) == expected, "empreinte manifeste invalide")
         continue
       let fp = dir / name
@@ -442,7 +475,7 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       check(sha256File(fp) == info["sha256"].getStr(),
             "empreinte fichier invalide: " & name)
 
-  # 2) Charger tenseurs en scratch
+  # 2) Charger tenseurs + composants en scratch
   let weights = loadF32(dir / WeightsName)
   if opts.strictHashes and meta.hasKey("tensors"):
     verifyTensorHashes(weights, meta["tensors"], WeightsName)
@@ -453,6 +486,16 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
     optTensors = loadF32(optPath)
     if opts.strictHashes and meta.hasKey("tensors"):
       verifyTensorHashes(optTensors, meta["tensors"], OptName)
+
+  var rngCtxNode: JsonNode = nil
+  let rngsPath = rngsComponentPath(dir)
+  if fileExists(rngsPath):
+    rngCtxNode = parseJson(readFile(rngsPath))
+
+  var dlNode: JsonNode = nil
+  let dlPath = dataLoaderComponentPath(dir)
+  if fileExists(dlPath):
+    dlNode = parseJson(readFile(dlPath))
 
   # 3) Compat architecture / formes (sans mutation)
   if meta.hasKey("architecture"):
@@ -474,8 +517,18 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
     check(parseSchedKind(sj["kind"].getStr()) == sched.kind,
           "kind d'ordonnanceur incompatible")
 
+  if execCtx != nil and rngCtxNode != nil:
+    check(rngCtxNode.hasKey("format"), "rng.ctx: format manquant")
+  if dl != nil and dlNode != nil:
+    check(dlNode.hasKey("format") and
+          dlNode["format"].getStr() == DataLoaderFormat,
+          "format dataloader incompatible")
+    check(dlNode["batchSize"].getInt() == dl.batchSize,
+          "batchSize DataLoader incompatible")
+
   # 4) Snapshots pour rollback
   let paramSnap = snapshotModelParams(m)
+  let bufSnap = snapshotModelBuffers(m)
   var optSnap: OptStateSnap
   var hadOptSnap = false
   if opt != nil:
@@ -490,6 +543,12 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
     }
   let rngTarget = if rng != nil: rng else: globalRng()
   let rngSnap = snapshotRng(rngTarget)
+  var ctxRngSnap: JsonNode = nil
+  if execCtx != nil:
+    ctxRngSnap = saveRngState(execCtx)
+  var dlSnap: JsonNode = nil
+  if dl != nil:
+    dlSnap = dataLoaderToJson(dl, dl.cursor)
 
   # 5) Apply — rollback on failure
   try:
@@ -516,8 +575,15 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       sched.lastStep = sj["lastStep"].getInt()
     if trainNode != nil and trainNode.hasKey("rng"):
       applyRngJson(rngTarget, trainNode["rng"])
+    if execCtx != nil and rngCtxNode != nil:
+      loadRngState(execCtx, rngCtxNode)
+    if dl != nil and dlNode != nil:
+      discard applyDataLoaderJson(dl, dlNode)
+    elif dl != nil and trainNode != nil and trainNode.hasKey("batchIndex"):
+      dl.cursor = trainNode["batchIndex"].getInt()
   except CatchableError:
     restoreModelParams(m, paramSnap)
+    restoreModelBuffers(m, bufSnap)
     if hadOptSnap: restoreState(opt, optSnap)
     if sched != nil and schedSnap != nil:
       sched.baseLr = Scalar(schedSnap["baseLr"].getFloat())
@@ -529,6 +595,10 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       sched.lastStep = schedSnap["lastStep"].getInt()
     if rngSnap != nil and rngSnap.kind != JNull:
       applyRngJson(rngTarget, rngSnap)
+    if execCtx != nil and ctxRngSnap != nil:
+      loadRngState(execCtx, ctxRngSnap)
+    if dl != nil and dlSnap != nil:
+      discard applyDataLoaderJson(dl, dlSnap)
     raise
 
   result = epoch
@@ -662,22 +732,27 @@ proc loadModel*(path: string): Model =
   discard loadCheckpointV2(result, nil, dir, nil, nil, defaultLoadOpts())
 
 proc saveTrainState*(m: Model, opt: Optimizer, path: string,
-                     epoch = 0, sched: Scheduler = nil, rng: Rng = nil) =
-  ## Sauvegarde poids + optimiseur + époque + ordonnanceur + RNG (v2 atomique).
+                     epoch = 0, sched: Scheduler = nil, rng: Rng = nil,
+                     execCtx: ExecutionContext = nil,
+                     dl: DataLoader = nil, batchIndex = 0) =
+  ## Sauvegarde poids (+ buffers BN) + optimiseur + époque + ordonnanceur +
+  ## RNG process (+ `execCtx` → `components/rngs.json`, `dl` → dataloader).
   doAssert opt != nil
-  writeCheckpointV2(m, opt, path, epoch, sched, rng, defaultSaveOpts())
-  # Sidecars v1 optionnels désactivés : un seul format publié. Les tests legacy
-  # qui lisent via loadTrainState passent par la détection v2/v1.
+  writeCheckpointV2(m, opt, path, epoch, sched, rng, defaultSaveOpts(),
+                    execCtx, dl, batchIndex)
 
 proc loadTrainState*(m: Model, opt: Optimizer, path: string,
-                     sched: Scheduler = nil, rng: Rng = nil): int =
-  ## Restaure poids + optimiseur (+ ordonnanceur / RNG). Retourne l'époque.
-  ## Aucune mutation avant validation complète (v1 et v2).
+                     sched: Scheduler = nil, rng: Rng = nil,
+                     execCtx: ExecutionContext = nil,
+                     dl: DataLoader = nil): int =
+  ## Restaure poids (+ buffers) + optimiseur (+ ordonnanceur / RNG / ctx / DL).
+  ## Retourne l'époque. Aucune mutation avant validation complète (v1 et v2).
   doAssert opt != nil
   let v2 = checkpointDirFor(path)
   if dirExists(v2) or dirExists(v2 & ".old"):
     let dir = resolveCheckpointDir(v2)
-    result = loadCheckpointV2(m, opt, dir, sched, rng, defaultLoadOpts())
+    result = loadCheckpointV2(m, opt, dir, sched, rng, defaultLoadOpts(),
+                              execCtx, dl)
   else:
     result = loadTrainStateV1(m, opt, path, sched, rng)
 
