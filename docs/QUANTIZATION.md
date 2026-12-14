@@ -79,8 +79,28 @@ API :
   (`tests/test_lm_inference.nim`). Après freeze, la sortie doit être
   **identique** à celle de l’overlay réversible (mêmes codes/scales).
 
-## 4. Sérialisation compacte
+## 4. Sérialisation compacte (`nimml-compact-v1`)
 
-Format parallèle `nimml-compact-v1` (`saveCompactInference` /
-`loadCompactInference`) — hors bande des checkpoints d’entraînement
-`nimml-ckpt-v2`. Pas de moments d’optimiseur.
+Hors bande des checkpoints d’entraînement `nimml-ckpt-v2` (zéro delta
+manifeste v2). Pas de moments d’optimiseur ni d’exigence `stableKey`.
+
+| API | Rôle |
+|-----|------|
+| `saveCompactInference(m, path)` | Publie `path.nimmlcompact/` (atomique) |
+| `loadCompactInference(m, path)` | Charge dans un LM déjà construit (arch match) |
+| `compactDirFor` / `resolveCompactDir` | Résolution de chemin |
+
+Disposition :
+
+```
+<path>.nimmlcompact/
+  META.json                 # format, arch, projections, sha256 fichiers
+  residual.safetensors      # embeddings / normes / position (F32)
+  scales_bias.safetensors   # scales + biais par projection
+  codes.bin                 # INT8 packed [out][in] ou codes INT4
+```
+
+Écriture via `io/atomic_fs` (`writeFileAtomic`, `publishDirectoryAtomic`) ;
+empreintes `io/hash_sha256`. `save` exige `m.compactInference` (après
+`freezeForInference`). `load` réinstalle les overlays puis
+`sealLanguageModelCompact`.
