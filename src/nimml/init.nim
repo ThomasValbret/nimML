@@ -6,7 +6,7 @@ import nimml/ops/[simd, elementwise, reduce, gemm, linalg, functional,
 import nimml/optim/[optimizer, schedulers]
 import nimml/data/[rng, dataset, dataloader, transform]
 import nimml/nn/model
-import nimml/nn/[transformer_ops, attention, transformer, transformer_models, rnn, mlp]
+import nimml/nn/[transformer_ops, attention, transformer, transformer_models, rnn, mlp, moe]
 import nimml/nn/layers/[lora, rope, qlora]
 import nimml/nn/architectures/cnn
 import nimml/nn/architectures/ssm
@@ -21,7 +21,7 @@ import nimml/io/[safetensors, checkpoint, hf_map, gpt2, compact_inference]
 export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        gemm, linalg, functional, nn_layers, losses,
        optimizer, schedulers, rng, dataset, dataloader, transform,
-       model, transformer_ops, attention, transformer, transformer_models, rnn, mlp, lora,
+       model, transformer_ops, attention, transformer, transformer_models, rnn, mlp, moe, lora,
        rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit,
        linear, kmeans, knn, naivebayes, tree, pca, pool, execution_context,
        tokenizer, sampling, pre_tokenizer, sentencepiece, quantization,

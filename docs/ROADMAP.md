@@ -42,7 +42,7 @@ Separate model architectures and hardware implementations structurally rather th
 - Implement exact streaming/blocked online softmax, recomputed backward and parity with dense oracle; genuine sliding-window complexity reduction, batched prefill, paged/ring KV only after baseline.
 - Integrate quantized projections into full model inference; distinguish reversible overlays (`quantizeReversible`, keeps F32) from compact inference (`freezeForInference`, frees F32/grads); per-group INT4/INT8, quantized KV optional; measure actual RSS, tokens/s and perplexity rather than advertise compression as acceleration. See `docs/QUANTIZATION.md`.
 - SafeTensors reader hardening (duplicate keys, bounds, file mutation, header limits), F16/BF16 import, architecture-specific name/transposition mappings, tokenizer persistence and exact model-specific normalization. Start with one small legally usable checkpoint and logits parity vs reference. No arbitrary remote code execution.
-- LoRA, tied embeddings and masked language modeling with gradient tests; QLoRA, MoE, mixed precision and speculative decoding only after the simpler path qualifies.
+- LoRA, tied embeddings and masked language modeling with gradient tests; QLoRA, MoE (see `docs/MOE.md`), mixed precision and speculative decoding only after the simpler path qualifies.
 
 ## P3 / 0.4+: research platform
 - Modular attention/FFN/norm/position interfaces, configurable sparse/recurrent/state-space experiments; benchmark against fixed tasks and budgets with seeds and baselines.
