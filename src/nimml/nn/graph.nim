@@ -320,24 +320,9 @@ proc concatTensors(xs: seq[Tensor]; axis: int; nodeName: string): Tensor =
   var offset = 0
   for t in xs:
     let n = t.shape[axis]
+    # Public API only (no Tensor.buf) — ready for privatized Tensor fields.
     var view = result.slice(axis, offset, offset + n)
-    let src = t.contiguous
-    if view.numel != src.numel:
-      graphError("concat '" & nodeName & "': internal numel mismatch")
-    var idx = newSeq[int](view.shape.len)
-    var lin = 0
-    while true:
-      var off = view.offset
-      for d in 0..<view.shape.len: off += idx[d] * view.strides[d]
-      view.buf.data[off] = src.basePtr[lin]
-      inc lin
-      var k = view.shape.len - 1
-      while k >= 0:
-        inc idx[k]
-        if idx[k] < view.shape[k]: break
-        idx[k] = 0
-        dec k
-      if k < 0: break
+    view.copyInto(t.contiguous)
     offset += n
 
 proc concatForward(xs: seq[Tensor]; axis: int; nodeName: string;
