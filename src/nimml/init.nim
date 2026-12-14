@@ -15,7 +15,7 @@ import nimml/train/[metrics, loss, configure, callbacks, fit, lm_eval, lm_fit]
 import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca]
 import nimml/parallel/pool
 import nimml/runtime/execution_context
-import nimml/nlp/[tokenizer, sampling, pre_tokenizer, sentencepiece]
+import nimml/nlp/[tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokenizer]
 import nimml/backend/[quantization, dispatch, os]
 import nimml/io/[safetensors, checkpoint, hf_map, gpt2, compact_inference]
 export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
@@ -24,5 +24,5 @@ export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        model, transformer_ops, attention, transformer, transformer_models, rnn, mlp, lora,
        rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit,
        linear, kmeans, knn, naivebayes, tree, pca, pool, execution_context,
-       tokenizer, sampling, pre_tokenizer, sentencepiece, quantization,
+       tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokenizer, quantization,
        dispatch, os, safetensors, checkpoint, hf_map, gpt2, compact_inference

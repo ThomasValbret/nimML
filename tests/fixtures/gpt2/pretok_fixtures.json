@@ -1,0 +1,154 @@
+{
+  "cases": [
+    {
+      "text": "",
+      "parts": []
+    },
+    {
+      "text": " ",
+      "parts": [
+        " "
+      ]
+    },
+    {
+      "text": "Hello",
+      "parts": [
+        "Hello"
+      ]
+    },
+    {
+      "text": "Hello world",
+      "parts": [
+        "Hello",
+        " world"
+      ]
+    },
+    {
+      "text": " Hello",
+      "parts": [
+        " Hello"
+      ]
+    },
+    {
+      "text": "Hello  world",
+      "parts": [
+        "Hello",
+        " ",
+        " world"
+      ]
+    },
+    {
+      "text": "\n",
+      "parts": [
+        "\n"
+      ]
+    },
+    {
+      "text": "a\nb",
+      "parts": [
+        "a",
+        "\n",
+        "b"
+      ]
+    },
+    {
+      "text": "café",
+      "parts": [
+        "café"
+      ]
+    },
+    {
+      "text": "🐈",
+      "parts": [
+        "🐈"
+      ]
+    },
+    {
+      "text": "I'm",
+      "parts": [
+        "I",
+        "'m"
+      ]
+    },
+    {
+      "text": "don't",
+      "parts": [
+        "don",
+        "'t"
+      ]
+    },
+    {
+      "text": "we'll",
+      "parts": [
+        "we",
+        "'ll"
+      ]
+    },
+    {
+      "text": "123",
+      "parts": [
+        "123"
+      ]
+    },
+    {
+      "text": "  42",
+      "parts": [
+        " ",
+        " 42"
+      ]
+    },
+    {
+      "text": "Hello, world!",
+      "parts": [
+        "Hello",
+        ",",
+        " world",
+        "!"
+      ]
+    },
+    {
+      "text": "\tTab",
+      "parts": [
+        "\t",
+        "Tab"
+      ]
+    },
+    {
+      "text": "Unicode — dash",
+      "parts": [
+        "Unicode",
+        " —",
+        " dash"
+      ]
+    },
+    {
+      "text": "mix café 🐈 and 123",
+      "parts": [
+        "mix",
+        " café",
+        " 🐈",
+        " and",
+        " 123"
+      ]
+    },
+    {
+      "text": "AAAAAAAAAAAAAAAAAAAA",
+      "parts": [
+        "AAAAAAAAAAAAAAAAAAAA"
+      ]
+    },
+    {
+      "text": " nbsp",
+      "parts": [
+        " ",
+        "nbsp"
+      ]
+    },
+    {
+      "text": "你好",
+      "parts": [
+        "你好"
+      ]
+    }
+  ]
+}
