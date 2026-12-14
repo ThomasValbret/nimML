@@ -1,5 +1,5 @@
 ## ExecutionContext — budgets concurrents, déterminisme, limite mémoire, shutdown.
-import std/atomics
+import std/[atomics, json]
 import nimml
 
 block defaultContext:
@@ -101,15 +101,49 @@ block noThreadLeakOnShutdown:
     shutdown(ctx)
   echo "✔ shutdown joins workers (no leak)"
 
-block rngStreams:
+block rngStreamsCached:
   let ctx = newExecutionContext(seed = 99, deterministic = true)
   let r0 = rngStream(ctx, 0)
   let r1 = rngStream(ctx, 1)
   doAssert r0.nextU32() != r1.nextU32() or r0.nextU32() != r1.nextU32()
   let a = rngStream(ctx, 7)
   let b = rngStream(ctx, 7)
-  doAssert a.nextU32() == b.nextU32()
+  doAssert a == b, "rngStream must return the cached instance"
+  discard a.nextU32()
+  # Même instance : l'état avancé est visible via b.
+  let mid = b.st.state
+  discard a.nextU32()
+  doAssert b.st.state != mid
   shutdown(ctx)
-  echo "✔ independent RNG streams"
+  echo "✔ cached independent RNG streams"
+
+block rngStateRoundtrip:
+  ## Reprise bit à bit : save → avance → load → même suite.
+  let ctx = newExecutionContext(seed = 12345, deterministic = true)
+  discard ctx.rng.nextU32()
+  discard ctx.rng.normal()
+  let s0 = rngStream(ctx, 3)
+  discard s0.nextU32()
+  discard s0.normal()
+  let snap = saveRngState(ctx)
+  doAssert snap["format"].getStr() == RngStateFormat
+  doAssert snap.hasKey("default") and snap.hasKey("streams")
+  doAssert snap["streams"].hasKey("3")
+  let expectDefault = ctx.rng.nextU32()
+  let expectStream = s0.nextU32()
+  # Noise after snapshot.
+  discard ctx.rng.nextU32()
+  discard rngStream(ctx, 3).nextU32()
+  discard rngStream(ctx, 99).nextU32()
+  loadRngState(ctx, snap)
+  doAssert ctx.rng.nextU32() == expectDefault
+  doAssert rngStream(ctx, 3).nextU32() == expectStream
+  doAssert not (saveRngState(ctx)["streams"].hasKey("99"))
+  # Stream manquant après load : re-dérivé de seed (fresh).
+  let fresh = rngStream(ctx, 99)
+  let refFresh = newRng(ctx.seed xor (99'u64 * 0x9E3779B97F4A7C15'u64))
+  doAssert fresh.nextU32() == refFresh.nextU32()
+  shutdown(ctx)
+  echo "✔ saveRngState/loadRngState bit-exact"
 
 echo "execution context OK"

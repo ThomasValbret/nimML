@@ -29,7 +29,7 @@ initialisé de façon thread-safe. `parallelFor*` utilise le pool TLS
 
 Quand `deterministic = true` :
 
-- graine RNG fixe (ou `seed` explicite) + `rngStream(ctx, id)` pour flux isolés
+- graine RNG fixe (ou `seed` explicite)
 - `sum` / `dot` / `maxVal` passent en **séquentiel** → résultat indépendant du
   nombre de threads
 
@@ -37,6 +37,24 @@ Quand `deterministic = true` :
 parallélisme des réductions (ordre de grandeur : bande passante mémoire
 séquentielle vs chunks parallèles). Le GEMM reste parallèle (écritures
 disjointes par bloc de lignes).
+
+## RNG et checkpoints
+
+- `ctx.rng` : générateur principal du budget
+- `rngStream(ctx, id)` : flux **caché** (même `id` → même instance mutable)
+- `saveRngState(ctx)` / `loadRngState(ctx, node)` : JSON `nimml-rng-v1`
+
+```json
+{
+  "format": "nimml-rng-v1",
+  "seed": "<uint64 string>",
+  "default": { "state": "…", "inc": "…", "spareGauss": 0.0, "hasSpareGauss": false },
+  "streams": { "3": { "state": "…", "inc": "…", "spareGauss": 0.0, "hasSpareGauss": false } }
+}
+```
+
+Helpers bas niveau : `rngToJson` / `rngFromJson` (mêmes champs que `nimml-train-v1`).  
+Composant checkpoint prévu : `rng.ctx` → `components/rngs.json`.
 
 ## Mémoire
 
