@@ -33,9 +33,10 @@ type Parameter = ref object
 
 Weight tying: one shared `Parameter` object ⇒ one `stableKey` (canonical owner path).
 
-Manifest contract (checkpoint lot, ACK’d): bundle `nimml-ckpt-v2` indexes
-`tensors[].key` by `stableKey`; opt moments reuse the same key with
-`role` = `opt.m` / `opt.v`. `ParameterId` / `version` optional metadata only.
+Manifest contract (checkpoint lot, confirmed): bundle `nimml-ckpt-v2` uses
+`"key": "<stableKey>"` as primary tensor identity; Adam moments under
+`m.<stableKey>` / `v.<stableKey>`. `parameterId` / `version` optional.
+v1 read remap: `layer{i}.p{j}` → `layers.{i}.W` / `.b` (Dense).
 
 ## Contract
 
