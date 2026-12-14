@@ -1,5 +1,6 @@
 ## Paramètres sélectifs (Δ, B, C dépendant de l'entrée) — helpers bas niveau.
 ## Les projections Linear sont des SeqLinear / Dense au niveau bloc (lot S3).
+import std/math
 import ../../../core/[alloc, tensor]
 import ./discretize
 import ./config
