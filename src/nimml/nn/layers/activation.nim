@@ -6,12 +6,13 @@ import ../layer
 
 type
   ActivationLayer* = ref object of Layer
+    actName*: string ## "relu" | "sigmoid" | "tanh" — sérialisable (checkpoints)
     act: proc(x: Tensor): Tensor {.gcsafe.}
     bwdMask: proc(y, g: Tensor): Tensor {.gcsafe.}
 
 # ============================================================ Activations
 proc activationLayer*(act: string, name = ""): ActivationLayer =
-  result = ActivationLayer(name: name, training: true)
+  result = ActivationLayer(name: name, training: true, actName: act)
   case act
   of "relu":
     result.act = proc(x: Tensor): Tensor {.gcsafe.} = relu(x)
