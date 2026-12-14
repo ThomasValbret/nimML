@@ -23,11 +23,14 @@ type
     ckWinograd23 = "winograd23"
     ckWinograd43 = "winograd43"
 
+  ConvCtx* = ref object of LayerCtx
+    cacheX*, cacheCols*: Tensor
+    Ho*, Wo*: int
+
   ConvLayer* = ref object of Layer
     W*, b*: Tensor
     inC*, outC*, kH*, kW*, sH*, sW*, pH*, pW*, Ho*, Wo*: int
     kernel*: ConvKernel
-    cacheX, cacheCols: Tensor
     is1d*: bool ## vrai pour Conv1D (forme [N,C,L] exposée comme H=1)
 
 # ============================================================ Helpers référence
@@ -161,27 +164,27 @@ proc from4d(y: Tensor; is1d: bool): Tensor =
 
 # ============================================================ Forward / backward référence
 
-proc forwardIm2col(l: ConvLayer, x: Tensor): Tensor =
+proc forwardIm2col(l: ConvLayer; x: Tensor; ctx: ConvCtx): Tensor =
   let N = x.shape[0]; let H = x.shape[2]; let W = x.shape[3]
-  l.Ho = (H + 2 * l.pH - l.kH) div l.sH + 1
-  l.Wo = (W + 2 * l.pW - l.kW) div l.sW + 1
-  l.cacheX = x
-  l.cacheCols = im2col(x, l.kH, l.kW, l.sH, l.sW, l.pH, l.pW, l.Ho, l.Wo)
+  ctx.Ho = (H + 2 * l.pH - l.kH) div l.sH + 1
+  ctx.Wo = (W + 2 * l.pW - l.kW) div l.sW + 1
+  ctx.cacheX = x
+  ctx.cacheCols = im2col(x, l.kH, l.kW, l.sH, l.sW, l.pH, l.pW, ctx.Ho, ctx.Wo)
   let wm = weightMat(l.W)
-  var out2d = zeros([l.cacheCols.shape[0], l.outC])
-  matmul(out2d, l.cacheCols, wm)
+  var out2d = zeros([ctx.cacheCols.shape[0], l.outC])
+  matmul(out2d, ctx.cacheCols, wm)
   addBiasRows(out2d, l.b)
-  var t = empty([N, l.Ho, l.Wo, l.outC])
+  var t = empty([N, ctx.Ho, ctx.Wo, l.outC])
   t.copyInto(out2d)
-  nhwc2nchw(t, N, l.Ho, l.Wo, l.outC)
+  nhwc2nchw(t, N, ctx.Ho, ctx.Wo, l.outC)
 
-proc backwardIm2col(l: ConvLayer, gy: Tensor): Tensor =
-  let N = l.cacheX.shape[0]
-  let H = l.cacheX.shape[2]; let W = l.cacheX.shape[3]
-  let g2d = nchw2nhwcFlat(gy, N, l.outC, l.Ho, l.Wo)
-  var colsT = empty([l.cacheCols.shape[1], l.cacheCols.shape[0]])
-  transpose2D(colsT, l.cacheCols)
-  var gWmat = zeros([l.cacheCols.shape[1], l.outC])
+proc backwardIm2col(l: ConvLayer; gy: Tensor; ctx: ConvCtx): Tensor =
+  let N = ctx.cacheX.shape[0]
+  let H = ctx.cacheX.shape[2]; let W = ctx.cacheX.shape[3]
+  let g2d = nchw2nhwcFlat(gy, N, l.outC, ctx.Ho, ctx.Wo)
+  var colsT = empty([ctx.cacheCols.shape[1], ctx.cacheCols.shape[0]])
+  transpose2D(colsT, ctx.cacheCols)
+  var gWmat = zeros([ctx.cacheCols.shape[1], l.outC])
   matmul(gWmat, colsT, g2d)
   let ks = l.kH * l.kW
   for oc in 0..<l.outC:
@@ -199,58 +202,70 @@ proc backwardIm2col(l: ConvLayer, gy: Tensor): Tensor =
   transpose2D(wmT, wm)
   var gcols = zeros([g2d.shape[0], wm.shape[0]])
   matmul(gcols, g2d, wmT)
-  col2im(gcols, N, l.inC, H, W, l.kH, l.kW, l.sH, l.sW, l.pH, l.pW, l.Ho, l.Wo)
+  col2im(gcols, N, l.inC, H, W, l.kH, l.kW, l.sH, l.sW, l.pH, l.pW, ctx.Ho, ctx.Wo)
 
 # ============================================================ Dispatch
 
-proc forwardConv(l: ConvLayer, xIn: Tensor): Tensor =
+proc forwardConvCtx(l: ConvLayer, xIn: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   let x = as4d(xIn, l.is1d)
   let H = x.shape[2]; let W = x.shape[3]
-  l.Ho = (H + 2 * l.pH - l.kH) div l.sH + 1
-  l.Wo = (W + 2 * l.pW - l.kW) div l.sW + 1
-  l.cacheX = x
+  let ctx = ConvCtx()
+  ctx.Ho = (H + 2 * l.pH - l.kH) div l.sH + 1
+  ctx.Wo = (W + 2 * l.pW - l.kW) div l.sW + 1
+  ctx.cacheX = x
+  l.Ho = ctx.Ho
+  l.Wo = ctx.Wo
   let k = resolveKernel(l.kernel, l.kH, l.kW, l.sH, l.sW)
+  var y4: Tensor
   case k
   of ckIm2col:
-    result = forwardIm2col(l, x)
+    y4 = forwardIm2col(l, x, ctx)
   of ckDirect:
-    result = conv2dDirectForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
+    y4 = conv2dDirectForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
   of ckFused:
-    result = conv2dFusedIm2colForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
+    y4 = conv2dFusedIm2colForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
   of ckWinograd23:
     if l.kH == 3 and l.kW == 3 and l.sH == 1 and l.sW == 1:
-      result = conv2dWinogradF23Forward(x, l.W, l.b, l.pH, l.pW)
+      y4 = conv2dWinogradF23Forward(x, l.W, l.b, l.pH, l.pW)
     else:
-      result = conv2dDirectForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
+      y4 = conv2dDirectForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
   of ckWinograd43:
     if l.kH == 3 and l.kW == 3 and l.sH == 1 and l.sW == 1:
-      result = conv2dWinogradF43Forward(x, l.W, l.b, l.pH, l.pW)
+      y4 = conv2dWinogradF43Forward(x, l.W, l.b, l.pH, l.pW)
     else:
-      result = conv2dDirectForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
+      y4 = conv2dDirectForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
   of ckAuto:
-    # resolveKernel ne renvoie jamais ckAuto ; filet de sécurité.
-    result = conv2dDirectForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
-  result = from4d(result, l.is1d)
+    y4 = conv2dDirectForward(x, l.W, l.b, l.sH, l.sW, l.pH, l.pW)
+  (from4d(y4, l.is1d), LayerCtx(ctx))
 
-proc backwardConv(l: ConvLayer, gyIn: Tensor): Tensor =
+proc backwardConvCtx(l: ConvLayer, ctx: LayerCtx, gyIn: Tensor): Tensor =
+  let c = ConvCtx(ctx)
   let gy = as4d(gyIn, l.is1d)
   let k = resolveKernel(l.kernel, l.kH, l.kW, l.sH, l.sW)
+  var dx4: Tensor
   case k
   of ckIm2col:
-    # Le chemin référence matérialise cacheCols au forward.
-    if l.cacheCols == nil:
-      # Si forward n'est pas passé par im2col, reconstruire pour backward référence.
-      l.cacheCols = im2col(l.cacheX, l.kH, l.kW, l.sH, l.sW, l.pH, l.pW, l.Ho, l.Wo)
-    result = backwardIm2col(l, gy)
+    if c.cacheCols == nil:
+      c.cacheCols = im2col(c.cacheX, l.kH, l.kW, l.sH, l.sW, l.pH, l.pW, c.Ho, c.Wo)
+    dx4 = backwardIm2col(l, gy, c)
   of ckDirect, ckWinograd23, ckWinograd43, ckAuto:
-    # Backward numérique via directe (Winograd bwd = même ∇ analytique).
-    result = conv2dDirectBackward(gy, l.cacheX, l.W, l.sH, l.sW, l.pH, l.pW,
-                                  l.grads[0], l.grads[1])
+    dx4 = conv2dDirectBackward(gy, c.cacheX, l.W, l.sH, l.sW, l.pH, l.pW,
+                               l.grads[0], l.grads[1])
   of ckFused:
-    result = conv2dFusedIm2colBackward(gy, l.cacheX, l.W, l.sH, l.sW, l.pH, l.pW,
-                                       l.grads[0], l.grads[1])
-  result = from4d(result, l.is1d)
-  l.cacheCols = nil
+    dx4 = conv2dFusedIm2colBackward(gy, c.cacheX, l.W, l.sH, l.sW, l.pH, l.pW,
+                                    l.grads[0], l.grads[1])
+  from4d(dx4, l.is1d)
 
-method forward*(l: ConvLayer, x: Tensor): Tensor = forwardConv(l, x)
-method backward*(l: ConvLayer, gy: Tensor): Tensor = backwardConv(l, gy)
+method forwardCtx*(l: ConvLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardConvCtx(l, x)
+
+method backwardCtx*(l: ConvLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardConvCtx(l, ctx, gy)
+
+method forward*(l: ConvLayer, x: Tensor): Tensor =
+  let pair = forwardConvCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: ConvLayer, gy: Tensor): Tensor =
+  backwardConvCtx(l, takeRunCtx(l), gy)

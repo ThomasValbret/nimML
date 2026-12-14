@@ -1,10 +1,12 @@
 import std/math
-import ../../core/[alloc,tensor,autograd]
-import ../../data/rng
-import ../../ops/[elementwise,gemm,linalg,functional]
+import ../../core/[alloc, tensor, autograd]
+import ../../ops/functional
 import ../layer
 
 type
+  ActivationCtx* = ref object of LayerCtx
+    cacheY*: Tensor
+
   ActivationLayer* = ref object of Layer
     actName*: string ## "relu" | "sigmoid" | "tanh" — sérialisable (checkpoints)
     act: proc(x: Tensor): Tensor {.gcsafe.}
@@ -37,14 +39,29 @@ proc activationLayer*(act: string, name = ""): ActivationLayer =
   else:
     raise newException(ValueError, "activation inconnue: " & act)
 
-proc forwardAct(l: ActivationLayer, x: Tensor): Tensor =
+proc forwardActCtx(l: ActivationLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  var y: Tensor
   noGrad:
-    l.cacheY = l.act(x)
-  result = l.cacheY
+    y = l.act(x)
+  (y, LayerCtx(ActivationCtx(cacheY: y)))
 
-proc backwardAct(l: ActivationLayer, gy: Tensor): Tensor =
-  l.bwdMask(l.cacheY, gy)
+proc backwardActCtx(l: ActivationLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  let c = ActivationCtx(ctx)
+  l.bwdMask(c.cacheY, gy)
 
+method forwardCtx*(l: ActivationLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardActCtx(l, x)
 
-method forward*(l: ActivationLayer,x: Tensor): Tensor = forwardAct(l,x)
-method backward*(l: ActivationLayer,gy: Tensor): Tensor = backwardAct(l,gy)
+method backwardCtx*(l: ActivationLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardActCtx(l, ctx, gy)
+
+method forward*(l: ActivationLayer, x: Tensor): Tensor =
+  let pair = forwardActCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  # Keep legacy cacheY for any external reader during the step.
+  l.cacheY = ActivationCtx(pair.ctx).cacheY
+  pair.y
+
+method backward*(l: ActivationLayer, gy: Tensor): Tensor =
+  result = backwardActCtx(l, takeRunCtx(l), gy)
+  l.cacheY = nil

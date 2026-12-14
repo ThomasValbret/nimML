@@ -29,4 +29,7 @@ method backwardCtx*(l: Layer, ctx: LayerCtx, gy: Tensor): Tensor
 - Unmigrated layers keep a legacy shim: `forwardCtx` delegates to `forward`
   (state still on the layer) until each type is moved.
 
-Migration is incremental: Dense first, then remaining layer families.
+Migration status:
+- Done: Dense, DenseFused, Activation, Dropout, Flatten, Pooling, BatchNorm,
+  LayerNorm, Embedding, Conv1D/Conv2D.
+- Pending: Recurrent (BPTT buffers), sequence/transformer, LoRA/QLoRA, fusions.
