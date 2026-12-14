@@ -14,7 +14,8 @@ import std/math
 import ../core/[alloc, tensor]
 import ../ops/nn_layers
 import ../nn/transformer_ops
-import ../nn/[attention, transformer, transformer_models]
+import ../nn/[attention, transformer, transformer_models, model]
+import ../optim/optimizer
 import ./cpu_features
 when defined(amd64) or defined(i386):
   import ./x86/kernels_int8
@@ -184,8 +185,12 @@ proc dequantizeFeedForwardRestore*(l: FeedForwardLayer) =
 
 proc quantizeReversible*(m: LanguageModelLayer, bits = 8) =
   ## Active les overlays QuantLinear (attn + FFN + tête) sans libérer le F32.
-  ## Pour une vraie économie mémoire, utiliser `freezeForInference` (PR B).
+  ## Pour une vraie économie mémoire, utiliser `freezeForInference`.
+  trCheck(not m.compactInference,
+          "compact inference model: quantizeReversible unavailable")
   trCheck(bits in {4, 8}, "quantization bits")
+  trCheck(not m.tiedEmbeddings, "quantizeReversible: tied LM head unsupported")
+  trCheck(m.loraHead == nil, "quantizeReversible: detach LoRA/QLoRA head first")
   m.training = false
   for b in m.backbone.blocks:
     quantizeAttentionReversible(b.attn, bits)
@@ -194,6 +199,8 @@ proc quantizeReversible*(m: LanguageModelLayer, bits = 8) =
 
 proc dequantizeRestore*(m: LanguageModelLayer) =
   ## Retire les overlays ; les poids F32 d'origine restent inchangés.
+  trCheck(not m.compactInference,
+          "compact inference model: training/backward unavailable")
   for b in m.backbone.blocks:
     dequantizeAttentionRestore(b.attn)
     dequantizeFeedForwardRestore(b.ff)
@@ -275,3 +282,139 @@ proc reversibleQuantMemoryOverheadRatio*(m: LanguageModelLayer): float64 =
   let f = languageModelFloatLinearStorageBytes(m)
   if f == 0: return 0.0
   float64(languageModelProjectionStorageBytes(m)) / float64(f)
+
+# ---------------------------------------------------------------------------
+# Conversion définitive — libère F32 / grads ; inférence seule
+# ---------------------------------------------------------------------------
+
+proc dropDuplicateInt8Codes(q: QuantLinearLayer) =
+  ## En compact INT8, `packedI8` suffit au forward vectorisé / scalaire.
+  if q != nil and q.bits == 8 and q.packedI8.len == q.inF * q.outF:
+    q.codes = @[]
+
+proc compactQuantLinearInPlace(q: Layer) =
+  if q == nil: return
+  dropDuplicateInt8Codes(asQuantLinear(q))
+
+proc rebuildAttentionParams(l: AttentionLayer) =
+  l.params = @[]
+  l.grads = @[]
+  for ch in [Layer(l.qProj), Layer(l.kProj), Layer(l.vProj), Layer(l.oProj)]:
+    attach(l, ch)
+
+proc rebuildFeedForwardParams(l: FeedForwardLayer) =
+  l.params = @[]
+  l.grads = @[]
+  attach(l, l.up)
+  if l.gate != nil: attach(l, l.gate)
+  attach(l, l.down)
+
+proc rebuildBlockParams(b: TransformerBlockLayer) =
+  b.params = @[]
+  b.grads = @[]
+  for ch in [Layer(b.attn), Layer(b.norm1), Layer(b.norm2),
+             Layer(b.ff), Layer(b.drop1), Layer(b.drop2)]:
+    attach(b, ch)
+
+proc rebuildBackboneParams(m: TokenBackbone) =
+  m.params = @[]
+  m.grads = @[]
+  attach(m, m.embedding)
+  attach(m, m.position)
+  for b in m.blocks: attach(m, b)
+  attach(m, m.norm)
+
+proc rebuildLanguageModelParams(m: LanguageModelLayer) =
+  m.params = @[]
+  m.grads = @[]
+  attach(m, m.backbone)
+  attach(m, m.head)
+  if m.loraHead != nil: attach(m, m.loraHead)
+
+proc freezeAttentionForInference*(l: AttentionLayer, bits = 8) =
+  ## Quantifie si besoin, puis libère les SeqLinear F32 Q/K/V/O.
+  if not attentionUsesQuant(l):
+    quantizeAttentionReversible(l, bits)
+  for q in [l.qQuant, l.kQuant, l.vQuant, l.oQuant]:
+    compactQuantLinearInPlace(q)
+  clearAttentionTrainState(l)
+  clearSeqLinearTrainState(l.qProj)
+  clearSeqLinearTrainState(l.kProj)
+  clearSeqLinearTrainState(l.vProj)
+  clearSeqLinearTrainState(l.oProj)
+  rebuildAttentionParams(l)
+  l.training = false
+
+proc freezeFeedForwardForInference*(l: FeedForwardLayer, bits = 8) =
+  if not feedForwardUsesQuant(l):
+    quantizeFeedForwardReversible(l, bits)
+  for q in [l.upQuant, l.gateQuant, l.downQuant]:
+    compactQuantLinearInPlace(q)
+  clearFeedForwardTrainState(l)
+  clearSeqLinearTrainState(l.up)
+  if l.gate != nil: clearSeqLinearTrainState(l.gate)
+  clearSeqLinearTrainState(l.down)
+  rebuildFeedForwardParams(l)
+  l.training = false
+
+proc languageModelIsCompact*(m: LanguageModelLayer): bool {.inline.} =
+  m.compactInference
+
+proc freezeForInference*(m: LanguageModelLayer; bits = 8; opt: Optimizer = nil) =
+  ## Conversion définitive : overlays QuantLinear + libération F32/grads des
+  ## projections (attn, FFN, tête). Les embeddings / normes restent F32.
+  ## Si `opt` est fourni, ses moments sont vidés. Pas de retour entraînement.
+  trCheck(bits in {4, 8}, "quantization bits")
+  trCheck(not m.tiedEmbeddings, "freezeForInference: tied LM head unsupported")
+  trCheck(m.loraHead == nil, "freezeForInference: detach LoRA/QLoRA head first")
+  if m.compactInference:
+    ## Idempotent si déjà compact et overlays présents.
+    trCheck(languageModelUsesQuant(m), "compact model missing QuantLinear")
+    return
+  let floatBefore = languageModelFloatLinearStorageBytes(m)
+  if not languageModelUsesQuant(m):
+    quantizeReversible(m, bits)
+  else:
+    m.training = false
+  ## Snapshot sortie pour ne pas re-quantifier : overlays déjà là.
+  for b in m.backbone.blocks:
+    freezeAttentionForInference(b.attn, bits)
+    freezeFeedForwardForInference(b.ff, bits)
+    rebuildBlockParams(b)
+  if m.headQuant == nil:
+    m.headQuant = quantizedLinear(m.head, bits)
+  compactQuantLinearInPlace(m.headQuant)
+  clearSeqLinearTrainState(m.head)
+  rebuildBackboneParams(m.backbone)
+  rebuildLanguageModelParams(m)
+  m.training = false
+  m.backbone.training = false
+  m.compactInference = true
+  if opt != nil:
+    resetState(opt)
+  discard floatBefore ## utilisé par les tests via helpers publics
+
+proc toCompactInference*(m: LanguageModelLayer; bits = 8; opt: Optimizer = nil) {.inline.} =
+  ## Alias de `freezeForInference`.
+  freezeForInference(m, bits, opt)
+
+proc compactInferenceWeightRatio*(m: LanguageModelLayer; floatBaselineBytes: int): float64 =
+  ## quant_bytes / floatBaselineBytes ; attendu ≲ 0.30 pour INT8 après freeze.
+  if floatBaselineBytes <= 0: return 0.0
+  float64(languageModelQuantStorageBytes(m)) / float64(floatBaselineBytes)
+
+proc freezeDenseForInference*(d: DenseLayer; bits = 8): QuantLinearLayer =
+  ## Remplace une Dense par QuantLinear compact (F32 libéré). À réinsérer dans
+  ## `Model.layers` à la place de `d`.
+  trCheck(d != nil and d.W != nil, "Dense weights")
+  result = quantizedDense(d, bits)
+  dropDuplicateInt8Codes(result)
+  clearDenseTrainState(d)
+  result.training = false
+
+proc freezeModelDensesForInference*(m: Model; bits = 8) =
+  ## Remplace chaque `DenseLayer` du Sequential par un `QuantLinearLayer` compact.
+  for i in 0..<m.layers.len:
+    if m.layers[i] of DenseLayer:
+      m.layers[i] = freezeDenseForInference(DenseLayer(m.layers[i]), bits)
+  eval(m)
