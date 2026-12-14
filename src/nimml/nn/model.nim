@@ -1,26 +1,44 @@
-## Sequential container + parameter aggregation.
+## Sequential container + optional functional graph + parameter aggregation.
 ## Autograd bridge: bindAutograd + forward (applyLayer) + Tensor.backward.
 ## `setup` is filled by `train/configure.configure` (typed as RootRef to avoid nn→train cycle).
+## `graph != nil` ⇒ topo execution via `nn/graph` (mono I/O for Model.forward/backward).
 import std/strutils
 import ../core/tensor
 import ../ops/nn_layers
+import ./graph
+export graph
 
 type
   Model* = ref object
-    layers*: seq[Layer]
+    layers*: seq[Layer] ## Sequential order, or unique layers when `graph` is set
     name*: string
     setup*: RootRef ## ModelSetup from train/configure when configured
+    graph*: CompiledGraph ## nil ⇒ Sequential legacy path
 
 # ------------------------------------------------- construction
 proc sequential*(layers: varargs[Layer]): Model =
-  Model(layers: @layers, name: "Sequential")
+  Model(layers: @layers, name: "Sequential", graph: nil)
 
-proc sequential*(name: string): Model = Model(layers: @[], name: name)
+proc sequential*(name: string): Model = Model(layers: @[], name: name, graph: nil)
 
-proc add*(m: Model, l: Layer) = m.layers.add(l)
+proc add*(m: Model, l: Layer) =
+  if m.graph != nil:
+    raise newException(ValueError,
+      "cannot add layers to a graph model; rebuild the graph instead")
+  m.layers.add(l)
+
+proc build*(g: GraphBuilder): Model =
+  ## Validate, seal, and wrap a functional graph as a Model (mono I/O ready).
+  let cg = compile(g)
+  Model(layers: cg.uniqueLayers, name: g.name, graph: cg)
+
+proc isSequential*(m: Model): bool {.inline.} = m.graph.isNil
 
 proc `$`*(m: Model): string =
-  "Model(" & m.name & ", " & $m.layers.len & " layers)"
+  if m.graph != nil:
+    "Model(" & m.name & ", graph, " & $m.layers.len & " layers)"
+  else:
+    "Model(" & m.name & ", " & $m.layers.len & " layers)"
 
 # ------------------------------------------------- modes
 proc train*(m: Model) =
@@ -59,6 +77,8 @@ proc assertUniformDiffMode*(m: Model) =
 
 # ------------------------------------------------- forward / backward
 proc forward*(m: Model, x: Tensor): Tensor =
+  if m.graph != nil:
+    return forward(m.graph, x, useAutograd = m.hasAutogradBound)
   result = x
   for l in m.layers:
     if l.autogradBound:
@@ -68,6 +88,8 @@ proc forward*(m: Model, x: Tensor): Tensor =
 
 proc backward*(m: Model, gy: Tensor): Tensor =
   ## Manual model backward. Raises if any layer is autograd-bound.
+  if m.graph != nil:
+    return backward(m.graph, gy)
   result = gy
   for i in countdown(m.layers.len - 1, 0):
     result = manualBackward(m.layers[i], result)
@@ -97,7 +119,8 @@ proc zeroModelGrads*(m: Model) =
 
 # ------------------------------------------------- résumé
 proc summary*(m: Model) =
-  echo "Model: ", m.name, "  (", m.layers.len, " layers, ",
+  let kind = if m.graph != nil: "graph" else: "sequential"
+  echo "Model: ", m.name, "  [", kind, "] (", m.layers.len, " layers, ",
        m.numParams, " params)"
   echo "-".repeat(60)
   for i, l in m.layers:
