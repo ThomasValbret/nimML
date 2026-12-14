@@ -22,6 +22,8 @@ type
     workReady, jobDone: Cond
     generation: uint64
     pending, gN: int
+    ## -1 = auto (`countProcessors()-1`) ; sinon nombre exact de workers (hors thread appelant).
+    targetWorkers: int
     initialized, stopping, workerFailed: bool
     workerMsg: string
     job: JobFn
@@ -32,6 +34,8 @@ type
     id: int
 
 var inWorker {.threadvar.}: bool
+## Override TLS : `ExecutionContext` / `withContext` (évite le pool défaut process).
+var tlPoolOverride {.threadvar.}: ThreadPool
 var
   defaultPoolLock: Lock
   defaultPoolInst: ThreadPool
@@ -45,10 +49,20 @@ proc initPoolLocks(p: ThreadPool) =
   initCond(p.workReady)
   initCond(p.jobDone)
 
-proc newThreadPool*(): ThreadPool =
+proc newThreadPool*(workers = -1): ThreadPool =
   ## Independent pool for overlapping parallel work (N2).
-  result = ThreadPool()
+  ## `workers` : nombre de threads worker (-1 = auto, 0 = sérialisé côté appelant seul).
+  result = ThreadPool(targetWorkers: workers)
   initPoolLocks(result)
+
+proc setThreadPoolOverride*(p: ThreadPool) {.inline.} =
+  tlPoolOverride = p
+
+proc clearThreadPoolOverride*() {.inline.} =
+  tlPoolOverride = nil
+
+proc threadPoolOverride*(): ThreadPool {.inline.} =
+  tlPoolOverride
 
 proc captureMsg(dst: var string, msg: string) =
   if msg.len == 0: return
@@ -115,7 +129,9 @@ proc stopLocked(p: ThreadPool) {.gcsafe.} =
 proc ensureLocked(p: ThreadPool) {.gcsafe.} =
   {.cast(gcsafe).}:
     if p.initialized: return
-    let n = min(max(0, countProcessors() - 1), MaxWorkers)
+    let n =
+      if p.targetWorkers >= 0: min(max(0, p.targetWorkers), MaxWorkers)
+      else: min(max(0, countProcessors() - 1), MaxWorkers)
     try:
       for i in 0..<n:
         createThread(p.workers[i], workerMain, WorkerArg(pool: cast[pointer](p), id: i))
@@ -124,6 +140,16 @@ proc ensureLocked(p: ThreadPool) {.gcsafe.} =
     except Exception:
       stopLocked(p)
       raise
+
+proc workerCount*(p: ThreadPool): int {.gcsafe.} =
+  ## Nombre de workers démarrés (0 si pas encore initialisé / sérialisé).
+  {.cast(gcsafe).}:
+    acquire(p.submitLock)
+    try:
+      if not p.initialized: ensureLocked(p)
+      result = p.gN
+    finally:
+      release(p.submitLock)
 
 proc parallelForChunks*(p: ThreadPool, nTasks: int, fn: JobFn) {.gcsafe.} =
   if nTasks <= 0 or fn == nil: return
@@ -198,11 +224,15 @@ proc getDefaultPool*(): ThreadPool {.gcsafe.} =
     finally:
       release(defaultPoolLock)
 
+proc resolvePool(): ThreadPool {.gcsafe.} =
+  if tlPoolOverride != nil: tlPoolOverride
+  else: getDefaultPool()
+
 proc parallelForChunks*(nTasks: int, fn: JobFn) {.gcsafe.} =
-  parallelForChunks(getDefaultPool(), nTasks, fn)
+  parallelForChunks(resolvePool(), nTasks, fn)
 
 proc parallelFor*(n: int, fn: JobFn) {.gcsafe.} =
-  parallelFor(getDefaultPool(), n, fn)
+  parallelFor(resolvePool(), n, fn)
 
 proc shutdownPool*() {.gcsafe.} =
   ## Arrête le pool défaut process (recréé paresseusement au prochain usage).

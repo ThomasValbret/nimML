@@ -1,8 +1,11 @@
 ## Réductions parallèles (sum/dot/mean/max).
 ## Buffers de parts en allocShared : sûr avec --mm:orc + threads.
+## Mode déterministe (`ExecutionContext.deterministic`) : chemin séquentiel
+## (indépendant du nb de threads ; perte de perf possible sur grands tenseurs).
 import std/math
 import ../core/[alloc, tensor]
 import ../parallel/pool
+import ../runtime/execution_context
 import ./simd
 
 const ReduceMinSize* = 131072
@@ -13,7 +16,7 @@ proc sum*(t: Tensor): Scalar =
   if n == 0: return 0.0
   let tc = t.contiguous
   let p = tc.basePtr
-  if n < ReduceMinSize:
+  if n < ReduceMinSize or isDeterministicExecution():
     return sumRangePS(p, n)
   let nChunks = ReduceChunks
   let sz = (n + nChunks - 1) div nChunks
@@ -37,7 +40,7 @@ proc dot*(a, b: Tensor): Scalar =
   if n == 0: return 0.0
   let ac = a.contiguous; let bc = b.contiguous
   let pa = ac.basePtr; let pb = bc.basePtr
-  if n < ReduceMinSize:
+  if n < ReduceMinSize or isDeterministicExecution():
     return dotRangePS(pa, pb, n)
   let nChunks = ReduceChunks
   let sz = (n + nChunks - 1) div nChunks
@@ -65,7 +68,7 @@ proc maxVal*(t: Tensor): Scalar =
   let tc = t.contiguous
   let p = tc.basePtr
   let n = t.numel
-  if n < ReduceMinSize:
+  if n < ReduceMinSize or isDeterministicExecution():
     var m = p[0]
     for i in 1..<n:
       if p[i] > m: m = p[i]

@@ -20,6 +20,9 @@ var
   gActiveIsaStorage: Atomic[cint]
   gDispatchReady: Atomic[bool]
   gDispatchLock: Lock
+  ## Override TLS (ExecutionContext / withContext) — pas de coût si inactif.
+  tlIsaOverride {.threadvar.}: cint
+  tlIsaOverrideSet {.threadvar.}: bool
 
 initLock(gDispatchLock)
 gActiveIsaStorage.store(cint(ord(isaScalar)), moRelaxed)
@@ -39,11 +42,20 @@ proc ensureDispatch*() =
   finally:
     release(gDispatchLock)
 
+proc setThreadIsaOverride*(isa: CpuIsa) {.inline.} =
+  tlIsaOverride = cint(ord(isa))
+  tlIsaOverrideSet = true
+
+proc clearThreadIsaOverride*() {.inline.} =
+  tlIsaOverrideSet = false
+
 proc activeIsa*: CpuIsa =
+  if tlIsaOverrideSet:
+    return CpuIsa(tlIsaOverride)
   ensureDispatch()
   CpuIsa(gActiveIsaStorage.load(moRelaxed))
 
-proc resolveForcedIsa(isa: CpuIsa): CpuIsa =
+proc resolveForcedIsa*(isa: CpuIsa): CpuIsa =
   case isa
   of isaAvx512Fma:
     if hardwareAvx512Fma(): isaAvx512Fma
