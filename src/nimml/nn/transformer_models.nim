@@ -1,4 +1,5 @@
 ## Compatibility facade for transformer model families.
 import ./architectures/transformer/models
 import ./architectures/transformer/objectives
-export models, objectives
+import ./architectures/transformer/generation
+export models, objectives, generation
