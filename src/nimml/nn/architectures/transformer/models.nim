@@ -106,6 +106,8 @@ type LanguageModelLayer* = ref object of Layer
   tiedEmbeddings*: bool
   loraHead*: Layer ## optional LoRA wrapper around `head` (see nn/layers/lora)
   revision*: uint64
+  ## true après `freezeForInference` : F32 des projections libéré, pas de train.
+  compactInference*: bool
 
 proc languageModel*(vocab,maxLen,depth: int,cfg: TransformerConfig,
                     pos = pkLearned,padId = -1,
@@ -132,12 +134,17 @@ proc lmHeadForward(m: LanguageModelLayer, h: Tensor): Tensor =
   forward(m.head, h)
 
 proc lmHeadBackward(m: LanguageModelLayer, gy: Tensor): Tensor =
+  trCheck(not m.compactInference,
+          "compact inference model: training/backward unavailable")
   trCheck(m.headQuant == nil, "quantized LM cannot train")
   if m.loraHead != nil: backward(m.loraHead, gy) else: backward(m.head, gy)
 
 proc forwardMasked*(m: LanguageModelLayer,ids: TokenIds,lengths: seq[int]): Tensor =
   m.backbone.training = m.training
-  if m.training: trCheck(m.headQuant == nil, "quantized LM cannot train")
+  if m.training:
+    trCheck(not m.compactInference,
+            "compact inference model: training/backward unavailable")
+    trCheck(m.headQuant == nil, "quantized LM cannot train")
   if m.loraHead != nil: m.loraHead.training = m.training
   lmHeadForward(m, m.backbone.forwardMasked(ids,lengths))
 
@@ -146,6 +153,8 @@ proc forwardMasked*(m: LanguageModelLayer,ids: Tensor,lengths: seq[int]): Tensor
 
 method forward*(m: LanguageModelLayer,ids: Tensor): Tensor = m.forwardMasked(ids,@[])
 method backward*(m: LanguageModelLayer,gy: Tensor): Tensor =
+  trCheck(not m.compactInference,
+          "compact inference model: training/backward unavailable")
   trCheck(m.headQuant == nil, "quantized LM cannot train")
   backward(m.backbone, lmHeadBackward(m, gy))
 

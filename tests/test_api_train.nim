@@ -173,7 +173,7 @@ block e_api1_prepare_reuse_and_allocs:
     doAssert g == getSetup(mB).scratch[i]
   var scratchPtrs = newSeq[pointer](getSetup(mB).scratch.len)
   for i, t in getSetup(mB).scratch:
-    if t != nil: scratchPtrs[i] = cast[pointer](t.buf)
+    if t != nil: scratchPtrs[i] = cast[pointer](unsafeBuf(t))
 
   resetBufferAllocCount()
   for _ in 0..<5:
@@ -190,7 +190,7 @@ block e_api1_prepare_reuse_and_allocs:
 
   for i, t in getSetup(mB).scratch:
     if t != nil:
-      doAssert cast[pointer](t.buf) == scratchPtrs[i], "scratch réalloué"
+      doAssert cast[pointer](unsafeBuf(t)) == scratchPtrs[i], "scratch réalloué"
       doAssert mB.grads[i] == t
 
   for i in 0..<mA.params.len:

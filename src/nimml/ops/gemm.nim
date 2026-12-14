@@ -88,7 +88,7 @@ proc gemmKernel(c, a, b: Tensor, zeroC: bool) =
   doAssert a.shape[1] == b.shape[0]
   doAssert c.shape == @[a.shape[0], b.shape[1]]
   let M = a.shape[0]; let K = a.shape[1]; let N = b.shape[1]
-  if not c.isContiguous or c.buf == a.buf or c.buf == b.buf:
+  if not c.isContiguous or sameBuffer(c, a) or sameBuffer(c, b):
     raise newException(ValueError, "gemm: sortie contigue sans alias requise")
   let ac = a.contiguous
   let bc = b.contiguous
@@ -151,7 +151,7 @@ proc matmulAccum*(c, a, b: Tensor) =
   doAssert a.shape[1] == b.shape[0]
   doAssert c.shape == @[a.shape[0], b.shape[1]]
   let M = a.shape[0]; let K = a.shape[1]; let N = b.shape[1]
-  if not c.isContiguous or c.buf == a.buf or c.buf == b.buf:
+  if not c.isContiguous or sameBuffer(c, a) or sameBuffer(c, b):
     raise newException(ValueError, "matmulAccum: sortie contigue sans alias requise")
   if M * N * K < 262144:
     let ac = a.contiguous; let bc = b.contiguous

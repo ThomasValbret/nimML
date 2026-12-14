@@ -23,9 +23,7 @@ template gradEnabled*: bool = isGradEnabled()
 
 proc makeOp*(d: Tensor, parents: seq[Tensor],
              bwd: proc(g: Tensor) {.gcsafe, closure.}) =
-  d.parents = parents
-  d.backwardFn = bwd
-  d.requiresGrad = true
+  attachOp(d, parents, bwd)
 
 proc isTracked*(t: Tensor): bool {.inline.} =
   t != nil and t.requiresGrad
@@ -107,13 +105,14 @@ proc backward*(loss: Tensor, seed: Tensor = nil) =
 
   for i in countdown(order.len - 1, 0):
     let t = order[i]
-    if t.backwardFn != nil and t.grad != nil:
-      t.backwardFn(t.grad)
+    let bwd = t.backwardFn
+    if bwd != nil and t.grad != nil:
+      bwd(t.grad)
 
 proc detach*(t: Tensor): Tensor =
   ## Vue sans gradient (aucun parent, même buffer).
-  validateGeometry(t.buf, t.shape, t.strides, t.offset)
-  result = unsafeTensor(t.buf, t.shape, t.strides, t.offset)
+  validateGeometry(unsafeBuf(t), t.shape, t.strides, t.offset)
+  result = unsafeTensor(unsafeBuf(t), t.shape, t.strides, t.offset)
 
 proc parameter*(shape: openArray[int]): Tensor =
   result = zeros(shape)

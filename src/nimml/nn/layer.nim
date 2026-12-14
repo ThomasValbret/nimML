@@ -145,7 +145,7 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
           # If Layer.grads aliases param.grad, addGrad already accumulated there.
           if p.grad != nil and prevGrads[i] != nil and
              (p.grad == prevGrads[i] or
-              (p.grad.buf == prevGrads[i].buf and
+              (sameBuffer(p.grad, prevGrads[i]) and
                p.grad.offset == prevGrads[i].offset)):
             wrotePrev = true
         if prevGrads[i] != nil and not wrotePrev:

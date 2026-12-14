@@ -51,3 +51,12 @@ method forward*(l: DenseLayer, x: Tensor): Tensor =
 
 method backward*(l: DenseLayer, gy: Tensor): Tensor =
   backwardDenseCtx(l, takeRunCtx(l), gy)
+
+proc clearDenseTrainState*(l: DenseLayer) =
+  ## Libère W/b et grads (après remplacement par QuantLinear compact).
+  if l == nil: return
+  l.W = nil
+  l.b = nil
+  l.params = @[]
+  l.grads = @[]
+

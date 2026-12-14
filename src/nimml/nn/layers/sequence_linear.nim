@@ -47,3 +47,10 @@ method backward*(l: SeqLinearLayer, gy: Tensor): Tensor =
   result = dx.reshape(l.saved.shape)
   l.saved = nil
 
+proc clearSeqLinearTrainState*(l: SeqLinearLayer) =
+  ## Libère cache forward + tenseurs params/grads (freeze compact).
+  if l == nil: return
+  l.saved = nil
+  l.params = @[]
+  l.grads = @[]
+

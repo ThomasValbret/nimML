@@ -241,6 +241,11 @@ proc clearTrainingCache(l: AttentionLayer) =
   l.active = @[]; l.qLens = @[]; l.kLens = @[]
   l.keyCount = 0
 
+proc clearAttentionTrainState*(l: AttentionLayer) =
+  ## Vide les caches Q/K/V retenus (freeze compact / eval).
+  if l != nil: clearTrainingCache(l)
+
+
 proc forwardCross*(l: AttentionLayer, query,memory: Tensor,
                    queryLengths: seq[int] = @[], keyLengths: seq[int] = @[],
                    queryOffset = 0, keyOffset = 0): Tensor =

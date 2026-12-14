@@ -45,17 +45,31 @@ INT8, davantage si `codes` et `packedI8` coexistent). Ce n’est **pas** une
 
 ## 2. Conversion définitive (`freezeForInference`)
 
-Livrée dans une PR suivante. Résumé du contrat :
+API :
+
+| Procédure | Rôle |
+|-----------|------|
+| `freezeForInference(m, bits=8, opt=nil)` | Quantifie si besoin, libère F32/grads des projections, `resetState(opt)` |
+| `toCompactInference` | Alias |
+| `freezeAttentionForInference` / `freezeFeedForwardForInference` | Couches isolées |
+| `freezeDenseForInference` / `freezeModelDensesForInference` | Dense → QuantLinear dans un Sequential |
+| `languageModelIsCompact` | Flag après freeze |
+| `compactInferenceWeightRatio(m, floatBaseline)` | quant / F32 de référence |
+
+### Comportement
 
 - Libère les poids F32 des projections quantifiées, leurs gradients, les
   états d’optimiseur passés en argument, et les caches d’entraînement.
-- Ne conserve que codes/packed INT, scales, biais.
-- Pas de retour à l’entraînement : backward / fit / `dequantizeRestore`
-  échouent avec une erreur claire.
+- Ne conserve que packed INT8 (ou codes INT4), scales, biais. Les
+  embeddings / normes restent F32.
+- Flag `m.compactInference = true` ; pas de retour à l’entraînement :
+  backward / `training=true` / `dequantizeRestore` →
+  `"compact inference model: training/backward unavailable"`.
 - Réduction attendue ≈ **4×** sur le stockage des poids INT8 des projections
-  (grads et moments à zéro).
-
-Alias prévu : `toCompactInference`.
+  quand `inF` est grand (`compactInferenceWeightRatio` ≲ 0.30 ; ex. d=64
+  → ≈0.27). Sur de tout petits modèles les scales/biais pèsent plus. Grads et
+  moments d’optimiseur à zéro.
+- Sortie d’inférence **identique** à l’overlay réversible (mêmes codes/scales).
 
 ## 3. Tolérances numériques
 
