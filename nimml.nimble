@@ -34,6 +34,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_int8_kernels tests/test_int8_kernels.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_reversible tests/test_quant_reversible.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_compact tests/test_quant_compact.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_compact_io tests/test_quant_compact_io.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_os_linux tests/test_os_linux.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_os_host tests/test_os_host.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_sentencepiece tests/test_sentencepiece.nim"

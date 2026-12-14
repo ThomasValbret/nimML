@@ -152,10 +152,30 @@ proc quantizedStorageBytes*(l: QuantLinearLayer): int =
   result = l.codes.len + l.packedI8.len +
            (l.scales.len + l.bias.numel) * sizeof(Scalar)
 
-proc asQuantLinear(l: Layer): QuantLinearLayer =
+proc toQuantLinear*(l: Layer): QuantLinearLayer =
+  ## Cast sûr vers `QuantLinearLayer` (nil → nil).
   if l == nil: return nil
   if l of QuantLinearLayer: return QuantLinearLayer(l)
   raise newException(ValueError, "expected QuantLinearLayer overlay")
+
+proc asQuantLinear(l: Layer): QuantLinearLayer {.inline.} = toQuantLinear(l)
+
+proc quantLinearFromPacked*(inF, outF, bits: int; packedI8: seq[int8];
+                            codes: seq[uint8]; scales: seq[Scalar];
+                            bias: Tensor): QuantLinearLayer =
+  ## Reconstruit un QuantLinear depuis stockage compact (sans poids F32 source).
+  trCheck(bits in {4, 8}, "quantization bits")
+  trCheck(inF > 0 and outF > 0, "quant dims")
+  trCheck(scales.len == outF, "scales length")
+  trCheck(bias != nil and bias.numel == outF, "bias shape")
+  result = QuantLinearLayer(name: "quantizedLinear", training: false,
+    inF: inF, outF: outF, bits: bits, bias: bias, scales: scales,
+    codes: codes, packedI8: packedI8)
+  if bits == 8:
+    trCheck(packedI8.len == inF * outF or codes.len == inF * outF,
+            "INT8 codes/packed length")
+  else:
+    trCheck(codes.len == (inF * outF + 1) div 2, "INT4 codes length")
 
 # ---------------------------------------------------------------------------
 # Quantification réversible (expérimentation) — conserve les poids F32
@@ -360,6 +380,30 @@ proc freezeFeedForwardForInference*(l: FeedForwardLayer, bits = 8) =
 proc languageModelIsCompact*(m: LanguageModelLayer): bool {.inline.} =
   m.compactInference
 
+proc sealLanguageModelCompact*(m: LanguageModelLayer; opt: Optimizer = nil) =
+  ## Libère les F32/grads des projections déjà overlayées et pose le flag compact.
+  ## Prérequis : overlays QuantLinear présents sur attn/FFN/tête.
+  trCheck(not m.tiedEmbeddings, "sealLanguageModelCompact: tied LM head unsupported")
+  trCheck(m.loraHead == nil, "sealLanguageModelCompact: detach LoRA/QLoRA head first")
+  trCheck(languageModelUsesQuant(m), "sealLanguageModelCompact: missing QuantLinear")
+  if m.compactInference:
+    return
+  for b in m.backbone.blocks:
+    freezeAttentionForInference(b.attn, 8)
+    freezeFeedForwardForInference(b.ff, 8)
+    rebuildBlockParams(b)
+  if m.headQuant == nil:
+    raise newException(ValueError, "sealLanguageModelCompact: missing headQuant")
+  compactQuantLinearInPlace(m.headQuant)
+  clearSeqLinearTrainState(m.head)
+  rebuildBackboneParams(m.backbone)
+  rebuildLanguageModelParams(m)
+  m.training = false
+  m.backbone.training = false
+  m.compactInference = true
+  if opt != nil:
+    resetState(opt)
+
 proc freezeForInference*(m: LanguageModelLayer; bits = 8; opt: Optimizer = nil) =
   ## Conversion définitive : overlays QuantLinear + libération F32/grads des
   ## projections (attn, FFN, tête). Les embeddings / normes restent F32.
@@ -371,28 +415,13 @@ proc freezeForInference*(m: LanguageModelLayer; bits = 8; opt: Optimizer = nil) 
     ## Idempotent si déjà compact et overlays présents.
     trCheck(languageModelUsesQuant(m), "compact model missing QuantLinear")
     return
-  let floatBefore = languageModelFloatLinearStorageBytes(m)
   if not languageModelUsesQuant(m):
     quantizeReversible(m, bits)
   else:
     m.training = false
-  ## Snapshot sortie pour ne pas re-quantifier : overlays déjà là.
-  for b in m.backbone.blocks:
-    freezeAttentionForInference(b.attn, bits)
-    freezeFeedForwardForInference(b.ff, bits)
-    rebuildBlockParams(b)
   if m.headQuant == nil:
     m.headQuant = quantizedLinear(m.head, bits)
-  compactQuantLinearInPlace(m.headQuant)
-  clearSeqLinearTrainState(m.head)
-  rebuildBackboneParams(m.backbone)
-  rebuildLanguageModelParams(m)
-  m.training = false
-  m.backbone.training = false
-  m.compactInference = true
-  if opt != nil:
-    resetState(opt)
-  discard floatBefore ## utilisé par les tests via helpers publics
+  sealLanguageModelCompact(m, opt)
 
 proc toCompactInference*(m: LanguageModelLayer; bits = 8; opt: Optimizer = nil) {.inline.} =
   ## Alias de `freezeForInference`.
