@@ -1,6 +1,15 @@
-## INT8/INT4 per-output-channel weight storage for eval/inference only.
-## INT8 : packing row-major + noyaux VNNI/NEON (dispatch matériel).
-## Includes helpers to overlay QuantLinear onto a LanguageModelLayer (audit P6).
+## Quantification des projections linéaires — deux modes explicites :
+##
+## 1. Réversible (`quantizeReversible` / `dequantizeRestore`) : overlays
+##    QuantLinear INT4/INT8 par canal de sortie. Les poids Float32 et leurs
+##    gradients restent alloués pour permettre un retour à l'entraînement.
+##    Coût mémoire : stock F32 + codes/packed INT + scales/biais (≈ +25 % sur
+##    les poids des projections, pas une économie).
+##
+## 2. Compact définitif (`freezeForInference` / `toCompactInference`) : livré
+##    dans une PR suivante — libère F32/grads/opt ; pas de retour train.
+##
+## INT8 : packing row-major [out][in] + noyaux VNNI/NEON (dispatch matériel).
 import std/math
 import ../core/[alloc, tensor]
 import ../ops/nn_layers
@@ -45,6 +54,41 @@ proc quantizedLinear*(l: SeqLinearLayer, bits = 8): QuantLinearLayer =
       if bits == 8:
         result.codes[pos] = uint8(q + qmax)
         result.packedI8[j * l.inF + i] = int8(q)
+      elif pos mod 2 == 0:
+        result.codes[pos div 2] = result.codes[pos div 2] or uint8(q + qmax)
+      else:
+        result.codes[pos div 2] = result.codes[pos div 2] or (uint8(q + qmax) shl 4)
+
+proc quantizedDense*(l: DenseLayer, bits = 8): QuantLinearLayer =
+  ## Même schéma per-canal que `quantizedLinear`, à partir d'une Dense.
+  trCheck(bits in {4, 8}, "quantization bits")
+  trCheck(l.W != nil and l.b != nil and l.W.shape.len == 2, "Dense weights")
+  let inF = l.W.shape[0]
+  let outF = l.W.shape[1]
+  let n = l.W.numel
+  result = QuantLinearLayer(name: "quantizedDense", training: false,
+    inF: inF, outF: outF, bits: bits, bias: trCopy(l.b))
+  result.codes = newSeq[uint8](if bits == 8: n else: (n + 1) div 2)
+  result.scales = newSeq[Scalar](outF)
+  if bits == 8:
+    result.packedI8 = newSeq[int8](n)
+  let qmax = if bits == 8: 127 else: 7
+  let wp = l.W.contiguous.basePtr
+  for j in 0..<outF:
+    var mx = 0.0
+    for i in 0..<inF:
+      let v = float64(wp[i*outF+j])
+      trCheck(v > -Inf and v < Inf, "non-finite weight")
+      mx = max(mx, abs(v))
+    let scale = if mx == 0: 1.0 else: max(mx/float64(qmax), 1e-38)
+    result.scales[j] = Scalar(scale)
+    for i in 0..<inF:
+      let pos = i*outF+j
+      let v = float64(wp[pos])/float64(result.scales[j])
+      let q = max(-qmax, min(qmax, int(round(v))))
+      if bits == 8:
+        result.codes[pos] = uint8(q + qmax)
+        result.packedI8[j * inF + i] = int8(q)
       elif pos mod 2 == 0:
         result.codes[pos div 2] = result.codes[pos div 2] or uint8(q + qmax)
       else:
@@ -103,24 +147,31 @@ method backward*(l: QuantLinearLayer, gy: Tensor): Tensor =
   raise newException(ValueError, "quantized projection is inference-only")
 
 proc quantizedStorageBytes*(l: QuantLinearLayer): int =
-  l.codes.len+(l.scales.len+l.bias.numel)*sizeof(Scalar)
+  ## Octets des codes (+ packedI8 INT8) + scales + biais.
+  result = l.codes.len + l.packedI8.len +
+           (l.scales.len + l.bias.numel) * sizeof(Scalar)
 
 proc asQuantLinear(l: Layer): QuantLinearLayer =
   if l == nil: return nil
   if l of QuantLinearLayer: return QuantLinearLayer(l)
   raise newException(ValueError, "expected QuantLinearLayer overlay")
 
-proc enableAttentionQuant*(l: AttentionLayer, bits = 8) =
-  ## Overlay INT4/INT8 projections; float weights remain for training restore.
+# ---------------------------------------------------------------------------
+# Quantification réversible (expérimentation) — conserve les poids F32
+# ---------------------------------------------------------------------------
+
+proc quantizeAttentionReversible*(l: AttentionLayer, bits = 8) =
+  ## Overlay INT4/INT8 ; les projections F32 restent pour `dequantizeRestore`.
+  ## Mémoire projections ≈ F32 + INT (+ scales/biais), pas une réduction.
   l.qQuant = quantizedLinear(l.qProj, bits)
   l.kQuant = quantizedLinear(l.kProj, bits)
   l.vQuant = quantizedLinear(l.vProj, bits)
   l.oQuant = quantizedLinear(l.oProj, bits)
 
-proc disableAttentionQuant*(l: AttentionLayer) =
+proc dequantizeAttentionRestore*(l: AttentionLayer) =
   l.qQuant = nil; l.kQuant = nil; l.vQuant = nil; l.oQuant = nil
 
-proc enableFeedForwardQuant*(l: FeedForwardLayer, bits = 8) =
+proc quantizeFeedForwardReversible*(l: FeedForwardLayer, bits = 8) =
   l.upQuant = quantizedLinear(l.up, bits)
   l.downQuant = quantizedLinear(l.down, bits)
   if l.gate != nil:
@@ -128,23 +179,44 @@ proc enableFeedForwardQuant*(l: FeedForwardLayer, bits = 8) =
   else:
     l.gateQuant = nil
 
-proc disableFeedForwardQuant*(l: FeedForwardLayer) =
+proc dequantizeFeedForwardRestore*(l: FeedForwardLayer) =
   l.upQuant = nil; l.gateQuant = nil; l.downQuant = nil
 
-proc enableLanguageModelQuant*(m: LanguageModelLayer, bits = 8) =
-  ## Switch LM eval path to QuantLinear for attention, FFN and LM head (P6).
+proc quantizeReversible*(m: LanguageModelLayer, bits = 8) =
+  ## Active les overlays QuantLinear (attn + FFN + tête) sans libérer le F32.
+  ## Pour une vraie économie mémoire, utiliser `freezeForInference` (PR B).
   trCheck(bits in {4, 8}, "quantization bits")
   m.training = false
   for b in m.backbone.blocks:
-    enableAttentionQuant(b.attn, bits)
-    enableFeedForwardQuant(b.ff, bits)
+    quantizeAttentionReversible(b.attn, bits)
+    quantizeFeedForwardReversible(b.ff, bits)
   m.headQuant = quantizedLinear(m.head, bits)
 
-proc disableLanguageModelQuant*(m: LanguageModelLayer) =
+proc dequantizeRestore*(m: LanguageModelLayer) =
+  ## Retire les overlays ; les poids F32 d'origine restent inchangés.
   for b in m.backbone.blocks:
-    disableAttentionQuant(b.attn)
-    disableFeedForwardQuant(b.ff)
+    dequantizeAttentionRestore(b.attn)
+    dequantizeFeedForwardRestore(b.ff)
   m.headQuant = nil
+
+## Alias historiques (compat) — préférer `quantizeReversible` / `dequantizeRestore`.
+proc enableAttentionQuant*(l: AttentionLayer, bits = 8) {.inline.} =
+  quantizeAttentionReversible(l, bits)
+
+proc disableAttentionQuant*(l: AttentionLayer) {.inline.} =
+  dequantizeAttentionRestore(l)
+
+proc enableFeedForwardQuant*(l: FeedForwardLayer, bits = 8) {.inline.} =
+  quantizeFeedForwardReversible(l, bits)
+
+proc disableFeedForwardQuant*(l: FeedForwardLayer) {.inline.} =
+  dequantizeFeedForwardRestore(l)
+
+proc enableLanguageModelQuant*(m: LanguageModelLayer, bits = 8) {.inline.} =
+  quantizeReversible(m, bits)
+
+proc disableLanguageModelQuant*(m: LanguageModelLayer) {.inline.} =
+  dequantizeRestore(m)
 
 proc languageModelUsesQuant*(m: LanguageModelLayer): bool =
   if m.headQuant != nil: return true
@@ -152,8 +224,16 @@ proc languageModelUsesQuant*(m: LanguageModelLayer): bool =
     if attentionUsesQuant(b.attn) or feedForwardUsesQuant(b.ff): return true
   false
 
-proc seqLinearStorageBytes(l: SeqLinearLayer): int =
+proc seqLinearStorageBytes*(l: SeqLinearLayer): int =
+  if l == nil or l.params.len < 2: return 0
+  if l.params[0] == nil or l.params[1] == nil: return 0
   (l.params[0].numel + l.params[1].numel) * sizeof(Scalar)
+
+proc seqLinearGradStorageBytes*(l: SeqLinearLayer): int =
+  if l == nil or l.grads.len < 2: return 0
+  result = 0
+  for g in l.grads:
+    if g != nil: result += g.numel * sizeof(Scalar)
 
 proc languageModelFloatLinearStorageBytes*(m: LanguageModelLayer): int =
   ## F32 storage of every SeqLinear used by the LM (attn + FFN + head).
@@ -165,6 +245,16 @@ proc languageModelFloatLinearStorageBytes*(m: LanguageModelLayer): int =
     result += seqLinearStorageBytes(b.ff.up) + seqLinearStorageBytes(b.ff.down)
     if b.ff.gate != nil: result += seqLinearStorageBytes(b.ff.gate)
 
+proc languageModelFloatLinearGradStorageBytes*(m: LanguageModelLayer): int =
+  ## Gradients F32 des mêmes projections (0 après freeze compact).
+  result = seqLinearGradStorageBytes(m.head)
+  for b in m.backbone.blocks:
+    let a = b.attn
+    result += seqLinearGradStorageBytes(a.qProj) + seqLinearGradStorageBytes(a.kProj) +
+              seqLinearGradStorageBytes(a.vProj) + seqLinearGradStorageBytes(a.oProj)
+    result += seqLinearGradStorageBytes(b.ff.up) + seqLinearGradStorageBytes(b.ff.down)
+    if b.ff.gate != nil: result += seqLinearGradStorageBytes(b.ff.gate)
+
 proc languageModelQuantStorageBytes*(m: LanguageModelLayer): int =
   ## Storage of active QuantLinear overlays only (0 if quant disabled).
   if m.headQuant != nil:
@@ -175,3 +265,13 @@ proc languageModelQuantStorageBytes*(m: LanguageModelLayer): int =
       if q != nil: result += quantizedStorageBytes(asQuantLinear(q))
     for q in [b.ff.upQuant, b.ff.gateQuant, b.ff.downQuant]:
       if q != nil: result += quantizedStorageBytes(asQuantLinear(q))
+
+proc languageModelProjectionStorageBytes*(m: LanguageModelLayer): int =
+  ## Total projections actives : F32 restants + overlays quantifiés.
+  languageModelFloatLinearStorageBytes(m) + languageModelQuantStorageBytes(m)
+
+proc reversibleQuantMemoryOverheadRatio*(m: LanguageModelLayer): float64 =
+  ## (F32 + quant) / F32 après `quantizeReversible` ; > 1.0 (surcoût, pas gain).
+  let f = languageModelFloatLinearStorageBytes(m)
+  if f == 0: return 0.0
+  float64(languageModelProjectionStorageBytes(m)) / float64(f)
