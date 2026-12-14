@@ -1,15 +1,15 @@
 import std/math
-import ../../core/[alloc,tensor,autograd]
-import ../../data/rng
-import ../../ops/[elementwise,gemm,linalg,functional]
+import ../../core/[alloc, tensor]
 import ../layer
 
 type
+  LayerNormCtx* = ref object of LayerCtx
+    cacheXhat*, cacheInvStd*: Tensor
+
   LayerNormLayer* = ref object of Layer
     d*: int
     eps*: float32
     gamma*, beta*: Tensor
-    cacheXhat, cacheInvStd: Tensor
 
 # ============================================================ LayerNorm
 proc layerNorm*(d: int, eps = 1e-5, name = ""): LayerNormLayer =
@@ -19,16 +19,16 @@ proc layerNorm*(d: int, eps = 1e-5, name = ""): LayerNormLayer =
   result.params = @[result.gamma, result.beta]
   result.grads = @[zeros([d]), zeros([d])]
 
-proc forwardLayerNorm(l: LayerNormLayer, x: Tensor): Tensor =
+proc forwardLayerNormCtx(l: LayerNormLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   doAssert x.shape[^1] == l.d
   let N = x.numel div l.d
-  result = empty(x.shape)
-  l.cacheXhat = empty(x.shape)
-  l.cacheInvStd = empty([N])
+  var y = empty(x.shape)
+  let cacheXhat = empty(x.shape)
+  let cacheInvStd = empty([N])
   let px = x.basePtr
-  let pr = result.basePtr
-  let pxh = l.cacheXhat.basePtr
-  let piv = l.cacheInvStd.basePtr
+  let pr = y.basePtr
+  let pxh = cacheXhat.basePtr
+  let piv = cacheInvStd.basePtr
   for n in 0..<N:
     let base = n * l.d
     var m: Scalar = 0
@@ -45,9 +45,11 @@ proc forwardLayerNorm(l: LayerNormLayer, x: Tensor): Tensor =
       let xh = (px[base + j] - m) * inv
       pxh[base + j] = xh
       pr[base + j] = xh * l.gamma.basePtr[j] + l.beta.basePtr[j]
+  (y, LayerCtx(LayerNormCtx(cacheXhat: cacheXhat, cacheInvStd: cacheInvStd)))
 
-proc backwardLayerNorm(l: LayerNormLayer, gy: Tensor): Tensor =
+proc backwardLayerNormCtx(l: LayerNormLayer, ctx: LayerCtx, gy: Tensor): Tensor =
   ## Gamma-weighted sums (correctif revue déc. 2026).
+  let c = LayerNormCtx(ctx)
   doAssert gy.shape[^1] == l.d
   let N = gy.numel div l.d
   result = empty(gy.shape)
@@ -56,8 +58,8 @@ proc backwardLayerNorm(l: LayerNormLayer, gy: Tensor): Tensor =
   let pgam = l.grads[0].basePtr
   let pbet = l.grads[1].basePtr
   let gamma = l.gamma.basePtr
-  let pxh = l.cacheXhat.basePtr
-  let inv = l.cacheInvStd.basePtr
+  let pxh = c.cacheXhat.basePtr
+  let inv = c.cacheInvStd.basePtr
   let pdx = result.basePtr
   for n in 0..<N:
     let base = n * l.d
@@ -76,6 +78,16 @@ proc backwardLayerNorm(l: LayerNormLayer, gy: Tensor): Tensor =
       pdx[base + j] = inv[n] *
         (h - sumH / Scalar(l.d) - pxh[base + j] * sumHX / Scalar(l.d))
 
+method forwardCtx*(l: LayerNormLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardLayerNormCtx(l, x)
 
-method forward*(l: LayerNormLayer,x: Tensor): Tensor = forwardLayerNorm(l,x)
-method backward*(l: LayerNormLayer,gy: Tensor): Tensor = backwardLayerNorm(l,gy)
+method backwardCtx*(l: LayerNormLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardLayerNormCtx(l, ctx, gy)
+
+method forward*(l: LayerNormLayer, x: Tensor): Tensor =
+  let pair = forwardLayerNormCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: LayerNormLayer, gy: Tensor): Tensor =
+  backwardLayerNormCtx(l, takeRunCtx(l), gy)

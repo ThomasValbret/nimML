@@ -1,12 +1,11 @@
-import std/math
-import ../../core/[alloc,tensor,autograd]
-import ../../data/rng
-import ../../ops/[elementwise,gemm,linalg,functional]
+import ../../core/[alloc, tensor]
 import ../layer
 
 type
+  FlattenCtx* = ref object of LayerCtx
+    inShape*: seq[int]
+
   FlattenLayer* = ref object of Layer
-    inShape: seq[int]
 
 # ============================================================ Flatten
 proc flattenTensor*(x: Tensor): Tensor =
@@ -17,14 +16,26 @@ proc flattenTensor*(x: Tensor): Tensor =
 proc flatten*(name = ""): FlattenLayer =
   FlattenLayer(name: name, training: true)
 
-proc forwardFlatten(l: FlattenLayer, x: Tensor): Tensor =
-  l.inShape = x.shape
-  flattenTensor(x)
+proc forwardFlattenCtx(l: FlattenLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  discard l
+  (flattenTensor(x), LayerCtx(FlattenCtx(inShape: x.shape)))
 
-proc backwardFlatten(l: FlattenLayer, gy: Tensor): Tensor =
-  result = empty(l.inShape)
+proc backwardFlattenCtx(l: FlattenLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  discard l
+  let c = FlattenCtx(ctx)
+  result = empty(c.inShape)
   result.copyInto(gy)
 
+method forwardCtx*(l: FlattenLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardFlattenCtx(l, x)
 
-method forward*(l: FlattenLayer,x: Tensor): Tensor = forwardFlatten(l,x)
-method backward*(l: FlattenLayer,gy: Tensor): Tensor = backwardFlatten(l,gy)
+method backwardCtx*(l: FlattenLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardFlattenCtx(l, ctx, gy)
+
+method forward*(l: FlattenLayer, x: Tensor): Tensor =
+  let pair = forwardFlattenCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: FlattenLayer, gy: Tensor): Tensor =
+  backwardFlattenCtx(l, takeRunCtx(l), gy)

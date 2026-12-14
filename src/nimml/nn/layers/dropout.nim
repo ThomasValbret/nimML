@@ -1,40 +1,53 @@
-import std/math
-import ../../core/[alloc,tensor,autograd]
+import ../../core/[alloc, tensor]
 import ../../data/rng
-import ../../ops/[elementwise,gemm,linalg,functional]
+import ../../ops/elementwise
 import ../layer
 
 type
+  DropoutCtx* = ref object of LayerCtx
+    cacheMask*: Tensor
+
   DropoutLayer* = ref object of Layer
     p*: float32
-    cacheMask: Tensor
 
 # ============================================================ Dropout
 proc dropoutLayer*(p: float32, name = ""): DropoutLayer =
   if not (p >= 0 and p < 1): raise newException(ValueError,"invalid dropout probability")
   DropoutLayer(name: name, training: true, p: p)
 
-proc forwardDropout(l: DropoutLayer, x: Tensor): Tensor =
-  result = empty(x.shape)
-  result.copyInto(x)
+proc forwardDropoutCtx(l: DropoutLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  var y = empty(x.shape)
+  y.copyInto(x)
   if not l.training or l.p == 0.0:
-    l.cacheMask = nil
-    return
-  l.cacheMask = empty(x.shape)
+    return (y, LayerCtx(DropoutCtx(cacheMask: nil)))
+  let mask = empty(x.shape)
   let scale = 1.0 / (1.0 - l.p)
   let rng = globalRng()
   for i in 0..<x.numel:
     let keep = rng.nextF32() >= l.p
-    l.cacheMask.basePtr[i] = if keep: Scalar(scale) else: 0.0
-    result.basePtr[i] *= l.cacheMask.basePtr[i]
+    mask.basePtr[i] = if keep: Scalar(scale) else: 0.0
+    y.basePtr[i] *= mask.basePtr[i]
+  (y, LayerCtx(DropoutCtx(cacheMask: mask)))
 
-proc backwardDropout(l: DropoutLayer, gy: Tensor): Tensor =
+proc backwardDropoutCtx(l: DropoutLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  discard l
+  let c = DropoutCtx(ctx)
   result = empty(gy.shape)
-  if l.cacheMask == nil:
+  if c.cacheMask == nil:
     result.copyInto(gy)
     return
-  result.mulInto(gy, l.cacheMask)
+  result.mulInto(gy, c.cacheMask)
 
+method forwardCtx*(l: DropoutLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardDropoutCtx(l, x)
 
-method forward*(l: DropoutLayer,x: Tensor): Tensor = forwardDropout(l,x)
-method backward*(l: DropoutLayer,gy: Tensor): Tensor = backwardDropout(l,gy)
+method backwardCtx*(l: DropoutLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardDropoutCtx(l, ctx, gy)
+
+method forward*(l: DropoutLayer, x: Tensor): Tensor =
+  let pair = forwardDropoutCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: DropoutLayer, gy: Tensor): Tensor =
+  backwardDropoutCtx(l, takeRunCtx(l), gy)

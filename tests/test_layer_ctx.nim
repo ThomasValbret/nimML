@@ -1,7 +1,9 @@
-## Shared-weight / deferred-backward via LayerCtx (Dense first).
+## Shared-weight / deferred-backward via LayerCtx.
 import std/math
 import nimml
 import nimml/nn/layers/linear as denseLayers
+import nimml/nn/layers/normalization
+import nimml/nn/layers/dense_fused
 
 proc close(a, b: Scalar, tol = 1e-5'f32) =
   doAssert abs(a - b) <= tol + 1e-5'f32 * max(abs(a), abs(b)),
@@ -131,5 +133,61 @@ block denseManualCtxRoundtrip:
   doAssert dx.shape == x.shape
   doAssert l.grads[0] != nil
 
+block layerNormSharedWeightsBridge:
+  setGlobalSeed(3)
+  let shared = layerNorm(4, name = "ln")
+  setGlobalSeed(3)
+  let a = layerNorm(4, name = "a")
+  setGlobalSeed(3)
+  let b = layerNorm(4, name = "b")
+  var x1 = empty([3, 4])
+  var x2 = empty([3, 4])
+  fillSin(x1, 0.2'f32)
+  fillSin(x2, 0.35'f32)
+  let gy = ones([3, 4])
+  bindAutograd(shared)
+  zeroLayerGrads(shared)
+  let y1 = applyLayer(shared, x1)
+  let y2 = applyLayer(shared, x2)
+  backward(y1 + y2, gy)
+  zeroLayerGrads(a)
+  zeroLayerGrads(b)
+  discard forward(a, x1)
+  discard backward(a, gy)
+  discard forward(b, x2)
+  discard backward(b, gy)
+  var expectG = empty(a.grads[0].shape)
+  expectG.copyInto(a.grads[0])
+  axpy(expectG, b.grads[0], 1.0)
+  closeT(shared.params[0].grad, expectG, 1e-4'f32)
+
+block denseFusedSharedWeightsBridge:
+  setGlobalSeed(9)
+  let shared = denseFused(6, 5, daRelu, "sf")
+  setGlobalSeed(9)
+  let a = denseFused(6, 5, daRelu, "a")
+  setGlobalSeed(9)
+  let b = denseFused(6, 5, daRelu, "b")
+  var x1 = empty([2, 6])
+  var x2 = empty([2, 6])
+  fillSin(x1, 0.15'f32)
+  fillSin(x2, 0.25'f32)
+  let gy = ones([2, 5])
+  bindAutograd(shared)
+  zeroLayerGrads(shared)
+  let y1 = applyLayer(shared, x1)
+  let y2 = applyLayer(shared, x2)
+  backward(y1 + y2, gy)
+  zeroLayerGrads(a)
+  zeroLayerGrads(b)
+  discard forward(a, x1)
+  discard backward(a, gy)
+  discard forward(b, x2)
+  discard backward(b, gy)
+  var expectW = empty(a.grads[0].shape)
+  expectW.copyInto(a.grads[0])
+  axpy(expectW, b.grads[0], 1.0)
+  closeT(shared.params[0].grad, expectW, 1e-4'f32)
+
 shutdownPool()
-echo "layer ctx dense OK"
+echo "layer ctx OK"

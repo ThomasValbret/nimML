@@ -5,14 +5,21 @@ import ../../parallel/pool
 import ../layer
 
 type
+  BatchNorm1DCtx* = ref object of LayerCtx
+    cacheXhat*, cacheInvStd*: Tensor
+    cacheN*: int
+
   BatchNorm1DLayer* = ref object of Layer
     numFeatures*: int
     eps*: float32
     momentum*: float32
     gamma*, beta*: Tensor
     runningMean*, runningVar*: Tensor
-    cacheXhat, cacheInvStd: Tensor
-    cacheN: int
+
+  BatchNorm2DCtx* = ref object of LayerCtx
+    cacheXhat*, cacheInvStd*: Tensor
+    cacheHW*: int
+    cacheN*: int
 
   BatchNorm2DLayer* = ref object of Layer
     ## Normalisation par canal sur [N, C, H, W].
@@ -21,9 +28,6 @@ type
     momentum*: float32
     gamma*, beta*: Tensor
     runningMean*, runningVar*: Tensor
-    cacheXhat, cacheInvStd: Tensor
-    cacheHW: int ## H*W mis en cache pour le backward
-    cacheN: int
 
 proc batchNorm1d*(numFeatures: int, eps = 1e-5, momentum = 0.1,
                   name = "batchNorm1d"): BatchNorm1DLayer =
@@ -38,21 +42,20 @@ proc batchNorm1d*(numFeatures: int, eps = 1e-5, momentum = 0.1,
   result.params = @[result.gamma, result.beta]
   result.grads = @[zeros([numFeatures]), zeros([numFeatures])]
 
-method forward*(l: BatchNorm1DLayer, x: Tensor): Tensor =
+proc forwardBatchNorm1dCtx(l: BatchNorm1DLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   doAssert x.shape.len == 2 and x.shape[1] == l.numFeatures
   let N = x.shape[0]
   let C = l.numFeatures
   doAssert N > 0
   let xc = x.contiguous
-  result = empty(x.shape)
+  var y = empty(x.shape)
   let px = xc.basePtr
-  let pr = result.basePtr
+  let pr = y.basePtr
   if l.training:
-    l.cacheXhat = empty(x.shape)
-    l.cacheInvStd = empty([C])
-    l.cacheN = N
-    let pxh = l.cacheXhat.basePtr
-    let piv = l.cacheInvStd.basePtr
+    let cacheXhat = empty(x.shape)
+    let cacheInvStd = empty([C])
+    let pxh = cacheXhat.basePtr
+    let piv = cacheInvStd.basePtr
     for c in 0..<C:
       var m: float64 = 0
       for n in 0..<N: m += float64(px[n * C + c])
@@ -71,6 +74,7 @@ method forward*(l: BatchNorm1DLayer, x: Tensor): Tensor =
         let xh = (float64(px[n * C + c]) - m) * inv
         pxh[n * C + c] = Scalar(xh)
         pr[n * C + c] = Scalar(xh) * l.gamma.basePtr[c] + l.beta.basePtr[c]
+    return (y, LayerCtx(BatchNorm1DCtx(cacheXhat: cacheXhat, cacheInvStd: cacheInvStd, cacheN: N)))
   else:
     for c in 0..<C:
       let m = float64(l.runningMean.basePtr[c])
@@ -78,37 +82,50 @@ method forward*(l: BatchNorm1DLayer, x: Tensor): Tensor =
       for n in 0..<N:
         let xh = (float64(px[n * C + c]) - m) * inv
         pr[n * C + c] = Scalar(xh) * l.gamma.basePtr[c] + l.beta.basePtr[c]
+    (y, LayerCtx(BatchNorm1DCtx(cacheXhat: nil, cacheInvStd: nil, cacheN: N)))
 
-method backward*(l: BatchNorm1DLayer, gy: Tensor): Tensor =
-  doAssert l.cacheXhat != nil and gy.shape == l.cacheXhat.shape
-  let N = l.cacheN
+proc backwardBatchNorm1dCtx(l: BatchNorm1DLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  let c = BatchNorm1DCtx(ctx)
+  doAssert c.cacheXhat != nil and gy.shape == c.cacheXhat.shape
+  let N = c.cacheN
   let C = l.numFeatures
   let gc = gy.contiguous
   result = empty(gy.shape)
   let pg = gc.basePtr
-  let pxh = l.cacheXhat.basePtr
-  let piv = l.cacheInvStd.basePtr
+  let pxh = c.cacheXhat.basePtr
+  let piv = c.cacheInvStd.basePtr
   let pdx = result.basePtr
-  for c in 0..<C:
+  for ch in 0..<C:
     var sumDy: float64 = 0
     var sumDyXh: float64 = 0
     for n in 0..<N:
-      let dy = float64(pg[n * C + c])
-      let xh = float64(pxh[n * C + c])
+      let dy = float64(pg[n * C + ch])
+      let xh = float64(pxh[n * C + ch])
       sumDy += dy
       sumDyXh += dy * xh
-      l.grads[0].basePtr[c] += Scalar(dy * xh)
-      l.grads[1].basePtr[c] += Scalar(dy)
-    let inv = float64(piv[c])
-    let gamma = float64(l.gamma.basePtr[c])
+      l.grads[0].basePtr[ch] += Scalar(dy * xh)
+      l.grads[1].basePtr[ch] += Scalar(dy)
+    let inv = float64(piv[ch])
+    let gamma = float64(l.gamma.basePtr[ch])
     for n in 0..<N:
-      let dy = float64(pg[n * C + c])
-      let xh = float64(pxh[n * C + c])
-      # dL/dx = (gamma * inv / N) * (N*dy - sumDy - xh*sumDyXh)
-      pdx[n * C + c] = Scalar(gamma * inv / float64(N) *
+      let dy = float64(pg[n * C + ch])
+      let xh = float64(pxh[n * C + ch])
+      pdx[n * C + ch] = Scalar(gamma * inv / float64(N) *
         (float64(N) * dy - sumDy - xh * sumDyXh))
-  l.cacheXhat = nil
-  l.cacheInvStd = nil
+
+method forwardCtx*(l: BatchNorm1DLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardBatchNorm1dCtx(l, x)
+
+method backwardCtx*(l: BatchNorm1DLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardBatchNorm1dCtx(l, ctx, gy)
+
+method forward*(l: BatchNorm1DLayer, x: Tensor): Tensor =
+  let pair = forwardBatchNorm1dCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: BatchNorm1DLayer, gy: Tensor): Tensor =
+  backwardBatchNorm1dCtx(l, takeRunCtx(l), gy)
 
 # ============================================================ BatchNorm2D
 
@@ -125,7 +142,7 @@ proc batchNorm2d*(numFeatures: int, eps = 1e-5, momentum = 0.1,
   result.params = @[result.gamma, result.beta]
   result.grads = @[zeros([numFeatures]), zeros([numFeatures])]
 
-method forward*(l: BatchNorm2DLayer, x: Tensor): Tensor =
+proc forwardBatchNorm2dCtx(l: BatchNorm2DLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   doAssert x.shape.len == 4 and x.shape[1] == l.numFeatures
   let N = x.shape[0]
   let C = l.numFeatures
@@ -134,17 +151,15 @@ method forward*(l: BatchNorm2DLayer, x: Tensor): Tensor =
   let HW = H * W
   doAssert N > 0 and HW > 0
   let xc = x.contiguous
-  result = empty(x.shape)
+  var y = empty(x.shape)
   let px = xc.basePtr
-  let pr = result.basePtr
+  let pr = y.basePtr
   let msize = N * HW
   if l.training:
-    l.cacheXhat = empty(x.shape)
-    l.cacheInvStd = empty([C])
-    l.cacheN = N
-    l.cacheHW = HW
-    let pxh = l.cacheXhat.basePtr
-    let piv = l.cacheInvStd.basePtr
+    let cacheXhat = empty(x.shape)
+    let cacheInvStd = empty([C])
+    let pxh = cacheXhat.basePtr
+    let piv = cacheInvStd.basePtr
     parallelForChunks(C, proc(t0, t1: int) {.gcsafe.} =
       for c in t0..<t1:
         var m: float64 = 0
@@ -174,6 +189,8 @@ method forward*(l: BatchNorm2DLayer, x: Tensor): Tensor =
             pxh[base + i] = Scalar(xh)
             pr[base + i] = Scalar(xh * g + b)
     )
+    return (y, LayerCtx(BatchNorm2DCtx(cacheXhat: cacheXhat, cacheInvStd: cacheInvStd,
+                                       cacheHW: HW, cacheN: N)))
   else:
     parallelForChunks(C, proc(t0, t1: int) {.gcsafe.} =
       for c in t0..<t1:
@@ -187,44 +204,58 @@ method forward*(l: BatchNorm2DLayer, x: Tensor): Tensor =
             let xh = (float64(px[base + i]) - m) * inv
             pr[base + i] = Scalar(xh * g + b)
     )
+    (y, LayerCtx(BatchNorm2DCtx(cacheXhat: nil, cacheInvStd: nil, cacheHW: HW, cacheN: N)))
 
-method backward*(l: BatchNorm2DLayer, gy: Tensor): Tensor =
-  doAssert l.cacheXhat != nil and gy.shape == l.cacheXhat.shape
-  let N = l.cacheN
+proc backwardBatchNorm2dCtx(l: BatchNorm2DLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  let c = BatchNorm2DCtx(ctx)
+  doAssert c.cacheXhat != nil and gy.shape == c.cacheXhat.shape
+  let N = c.cacheN
   let C = l.numFeatures
   let H = gy.shape[2]
   let W = gy.shape[3]
-  let HW = l.cacheHW
+  let HW = c.cacheHW
   let msize = N * HW
   let gc = gy.contiguous
   result = empty(gy.shape)
   let pg = gc.basePtr
-  let pxh = l.cacheXhat.basePtr
-  let piv = l.cacheInvStd.basePtr
+  let pxh = c.cacheXhat.basePtr
+  let piv = c.cacheInvStd.basePtr
   let pdx = result.basePtr
   parallelForChunks(C, proc(t0, t1: int) {.gcsafe.} =
-    for c in t0..<t1:
+    for ch in t0..<t1:
       var sumDy: float64 = 0
       var sumDyXh: float64 = 0
       for n in 0..<N:
-        let base = ((n * C + c) * H) * W
+        let base = ((n * C + ch) * H) * W
         for i in 0..<HW:
           let dy = float64(pg[base + i])
           let xh = float64(pxh[base + i])
           sumDy += dy
           sumDyXh += dy * xh
-          l.grads[0].basePtr[c] += Scalar(dy * xh)
-          l.grads[1].basePtr[c] += Scalar(dy)
-      let inv = float64(piv[c])
-      let gamma = float64(l.gamma.basePtr[c])
+          l.grads[0].basePtr[ch] += Scalar(dy * xh)
+          l.grads[1].basePtr[ch] += Scalar(dy)
+      let inv = float64(piv[ch])
+      let gamma = float64(l.gamma.basePtr[ch])
       let scale = gamma * inv / float64(msize)
       for n in 0..<N:
-        let base = ((n * C + c) * H) * W
+        let base = ((n * C + ch) * H) * W
         for i in 0..<HW:
           let dy = float64(pg[base + i])
           let xh = float64(pxh[base + i])
           pdx[base + i] = Scalar(scale *
             (float64(msize) * dy - sumDy - xh * sumDyXh))
   )
-  l.cacheXhat = nil
-  l.cacheInvStd = nil
+
+method forwardCtx*(l: BatchNorm2DLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardBatchNorm2dCtx(l, x)
+
+method backwardCtx*(l: BatchNorm2DLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardBatchNorm2dCtx(l, ctx, gy)
+
+method forward*(l: BatchNorm2DLayer, x: Tensor): Tensor =
+  let pair = forwardBatchNorm2dCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: BatchNorm2DLayer, gy: Tensor): Tensor =
+  backwardBatchNorm2dCtx(l, takeRunCtx(l), gy)
