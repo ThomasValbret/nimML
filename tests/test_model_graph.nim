@@ -168,4 +168,74 @@ block sequential_untouched:
   discard forward(m, x)
   echo "OK sequential path intact"
 
+block residual_add_forward_backward:
+  ## y = dense(x) + x ; grads match hand-rolled path.
+  setGlobalSeed(31)
+  let d = denseLayers.dense(4, 4, "trunk")
+  setGlobalSeed(31)
+  let dRef = denseLayers.dense(4, 4, "trunk")
+
+  let g = graph("res")
+  let xin = g.input("input")
+  let h = g.node(d, xin, name = "trunk")
+  let y = g.add(h, xin, name = "skip")
+  discard g.output(y)
+  let m = build(g)
+
+  var x = empty([2, 4])
+  fillSin(x, 0.25'f32)
+  let gy = ones([2, 4])
+
+  zeroModelGrads(m)
+  let yg = forward(m, x)
+  let dxg = backward(m, gy)
+
+  zeroLayerGrads(dRef)
+  let href = forward(dRef, x)
+  var yref = empty(href.shape)
+  addInto(yref, href, x)
+  closeT(yg, yref)
+  # Manual residual backward: dx = dL/dh through dense + gy on skip
+  let dh = backward(dRef, gy)
+  var dxref = empty(dh.shape)
+  addInto(dxref, dh, gy)
+  closeT(dxg, dxref, 1e-4'f32)
+  closeT(m.grads[0], dRef.grads[0], 1e-4'f32)
+  closeT(m.grads[1], dRef.grads[1], 1e-4'f32)
+  echo "OK residual add forward/backward"
+
+block mul_and_concat:
+  setGlobalSeed(41)
+  let d = denseLayers.dense(3, 2, "d")
+  let g = graph("mc")
+  let xin = g.input("input")
+  let a = g.node(d, xin, name = "a")
+  # mul by itself (Hadamard) then concat with a along features
+  let m1 = g.mul(a, a, name = "sq")
+  let cat = g.concat([m1, a], axis = 1, name = "cat")
+  discard g.output(cat)
+  let m = build(g)
+  var x = empty([2, 3])
+  fillSin(x, 0.1'f32)
+  let y = forward(m, x)
+  doAssert y.shape == @[2, 4]
+  let gy = ones([2, 4])
+  zeroModelGrads(m)
+  discard forward(m, x)
+  let dx = backward(m, gy)
+  doAssert dx.shape == x.shape
+  echo "OK mul and concat"
+
+block reject_add_arity:
+  let g = graph("badadd")
+  let x = g.input("input")
+  # concat with one input rejected at builder
+  var raised = false
+  try:
+    discard g.concat([x], axis = 0)
+  except ValueError:
+    raised = true
+  doAssert raised
+  echo "OK reject concat arity"
+
 echo "ALL test_model_graph passed"
