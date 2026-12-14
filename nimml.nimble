@@ -250,5 +250,8 @@ task benchTrain, "Banc entraînement MLP / récurrent (ms/pas, échantillons/s, 
 task benchTrainSimd, "Banc entraînement (dispatch AVX2 runtime)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -d:avx2 -o:build/bench_train_avx2 tools/bench_train.nim"
 
+task benchModelGraph, "Banc Sequential vs graphe linéaire (ms/pas, allocs)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_model_graph tools/bench_model_graph.nim"
+
 task nimmlTest, "Compatibility alias for original nimblue task":
   testTask()
