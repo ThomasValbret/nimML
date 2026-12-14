@@ -4,8 +4,10 @@
 ## 1. Manual (default): `forward` / `backward` accumulate into `Layer.grads`.
 ##    Prefer `manualBackward` when a guard against mixing is desired.
 ## 2. Bridged: `bindAutograd` then `applyLayer` attaches one define-by-run node
-##    per forward. `Tensor.backward` runs `Layer.backwardCtx` exactly once and
-##    `addGrad`s into leaf parameters / inputs — no double accumulation.
+##    per forward. `Tensor.backward` runs `Layer.backwardCtx` once per node into
+##    a contribution scratch, then **accumulates** into durable param / Layer
+##    grads (`addGrad` / `axpy`) — never zeroes those buffers per contribution
+##    (shared weights and a future unified Parameter.grad registry).
 ## Mixing `bindAutograd` with a direct `manualBackward` outside the bridge raises.
 ##
 ## Execution context (shared weights / deferred backward):
@@ -118,18 +120,36 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
   makeOp(result, parents, proc(g: Tensor) {.gcsafe.} =
     inc gBridgeDepth
     try:
-      for gr in ll.grads:
-        if gr != nil: gr.fill(0.0)
+      # Contribution scratch: never zero durable Layer.grads / param.grad
+      # (they may be the same buffer under a unified Parameter registry).
+      var contrib = newSeq[Tensor](ll.grads.len)
+      for i, gr in ll.grads:
+        if gr != nil: contrib[i] = zeros(gr.shape)
+      let prevGrads = ll.grads
+      ll.grads = contrib
       var dx: Tensor
-      # Layer.backwardCtx implementations are not annotated {.gcsafe.}; the bridge
-      # owns the call stack for a single synchronous contribution.
-      {.cast(gcsafe).}:
-        dx = backwardCtx(ll, capturedCtx, g)
+      try:
+        # Layer.backwardCtx implementations are not annotated {.gcsafe.}; the bridge
+        # owns the call stack for a single synchronous contribution.
+        {.cast(gcsafe).}:
+          dx = backwardCtx(ll, capturedCtx, g)
+      finally:
+        ll.grads = prevGrads
       if xx.requiresGrad:
         addGrad(xx, dx)
       for i, p in ll.params:
-        if p != nil and p.requiresGrad and i < ll.grads.len and ll.grads[i] != nil:
-          addGrad(p, ll.grads[i])
+        if i >= contrib.len or contrib[i] == nil: continue
+        var wrotePrev = false
+        if p != nil and p.requiresGrad:
+          addGrad(p, contrib[i])
+          # If Layer.grads aliases param.grad, addGrad already accumulated there.
+          if p.grad != nil and prevGrads[i] != nil and
+             (p.grad == prevGrads[i] or
+              (p.grad.buf == prevGrads[i].buf and
+               p.grad.offset == prevGrads[i].offset)):
+            wrotePrev = true
+        if prevGrads[i] != nil and not wrotePrev:
+          axpy(prevGrads[i], contrib[i], 1.0)
     finally:
       dec gBridgeDepth)
 
