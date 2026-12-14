@@ -18,9 +18,12 @@ import ../data/rng
 import ./safetensors
 import ./hash_sha256
 import ./atomic_fs
+import ./arch_desc
 
 export atomic_fs.gAtomicFailHook, atomic_fs.AtomicFailHook
 export atomic_fs.checkpointDirFor, atomic_fs.resolveCheckpointDir
+export arch_desc.architectureDesc, arch_desc.rebuildFromDesc, arch_desc.describeLayer,
+       arch_desc.rebuildLayer
 
 const
   CkptFormatV2* = "nimml-ckpt-v2"
@@ -170,6 +173,21 @@ proc validateModelAgainstMeta(m: Model, meta: JsonNode) =
   if meta.hasKey("format"):
     check(meta["format"].getStr() in ["nimml-model-v1", CkptFormatV2],
           "format de checkpoint")
+  # Descripteur typé (PR B) : pas de table shapes ; validation tenseurs ensuite.
+  let typed =
+    meta.hasKey("type") or
+    (meta.hasKey("kind") and meta["kind"].getStr() in
+      ["mlp", "tinyVisionCnn", "languageModel", "graph", "sequential",
+       "sequenceClassifier"])
+  if typed:
+    if meta.hasKey("nLayers"):
+      check(meta["nLayers"].getInt() == m.layers.len,
+            "nombre de couches incompatible")
+    elif meta.hasKey("layers") and meta["layers"].kind == JArray and
+         meta["layers"].len > 0 and meta["layers"][0].hasKey("type"):
+      check(meta["layers"].len == m.layers.len,
+            "nombre de couches incompatible")
+    return
   check(meta.hasKey("nLayers") or meta.hasKey("layers"),
         "métadonnée d'architecture incomplète")
   let nLayers =
@@ -203,6 +221,7 @@ proc applyTensorsToModel(m: Model, tensors: Table[string, Tensor]) =
       p.copyInto(tensors["layer" & $li & ".p" & $pi])
 
 proc layersMetaNode(m: Model): JsonNode =
+  ## Fallback shapes-only (compat) si `architectureDesc` échoue.
   result = newJArray()
   for l in m.layers:
     var shapes = newJArray()
@@ -216,6 +235,17 @@ proc layersMetaNode(m: Model): JsonNode =
       "nParams": l.params.len,
       "shapes": shapes
     })
+
+proc architectureNode(m: Model): JsonNode =
+  try:
+    result = architectureDesc(m)
+  except CatchableError:
+    result = %*{
+      "kind": "sequential",
+      "name": m.name,
+      "nLayers": m.layers.len,
+      "layers": layersMetaNode(m)
+    }
 
 proc tensorManifestEntries(tensors: Table[string, Tensor], file: string,
                            role: string, doHash: bool): JsonNode =
@@ -277,11 +307,7 @@ proc buildManifest(m: Model; opt: Optimizer; epoch: int; sched: Scheduler;
     "createdAt": $getTime().utc,
     "kind": if opts.weightsOnly: "weights" else: "train",
     "hashAlgo": "sha256",
-    "architecture": {
-      "name": m.name,
-      "nLayers": m.layers.len,
-      "layers": layersMetaNode(m)
-    },
+    "architecture": architectureNode(m),
     "tensors": weightEntries,
     "files": fileHashes
   }
@@ -622,6 +648,18 @@ proc loadModel*(m: Model, path: string) =
     discard loadCheckpointV2(m, nil, dir, nil, nil, defaultLoadOpts())
   else:
     loadModelV1(m, path)
+
+proc loadModel*(path: string): Model =
+  ## Rebuild automatique depuis le descripteur d'architecture + charge les poids.
+  ## Échoue proprement si le kind est inconnu / non reconstructible.
+  let v2 = checkpointDirFor(path)
+  check(dirExists(v2) or dirExists(v2 & ".old"),
+        "loadModel(path) exige un checkpoint v2 avec descripteur")
+  let dir = resolveCheckpointDir(v2)
+  let meta = parseJson(readFile(dir / ManifestName))
+  check(meta.hasKey("architecture"), "descripteur d'architecture manquant")
+  result = rebuildFromDesc(meta["architecture"])
+  discard loadCheckpointV2(result, nil, dir, nil, nil, defaultLoadOpts())
 
 proc saveTrainState*(m: Model, opt: Optimizer, path: string,
                      epoch = 0, sched: Scheduler = nil, rng: Rng = nil) =
