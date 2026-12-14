@@ -1,0 +1,32 @@
+# Layer execution context
+
+## Problem
+
+Layers used to store per-forward caches on the layer object (`cacheX`, dropout
+masks, recurrent BPTT buffers, …). The Autograd bridge (`applyLayer`) captured
+the layer in the backward closure. Applying the same layer twice (shared
+weights) before running backward overwrote those caches; the first backward
+saw the wrong inputs.
+
+## Design
+
+| Role | Object | Lifetime |
+|------|--------|----------|
+| Parameters + accumulated grads | `Layer` | Shared, durable |
+| Inputs / activations / masks | `LayerCtx` (per layer subtype) | One per forward |
+| Scratch / arena reuse | Layer fields (optional) | Sync path only; never captured by deferred backward |
+
+API:
+
+```nim
+method forwardCtx*(l: Layer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx]
+method backwardCtx*(l: Layer, ctx: LayerCtx, gy: Tensor): Tensor
+```
+
+- `applyLayer` calls `forwardCtx` and captures **`ctx`** in the Autograd node.
+- High-level `forward` / `backward` still work: they stash / take a single
+  ephemeral `Layer.runCtx` (sequential, non-reentrant contract).
+- Unmigrated layers keep a legacy shim: `forwardCtx` delegates to `forward`
+  (state still on the layer) until each type is moved.
+
+Migration is incremental: Dense first, then remaining layer families.

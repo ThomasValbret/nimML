@@ -1,14 +1,14 @@
-import std/math
-import ../../core/[alloc,tensor,autograd]
-import ../../data/rng
-import ../../ops/[elementwise,gemm,linalg,functional,simd]
+import ../../core/tensor
+import ../../ops/[gemm,linalg,simd]
 import ../layer
 import ./initialization
 
 type
+  DenseCtx* = ref object of LayerCtx
+    cacheX*: Tensor
+
   DenseLayer* = ref object of Layer
     W*, b*: Tensor
-    cacheX: Tensor
 
 # ============================================================ Dense
 proc dense*(inF, outF: int, name = ""): DenseLayer =
@@ -18,15 +18,17 @@ proc dense*(inF, outF: int, name = ""): DenseLayer =
   result.params = @[result.W, result.b]
   result.grads = @[zeros([inF, outF]), zeros([outF])]
 
-proc forwardDense(l: DenseLayer, x: Tensor): Tensor =
-  l.cacheX = x
+proc forwardDenseCtx(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  let ctx = DenseCtx(cacheX: x)
   # y = xW + b  (manuel : pas de graphe autograd sur params)
-  result = zeros([x.shape[0], l.W.shape[1]])
-  matmul(result, x, l.W)
-  addBiasRows(result, l.b)
+  var y = zeros([x.shape[0], l.W.shape[1]])
+  matmul(y, x, l.W)
+  addBiasRows(y, l.b)
+  (y, LayerCtx(ctx))
 
-proc backwardDense(l: DenseLayer, gy: Tensor): Tensor =
-  let x = l.cacheX
+proc backwardDenseCtx(l: DenseLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  let c = DenseCtx(ctx)
+  let x = c.cacheX
   var xT = empty([x.shape[1], x.shape[0]])
   transpose2D(xT, x)
   matmulAccum(l.grads[0], xT, gy)
@@ -36,6 +38,16 @@ proc backwardDense(l: DenseLayer, gy: Tensor): Tensor =
   matmulBA(gx, gy, l.W)
   gx
 
+method forwardCtx*(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardDenseCtx(l, x)
 
-method forward*(l: DenseLayer,x: Tensor): Tensor = forwardDense(l,x)
-method backward*(l: DenseLayer,gy: Tensor): Tensor = backwardDense(l,gy)
+method backwardCtx*(l: DenseLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardDenseCtx(l, ctx, gy)
+
+method forward*(l: DenseLayer, x: Tensor): Tensor =
+  let pair = forwardDenseCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: DenseLayer, gy: Tensor): Tensor =
+  backwardDenseCtx(l, takeRunCtx(l), gy)
