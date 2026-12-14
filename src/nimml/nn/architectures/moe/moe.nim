@@ -1,6 +1,8 @@
-## Mixture-of-Experts architecture façade (M1: config + router).
-## Full MoeFfnLayer lands in a follow-up lot.
+## Mixture-of-Experts architecture façade.
 import ./config
 import ./router
+import ./dispatch
+import ./aux_loss
+import ./layer
 
-export config, router
+export config, router, dispatch, aux_loss, layer
