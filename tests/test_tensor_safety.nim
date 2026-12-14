@@ -134,7 +134,7 @@ block detach_validates:
   let t = zeros([3, 3])
   let d = detach(t)
   doAssert not d.requiresGrad
-  doAssert d.buf == t.buf
+  doAssert sameBuffer(d, t)
   echo "OK detach_validates"
 
 echo "test_tensor_safety: all passed"
