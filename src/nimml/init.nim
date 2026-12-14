@@ -9,6 +9,7 @@ import nimml/nn/model
 import nimml/nn/[transformer_ops, attention, transformer, transformer_models, rnn, mlp]
 import nimml/nn/layers/[lora, rope, qlora]
 import nimml/nn/architectures/cnn
+import nimml/nn/architectures/ssm
 import nimml/nn/architectures/vae
 import nimml/train/[metrics, loss, configure, callbacks, fit, lm_eval, lm_fit]
 import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca]
@@ -21,7 +22,7 @@ export alloc, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        gemm, linalg, functional, nn_layers, losses,
        optimizer, schedulers, rng, dataset, dataloader, transform,
        model, transformer_ops, attention, transformer, transformer_models, rnn, mlp, lora,
-       rope, qlora, cnn, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit,
+       rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit,
        linear, kmeans, knn, naivebayes, tree, pca, pool, execution_context,
        tokenizer, sampling, pre_tokenizer, sentencepiece, quantization,
        dispatch, os, safetensors, checkpoint, hf_map, compact_inference
