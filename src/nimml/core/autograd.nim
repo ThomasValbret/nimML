@@ -1,6 +1,6 @@
 ## Autograd define-by-run (PyTorch-like) — graphe dynamique + topo reverse.
 import std/sets
-import ./[alloc, tensor]
+import ./[tensor, broadcast]
 import ../data/rng
 import ../ops/simd
 
@@ -49,6 +49,39 @@ proc zeroGrad*(t: Tensor) =
 proc zeroGrad*(ts: openArray[Tensor]) =
   for t in ts: zeroGrad(t)
 
+proc attachViewGrad(view, parent: Tensor; meta: ViewMeta) {.gcsafe.} =
+  ## Hook enregistré sur `trackViewImpl` : vues différentiables sans copie.
+  if not isGradEnabled(): return
+  let p = parent
+  case meta.kind
+  of voReshape:
+    let orig = parent.shape
+    makeOp(view, @[parent], proc(g: Tensor) {.gcsafe.} =
+      var gt = empty(orig)
+      gt.copyInto(g)
+      addGrad(p, gt))
+  of voTranspose:
+    makeOp(view, @[parent], proc(g: Tensor) {.gcsafe.} =
+      addGrad(p, unsafeTranspose(g.contiguous).contiguous))
+  of voSlice:
+    let dim = meta.sliceDim
+    let a = meta.sliceA
+    let b = meta.sliceB
+    let pshape = parent.shape
+    makeOp(view, @[parent], proc(g: Tensor) {.gcsafe.} =
+      var gt = zeros(pshape)
+      unsafeSlice(gt, dim, a, b).copyInto(g)
+      addGrad(p, gt))
+  of voBroadcast:
+    let pshape = parent.shape
+    makeOp(view, @[parent], proc(g: Tensor) {.gcsafe.} =
+      addGrad(p, unbroadcast(g, pshape)))
+  of voContiguous:
+    makeOp(view, @[parent], proc(g: Tensor) {.gcsafe.} =
+      addGrad(p, g))
+
+trackViewImpl = attachViewGrad
+
 proc backward*(loss: Tensor, seed: Tensor = nil) =
   ## Rétropropagation depuis `loss`. `seed` = gradient initial (facultatif).
   if loss == nil or not loss.requiresGrad:
@@ -79,7 +112,8 @@ proc backward*(loss: Tensor, seed: Tensor = nil) =
 
 proc detach*(t: Tensor): Tensor =
   ## Vue sans gradient (aucun parent, même buffer).
-  result = Tensor(buf: t.buf, shape: t.shape, strides: t.strides, offset: t.offset)
+  validateGeometry(t.buf, t.shape, t.strides, t.offset)
+  result = unsafeTensor(t.buf, t.shape, t.strides, t.offset)
 
 proc parameter*(shape: openArray[int]): Tensor =
   result = zeros(shape)
