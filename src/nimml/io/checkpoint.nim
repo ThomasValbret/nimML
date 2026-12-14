@@ -1,13 +1,59 @@
-## Sauvegarde / chargement générique d'un Sequential (poids + état d'entraînement).
-## Format modèle : SafeTensors F32 + métadonnée de structure (`nimml-model-v1`).
-## Format reprise : sidecars optimiseur / RNG / époque / ordonnanceur (`nimml-train-v1`).
-import std/[tables, json, os, strutils]
+## Checkpoints d'entraînement — format versionné `nimml-ckpt-v2`.
+##
+## Garanties v2 :
+## - écriture atomique (staging + fsync + rename) ;
+## - validation intégrale (manifeste, empreintes SHA-256, formes) **avant**
+##   toute mutation du modèle / optimiseur / RNG ;
+## - rollback mémoire si échec mid-apply ;
+## - lecture des anciens sidecars `nimml-model-v1` / `nimml-train-v1`.
+##
+## API haut niveau inchangée : `saveModel` / `loadModel` / `saveTrainState` /
+## `loadTrainState`. Les chemins fichier (`*.safetensors`) publient un
+## répertoire voisin `*.nimmlckpt/`.
+import std/[tables, json, os, strutils, sequtils, times, algorithm]
 import ../core/[alloc, tensor]
 import ../nn/model
 import ../optim/[optimizer, schedulers]
 import ../data/rng
 import ./safetensors
+import ./hash_sha256
+import ./atomic_fs
 
+export atomic_fs.gAtomicFailHook, atomic_fs.AtomicFailHook
+export atomic_fs.checkpointDirFor, atomic_fs.resolveCheckpointDir
+
+const
+  CkptFormatV2* = "nimml-ckpt-v2"
+  CkptLibVersion* = "0.1.0"
+  ManifestName = "MANIFEST.json"
+  WeightsName = "weights.safetensors"
+  OptName = "optimizer.safetensors"
+
+type
+  SaveOpts* = object
+    weightsOnly*: bool
+    includeOptimizer*: bool
+    includeRng*: bool
+    includeScheduler*: bool
+    atomic*: bool
+    ## Empreintes SHA-256 (désactivable seulement pour debug).
+    hashes*: bool
+
+  LoadOpts* = object
+    strictHashes*: bool
+    allowV1*: bool
+
+proc defaultSaveOpts*(): SaveOpts =
+  SaveOpts(weightsOnly: false, includeOptimizer: true, includeRng: true,
+           includeScheduler: true, atomic: true, hashes: true)
+
+proc defaultLoadOpts*(): LoadOpts =
+  LoadOpts(strictHashes: true, allowV1: true)
+
+proc check*(ok: bool, msg: string) =
+  if not ok: raise newException(ValueError, msg)
+
+# --------------------------------------------------------------------------- params snapshot (rollback)
 proc snapshotModelParams*(m: Model): seq[Tensor] =
   result = newSeq[Tensor](m.params.len)
   for i, p in m.params:
@@ -20,6 +66,7 @@ proc restoreModelParams*(m: Model, snap: openArray[Tensor]) =
     doAssert snap[i].shape == p.shape
     p.copyInto(snap[i])
 
+# --------------------------------------------------------------------------- state dict helpers
 proc modelStateDict*(m: Model): Table[string, Tensor] =
   result = initTable[string, Tensor]()
   for li, l in m.layers:
@@ -47,44 +94,6 @@ proc modelMetaJson*(m: Model): string =
     "nLayers": m.layers.len,
     "layers": layers
   })
-
-proc check*(ok: bool, msg: string) =
-  if not ok: raise newException(ValueError, msg)
-
-proc saveModel*(m: Model, path: string) =
-  ## Écrit `path` (poids SafeTensors F32) et `path.meta.json`.
-  let tensors = modelStateDict(m)
-  saveF32(path, tensors)
-  writeFile(path & ".meta.json", modelMetaJson(m))
-
-proc loadModel*(m: Model, path: string) =
-  ## Charge les poids dans un modèle **déjà construit** de structure compatible.
-  let tensors = loadF32(path)
-  let metaPath = path & ".meta.json"
-  if fileExists(metaPath):
-    let meta = parseJson(readFile(metaPath))
-    check(meta["format"].getStr() == "nimml-model-v1", "format de checkpoint")
-    check(meta["nLayers"].getInt() == m.layers.len, "nombre de couches incompatible")
-    let layersMeta = meta["layers"]
-    for li, l in m.layers:
-      let expected = layersMeta[li]["nParams"].getInt()
-      check(expected == l.params.len, "nombre de paramètres incompatible à la couche " & $li)
-      for pi, p in l.params:
-        if p == nil: continue
-        let shNode = layersMeta[li]["shapes"][pi]
-        check(shNode.len == p.shape.len, "rang incompatible")
-        for d in 0..<p.shape.len:
-          check(shNode[d].getInt() == p.shape[d], "forme incompatible")
-  for li, l in m.layers:
-    for pi, p in l.params:
-      if p == nil: continue
-      let key = "layer" & $li & ".p" & $pi
-      check(tensors.hasKey(key), "tenseur manquant " & key)
-      check(tensors[key].shape == p.shape, "forme incompatible " & key)
-  for li, l in m.layers:
-    for pi, p in l.params:
-      if p == nil: continue
-      p.copyInto(tensors["layer" & $li & ".p" & $pi])
 
 proc optKindName(k: OptKind): string =
   case k
@@ -138,83 +147,502 @@ proc loadOptStateDict(o: Optimizer, tensors: Table[string, Tensor]) =
       c.copyInto(t)
       o.stateV[idx] = c
 
-proc saveTrainState*(m: Model, opt: Optimizer, path: string,
-                     epoch = 0, sched: Scheduler = nil, rng: Rng = nil) =
-  ## Sauvegarde poids + état optimiseur + époque + ordonnanceur + RNG pour reprise.
-  doAssert opt != nil
-  saveModel(m, path)
-  let optPath = path & ".opt.safetensors"
-  saveF32(optPath, optStateDict(opt))
-  var meta = %*{
-    "format": "nimml-train-v1",
-    "epoch": epoch,
-    "opt": {
-      "kind": optKindName(opt.kind),
-      "lr": opt.lr,
-      "momentum": opt.momentum,
-      "beta1": opt.beta1,
-      "beta2": opt.beta2,
-      "eps": opt.eps,
-      "wd": opt.wd,
-      "t": opt.t
-    }
-  }
-  if sched != nil:
-    meta["sched"] = %*{
-      "kind": schedKindName(sched.kind),
-      "baseLr": sched.baseLr,
-      "stepSize": sched.stepSize,
-      "gamma": sched.gamma,
-      "tMax": sched.tMax,
-      "warmup": sched.warmup,
-      "etaMin": sched.etaMin,
-      "lastStep": sched.lastStep
-    }
-  let r = if rng != nil: rng else: globalRng()
-  meta["rng"] = %*{
+proc rngToJson(r: Rng): JsonNode =
+  %*{
     "state": $r.st.state,
     "inc": $r.st.inc,
     "spareGauss": r.spareGauss,
     "hasSpareGauss": r.hasSpareGauss
   }
-  writeFile(path & ".train.json", $meta)
 
-proc loadTrainState*(m: Model, opt: Optimizer, path: string,
-                     sched: Scheduler = nil, rng: Rng = nil): int =
-  ## Restaure poids + optimiseur (+ ordonnanceur / RNG si fournis). Retourne l'époque.
-  doAssert opt != nil
-  loadModel(m, path)
+proc applyRngJson(r: Rng, rj: JsonNode) =
+  r.st.state = uint64(parseBiggestUInt(rj["state"].getStr()))
+  r.st.inc = uint64(parseBiggestUInt(rj["inc"].getStr()))
+  r.spareGauss = Scalar(rj["spareGauss"].getFloat())
+  r.hasSpareGauss = rj["hasSpareGauss"].getBool()
+
+proc snapshotRng(r: Rng): JsonNode =
+  if r == nil: newJNull() else: rngToJson(r)
+
+# --------------------------------------------------------------------------- validate model shapes (no mutate)
+proc validateModelAgainstMeta(m: Model, meta: JsonNode) =
+  ## Accepte un bloc `nimml-model-v1` ou le sous-objet `architecture` v2.
+  if meta.hasKey("format"):
+    check(meta["format"].getStr() in ["nimml-model-v1", CkptFormatV2],
+          "format de checkpoint")
+  check(meta.hasKey("nLayers") or meta.hasKey("layers"),
+        "métadonnée d'architecture incomplète")
+  let nLayers =
+    if meta.hasKey("nLayers"): meta["nLayers"].getInt()
+    else: m.layers.len
+  check(nLayers == m.layers.len, "nombre de couches incompatible")
+  if not meta.hasKey("layers"): return
+  let layersMeta = meta["layers"]
+  for li, l in m.layers:
+    let expected = layersMeta[li]["nParams"].getInt()
+    check(expected == l.params.len, "nombre de paramètres incompatible à la couche " & $li)
+    for pi, p in l.params:
+      if p == nil: continue
+      let shNode = layersMeta[li]["shapes"][pi]
+      check(shNode.len == p.shape.len, "rang incompatible")
+      for d in 0..<p.shape.len:
+        check(shNode[d].getInt() == p.shape[d], "forme incompatible")
+
+proc validateTensorsAgainstModel(m: Model, tensors: Table[string, Tensor]) =
+  for li, l in m.layers:
+    for pi, p in l.params:
+      if p == nil: continue
+      let key = "layer" & $li & ".p" & $pi
+      check(tensors.hasKey(key), "tenseur manquant " & key)
+      check(tensors[key].shape == p.shape, "forme incompatible " & key)
+
+proc applyTensorsToModel(m: Model, tensors: Table[string, Tensor]) =
+  for li, l in m.layers:
+    for pi, p in l.params:
+      if p == nil: continue
+      p.copyInto(tensors["layer" & $li & ".p" & $pi])
+
+proc layersMetaNode(m: Model): JsonNode =
+  result = newJArray()
+  for l in m.layers:
+    var shapes = newJArray()
+    for p in l.params:
+      var sh = newJArray()
+      if p != nil:
+        for d in p.shape: sh.add(%d)
+      shapes.add(sh)
+    result.add(%*{
+      "name": l.name,
+      "nParams": l.params.len,
+      "shapes": shapes
+    })
+
+proc tensorManifestEntries(tensors: Table[string, Tensor], file: string,
+                           role: string, doHash: bool): JsonNode =
+  result = newJArray()
+  var names = toSeq(tensors.keys)
+  sort(names)
+  for name in names:
+    let t = tensors[name].contiguous
+    var sh = newJArray()
+    for d in t.shape: sh.add(%d)
+    var entry = %*{
+      "key": name,
+      "role": role,
+      "dtype": "F32",
+      "shape": sh,
+      "nbytes": t.numel * 4,
+      "file": file
+    }
+    if doHash:
+      var bytes = newSeq[byte](t.numel * 4)
+      for i in 0..<t.numel:
+        let u = cast[uint32](t.basePtr[i])
+        bytes[i*4] = byte(u and 255)
+        bytes[i*4+1] = byte((u shr 8) and 255)
+        bytes[i*4+2] = byte((u shr 16) and 255)
+        bytes[i*4+3] = byte((u shr 24) and 255)
+      entry["sha256"] = %sha256(bytes)
+    result.add(entry)
+
+proc verifyTensorHashes(tensors: Table[string, Tensor], entries: JsonNode,
+                        fileName: string) =
+  for e in entries.items:
+    if e["file"].getStr() != fileName: continue
+    if not e.hasKey("sha256"): continue
+    let key = e["key"].getStr()
+    check(tensors.hasKey(key), "tenseur manquant pour hash " & key)
+    let t = tensors[key].contiguous
+    var bytes = newSeq[byte](t.numel * 4)
+    for i in 0..<t.numel:
+      let u = cast[uint32](t.basePtr[i])
+      bytes[i*4] = byte(u and 255)
+      bytes[i*4+1] = byte((u shr 8) and 255)
+      bytes[i*4+2] = byte((u shr 16) and 255)
+      bytes[i*4+3] = byte((u shr 24) and 255)
+    check(sha256(bytes) == e["sha256"].getStr(),
+          "empreinte tenseur invalide: " & key)
+
+proc maybeFailAtomic(step: string) =
+  maybeFail(step)
+
+# --------------------------------------------------------------------------- v2 save
+proc buildManifest(m: Model; opt: Optimizer; epoch: int; sched: Scheduler;
+                   rng: Rng; opts: SaveOpts;
+                   weightEntries, optEntries: JsonNode;
+                   fileHashes: JsonNode): JsonNode =
+  result = %*{
+    "format": CkptFormatV2,
+    "libVersion": CkptLibVersion,
+    "createdAt": $getTime().utc,
+    "kind": if opts.weightsOnly: "weights" else: "train",
+    "hashAlgo": "sha256",
+    "architecture": {
+      "name": m.name,
+      "nLayers": m.layers.len,
+      "layers": layersMetaNode(m)
+    },
+    "tensors": weightEntries,
+    "files": fileHashes
+  }
+  if not opts.weightsOnly:
+    var train = %*{
+      "epoch": epoch,
+      "opt": {
+        "kind": optKindName(opt.kind),
+        "lr": opt.lr,
+        "momentum": opt.momentum,
+        "beta1": opt.beta1,
+        "beta2": opt.beta2,
+        "eps": opt.eps,
+        "wd": opt.wd,
+        "t": opt.t
+      }
+    }
+    if opts.includeScheduler and sched != nil:
+      train["sched"] = %*{
+        "kind": schedKindName(sched.kind),
+        "baseLr": sched.baseLr,
+        "stepSize": sched.stepSize,
+        "gamma": sched.gamma,
+        "tMax": sched.tMax,
+        "warmup": sched.warmup,
+        "etaMin": sched.etaMin,
+        "lastStep": sched.lastStep
+      }
+    if opts.includeRng:
+      let r = if rng != nil: rng else: globalRng()
+      train["rng"] = rngToJson(r)
+    result["train"] = train
+    if optEntries != nil:
+      var comps = newJArray()
+      comps.add(%*{
+        "id": "optimizer",
+        "file": OptName
+      })
+      result["components"] = comps
+      # Merger opt tensor entries into tensors list for hashing.
+      for e in optEntries.items:
+        result["tensors"].add(e)
+
+proc writeCheckpointV2(m: Model; opt: Optimizer; path: string; epoch: int;
+                       sched: Scheduler; rng: Rng; opts: SaveOpts) =
+  let finalDir = checkpointDirFor(path)
+  let staging = stagingDirName(finalDir)
+  if dirExists(staging): removeDir(staging)
+  createDir(staging)
+  try:
+    let weights = modelStateDict(m)
+    let wPath = staging / WeightsName
+    saveF32(wPath, weights)
+    maybeFailAtomic("v2.afterWeights")
+    fsyncPath(wPath)
+
+    var optEntries: JsonNode = nil
+    var optTensors = initTable[string, Tensor]()
+    if not opts.weightsOnly and opts.includeOptimizer and opt != nil:
+      optTensors = optStateDict(opt)
+      let oPath = staging / OptName
+      saveF32(oPath, optTensors)
+      maybeFailAtomic("v2.afterOpt")
+      fsyncPath(oPath)
+      optEntries = tensorManifestEntries(optTensors, OptName, "opt", opts.hashes)
+
+    let weightEntries = tensorManifestEntries(weights, WeightsName, "param",
+                                              opts.hashes)
+    var fileHashes = newJObject()
+    if opts.hashes:
+      fileHashes[WeightsName] = %*{"sha256": sha256File(wPath),
+                                   "size": getFileSize(wPath)}
+      if optTensors.len > 0:
+        fileHashes[OptName] = %*{"sha256": sha256File(staging / OptName),
+                                "size": getFileSize(staging / OptName)}
+
+    var manifest = buildManifest(m, opt, epoch, sched, rng, opts,
+                                 weightEntries, optEntries, fileHashes)
+    # Empreinte du manifeste hors auto-référence.
+    let manifestBody = $manifest
+    if opts.hashes:
+      fileHashes[ManifestName] = %*{"sha256": sha256(manifestBody)}
+      manifest["files"] = fileHashes
+    let mPath = staging / ManifestName
+    writeFile(mPath, $manifest)
+    maybeFailAtomic("v2.afterManifest")
+    fsyncPath(mPath)
+    publishDirectoryAtomic(staging, finalDir)
+  except CatchableError:
+    if dirExists(staging):
+      try: removeDir(staging)
+      except CatchableError: discard
+    raise
+
+# --------------------------------------------------------------------------- v2 load (validate then commit)
+proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
+                      sched: Scheduler; rng: Rng; opts: LoadOpts): int =
+  let manifestPath = dir / ManifestName
+  check(fileExists(manifestPath), "MANIFEST.json manquant")
+  let raw = readFile(manifestPath)
+  let meta = parseJson(raw)
+  check(meta["format"].getStr() == CkptFormatV2, "format ckpt v2 attendu")
+
+  # 1) Empreintes fichiers
+  if opts.strictHashes and meta.hasKey("files"):
+    let files = meta["files"]
+    for name, info in files.pairs:
+      if name == ManifestName:
+        # Recompute hash of body without relying on stored self-hash mismatch:
+        # verify by stripping files.MANIFEST and rehashing is awkward; instead
+        # verify the stored digest matches hashing the on-disk file after
+        # confirming other files, OR hash the JSON with files.MANIFEST removed.
+        var copy = parseJson(raw)
+        if copy.hasKey("files") and copy["files"].hasKey(ManifestName):
+          copy["files"].delete(ManifestName)
+        let expected = info["sha256"].getStr()
+        # Manifest hash was computed on JSON **before** injecting MANIFEST entry
+        # in save path — reconstruct that body.
+        var pre = parseJson(raw)
+        if pre.hasKey("files") and pre["files"].hasKey(ManifestName):
+          pre["files"].delete(ManifestName)
+        # Save wrote hash of manifestBody before adding MANIFEST key; after add,
+        # the file contains the key. So expected == sha256(pre with files sans MANIFEST
+        # but that pre still has other file hashes). Actually save did:
+        #   manifestBody = $manifest (without MANIFEST in files)
+        #   then fileHashes[ManifestName]=sha256(manifestBody); manifest["files"]=fileHashes
+        # So hash the JSON with MANIFEST entry removed from files.
+        check(sha256($pre) == expected, "empreinte manifeste invalide")
+        continue
+      let fp = dir / name
+      check(fileExists(fp), "fichier manquant: " & name)
+      check(sha256File(fp) == info["sha256"].getStr(),
+            "empreinte fichier invalide: " & name)
+
+  # 2) Charger tenseurs en scratch
+  let weights = loadF32(dir / WeightsName)
+  if opts.strictHashes and meta.hasKey("tensors"):
+    verifyTensorHashes(weights, meta["tensors"], WeightsName)
+
+  var optTensors = initTable[string, Tensor]()
+  let optPath = dir / OptName
+  if fileExists(optPath):
+    optTensors = loadF32(optPath)
+    if opts.strictHashes and meta.hasKey("tensors"):
+      verifyTensorHashes(optTensors, meta["tensors"], OptName)
+
+  # 3) Compat architecture / formes (sans mutation)
+  if meta.hasKey("architecture"):
+    validateModelAgainstMeta(m, meta["architecture"])
+  validateTensorsAgainstModel(m, weights)
+
+  var epoch = 0
+  var trainNode: JsonNode = nil
+  if meta.hasKey("train"):
+    trainNode = meta["train"]
+    epoch = trainNode["epoch"].getInt()
+    if opt != nil and trainNode.hasKey("opt"):
+      let oj = trainNode["opt"]
+      check(parseOptKind(oj["kind"].getStr()) == opt.kind,
+            "kind d'optimiseur incompatible")
+
+  if sched != nil and trainNode != nil and trainNode.hasKey("sched"):
+    let sj = trainNode["sched"]
+    check(parseSchedKind(sj["kind"].getStr()) == sched.kind,
+          "kind d'ordonnanceur incompatible")
+
+  # 4) Snapshots pour rollback
+  let paramSnap = snapshotModelParams(m)
+  var optSnap: OptStateSnap
+  var hadOptSnap = false
+  if opt != nil:
+    optSnap = snapshotState(opt)
+    hadOptSnap = true
+  var schedSnap: JsonNode = nil
+  if sched != nil:
+    schedSnap = %*{
+      "baseLr": sched.baseLr, "stepSize": sched.stepSize, "gamma": sched.gamma,
+      "tMax": sched.tMax, "warmup": sched.warmup, "etaMin": sched.etaMin,
+      "lastStep": sched.lastStep
+    }
+  let rngTarget = if rng != nil: rng else: globalRng()
+  let rngSnap = snapshotRng(rngTarget)
+
+  # 5) Apply — rollback on failure
+  try:
+    applyTensorsToModel(m, weights)
+    if opt != nil and trainNode != nil and trainNode.hasKey("opt"):
+      let oj = trainNode["opt"]
+      opt.lr = Scalar(oj["lr"].getFloat())
+      opt.momentum = Scalar(oj["momentum"].getFloat())
+      opt.beta1 = Scalar(oj["beta1"].getFloat())
+      opt.beta2 = Scalar(oj["beta2"].getFloat())
+      opt.eps = Scalar(oj["eps"].getFloat())
+      opt.wd = Scalar(oj["wd"].getFloat())
+      opt.t = oj["t"].getInt()
+      if optTensors.len > 0:
+        loadOptStateDict(opt, optTensors)
+    if sched != nil and trainNode != nil and trainNode.hasKey("sched"):
+      let sj = trainNode["sched"]
+      sched.baseLr = Scalar(sj["baseLr"].getFloat())
+      sched.stepSize = sj["stepSize"].getInt()
+      sched.gamma = Scalar(sj["gamma"].getFloat())
+      sched.tMax = sj["tMax"].getInt()
+      sched.warmup = sj["warmup"].getInt()
+      sched.etaMin = Scalar(sj["etaMin"].getFloat())
+      sched.lastStep = sj["lastStep"].getInt()
+    if trainNode != nil and trainNode.hasKey("rng"):
+      applyRngJson(rngTarget, trainNode["rng"])
+  except CatchableError:
+    restoreModelParams(m, paramSnap)
+    if hadOptSnap: restoreState(opt, optSnap)
+    if sched != nil and schedSnap != nil:
+      sched.baseLr = Scalar(schedSnap["baseLr"].getFloat())
+      sched.stepSize = schedSnap["stepSize"].getInt()
+      sched.gamma = Scalar(schedSnap["gamma"].getFloat())
+      sched.tMax = schedSnap["tMax"].getInt()
+      sched.warmup = schedSnap["warmup"].getInt()
+      sched.etaMin = Scalar(schedSnap["etaMin"].getFloat())
+      sched.lastStep = schedSnap["lastStep"].getInt()
+    if rngSnap != nil and rngSnap.kind != JNull:
+      applyRngJson(rngTarget, rngSnap)
+    raise
+
+  result = epoch
+
+# --------------------------------------------------------------------------- v1 legacy (migration lecture)
+proc loadModelV1(m: Model, path: string) =
+  ## Charge v1 : valide meta + tenseurs **puis** mute.
+  let tensors = loadF32(path)
+  let metaPath = path & ".meta.json"
+  if fileExists(metaPath):
+    let meta = parseJson(readFile(metaPath))
+    check(meta["format"].getStr() == "nimml-model-v1", "format de checkpoint")
+    validateModelAgainstMeta(m, meta)
+  validateTensorsAgainstModel(m, tensors)
+  let snap = snapshotModelParams(m)
+  try:
+    applyTensorsToModel(m, tensors)
+  except CatchableError:
+    restoreModelParams(m, snap)
+    raise
+
+proc loadTrainStateV1(m: Model, opt: Optimizer, path: string,
+                      sched: Scheduler, rng: Rng): int =
+  ## Valide tout le bundle v1 avant toute mutation (corrige l'ancien ordre).
+  check(opt != nil, "optimiseur requis")
   let metaPath = path & ".train.json"
   check(fileExists(metaPath), "métadonnée d'entraînement manquante")
   let meta = parseJson(readFile(metaPath))
   check(meta["format"].getStr() == "nimml-train-v1", "format train state")
-  result = meta["epoch"].getInt()
   let oj = meta["opt"]
   check(parseOptKind(oj["kind"].getStr()) == opt.kind, "kind d'optimiseur incompatible")
-  opt.lr = Scalar(oj["lr"].getFloat())
-  opt.momentum = Scalar(oj["momentum"].getFloat())
-  opt.beta1 = Scalar(oj["beta1"].getFloat())
-  opt.beta2 = Scalar(oj["beta2"].getFloat())
-  opt.eps = Scalar(oj["eps"].getFloat())
-  opt.wd = Scalar(oj["wd"].getFloat())
-  opt.t = oj["t"].getInt()
   let optPath = path & ".opt.safetensors"
   check(fileExists(optPath), "sidecar optimiseur manquant")
-  loadOptStateDict(opt, loadF32(optPath))
+  let optTensors = loadF32(optPath)
+  let weightTensors = loadF32(path)
+  let modelMetaPath = path & ".meta.json"
+  if fileExists(modelMetaPath):
+    validateModelAgainstMeta(m, parseJson(readFile(modelMetaPath)))
+  validateTensorsAgainstModel(m, weightTensors)
   if sched != nil and meta.hasKey("sched"):
-    let sj = meta["sched"]
-    check(parseSchedKind(sj["kind"].getStr()) == sched.kind, "kind d'ordonnanceur incompatible")
-    sched.baseLr = Scalar(sj["baseLr"].getFloat())
-    sched.stepSize = sj["stepSize"].getInt()
-    sched.gamma = Scalar(sj["gamma"].getFloat())
-    sched.tMax = sj["tMax"].getInt()
-    sched.warmup = sj["warmup"].getInt()
-    sched.etaMin = Scalar(sj["etaMin"].getFloat())
-    sched.lastStep = sj["lastStep"].getInt()
-  if meta.hasKey("rng"):
-    let rj = meta["rng"]
-    let r = if rng != nil: rng else: globalRng()
-    r.st.state = uint64(parseBiggestUInt(rj["state"].getStr()))
-    r.st.inc = uint64(parseBiggestUInt(rj["inc"].getStr()))
-    r.spareGauss = Scalar(rj["spareGauss"].getFloat())
-    r.hasSpareGauss = rj["hasSpareGauss"].getBool()
+    check(parseSchedKind(meta["sched"]["kind"].getStr()) == sched.kind,
+          "kind d'ordonnanceur incompatible")
+
+  let paramSnap = snapshotModelParams(m)
+  let optSnap = snapshotState(opt)
+  var schedSnap: JsonNode = nil
+  if sched != nil:
+    schedSnap = %*{
+      "baseLr": sched.baseLr, "stepSize": sched.stepSize, "gamma": sched.gamma,
+      "tMax": sched.tMax, "warmup": sched.warmup, "etaMin": sched.etaMin,
+      "lastStep": sched.lastStep
+    }
+  let rngTarget = if rng != nil: rng else: globalRng()
+  let rngSnap = snapshotRng(rngTarget)
+  result = meta["epoch"].getInt()
+  try:
+    applyTensorsToModel(m, weightTensors)
+    opt.lr = Scalar(oj["lr"].getFloat())
+    opt.momentum = Scalar(oj["momentum"].getFloat())
+    opt.beta1 = Scalar(oj["beta1"].getFloat())
+    opt.beta2 = Scalar(oj["beta2"].getFloat())
+    opt.eps = Scalar(oj["eps"].getFloat())
+    opt.wd = Scalar(oj["wd"].getFloat())
+    opt.t = oj["t"].getInt()
+    loadOptStateDict(opt, optTensors)
+    if sched != nil and meta.hasKey("sched"):
+      let sj = meta["sched"]
+      sched.baseLr = Scalar(sj["baseLr"].getFloat())
+      sched.stepSize = sj["stepSize"].getInt()
+      sched.gamma = Scalar(sj["gamma"].getFloat())
+      sched.tMax = sj["tMax"].getInt()
+      sched.warmup = sj["warmup"].getInt()
+      sched.etaMin = Scalar(sj["etaMin"].getFloat())
+      sched.lastStep = sj["lastStep"].getInt()
+    if meta.hasKey("rng"):
+      applyRngJson(rngTarget, meta["rng"])
+  except CatchableError:
+    restoreModelParams(m, paramSnap)
+    restoreState(opt, optSnap)
+    if sched != nil and schedSnap != nil:
+      sched.baseLr = Scalar(schedSnap["baseLr"].getFloat())
+      sched.stepSize = schedSnap["stepSize"].getInt()
+      sched.gamma = Scalar(schedSnap["gamma"].getFloat())
+      sched.tMax = schedSnap["tMax"].getInt()
+      sched.warmup = schedSnap["warmup"].getInt()
+      sched.etaMin = Scalar(schedSnap["etaMin"].getFloat())
+      sched.lastStep = schedSnap["lastStep"].getInt()
+    if rngSnap != nil and rngSnap.kind != JNull:
+      applyRngJson(rngTarget, rngSnap)
+    raise
+
+# --------------------------------------------------------------------------- public API
+proc saveModel*(m: Model, path: string) =
+  ## Poids seuls. Écrit aussi un checkpoint v2 atomique voisin (`*.nimmlckpt`).
+  ## Conserve `path` + `path.meta.json` pour interop SafeTensors / tests legacy.
+  let tensors = modelStateDict(m)
+  let parent = parentDir(path)
+  if parent.len > 0: createDir(parent)
+  let tmp = path & ".tmp-" & $getTime().toUnix
+  saveF32(tmp, tensors)
+  fsyncPath(tmp)
+  moveFile(tmp, path)
+  writeFileAtomic(path & ".meta.json", modelMetaJson(m))
+  var opts = defaultSaveOpts()
+  opts.weightsOnly = true
+  opts.includeOptimizer = false
+  opts.includeRng = false
+  opts.includeScheduler = false
+  writeCheckpointV2(m, nil, path, 0, nil, nil, opts)
+
+proc loadModel*(m: Model, path: string) =
+  ## Charge les poids dans un modèle **déjà construit** de structure compatible.
+  ## Préfère v2 (`*.nimmlckpt`) si présent ; sinon migration v1.
+  let v2 = checkpointDirFor(path)
+  if dirExists(v2) or dirExists(v2 & ".old"):
+    let dir = resolveCheckpointDir(v2)
+    discard loadCheckpointV2(m, nil, dir, nil, nil, defaultLoadOpts())
+  else:
+    loadModelV1(m, path)
+
+proc saveTrainState*(m: Model, opt: Optimizer, path: string,
+                     epoch = 0, sched: Scheduler = nil, rng: Rng = nil) =
+  ## Sauvegarde poids + optimiseur + époque + ordonnanceur + RNG (v2 atomique).
+  doAssert opt != nil
+  writeCheckpointV2(m, opt, path, epoch, sched, rng, defaultSaveOpts())
+  # Sidecars v1 optionnels désactivés : un seul format publié. Les tests legacy
+  # qui lisent via loadTrainState passent par la détection v2/v1.
+
+proc loadTrainState*(m: Model, opt: Optimizer, path: string,
+                     sched: Scheduler = nil, rng: Rng = nil): int =
+  ## Restaure poids + optimiseur (+ ordonnanceur / RNG). Retourne l'époque.
+  ## Aucune mutation avant validation complète (v1 et v2).
+  doAssert opt != nil
+  let v2 = checkpointDirFor(path)
+  if dirExists(v2) or dirExists(v2 & ".old"):
+    let dir = resolveCheckpointDir(v2)
+    result = loadCheckpointV2(m, opt, dir, sched, rng, defaultLoadOpts())
+  else:
+    result = loadTrainStateV1(m, opt, path, sched, rng)
+
+proc isCheckpointV2*(path: string): bool =
+  let d = checkpointDirFor(path)
+  dirExists(d) and fileExists(d / ManifestName)
