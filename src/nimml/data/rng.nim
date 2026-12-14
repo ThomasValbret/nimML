@@ -1,6 +1,7 @@
 ## PCG32 (O'Neill 2014). Ultra-rapide (~1.5 ns/tirage), reproductible,
 ## état 128 bits. Un Rng par thread pour éviter les contentions.
-import std/[math, times]
+## Sérialisation JSON (`rngToJson` / `rngFromJson`) alignée checkpoints v1/v2.
+import std/[math, times, json, strutils]
 import ../core/[alloc, tensor]
 
 type
@@ -35,6 +36,27 @@ proc init*(r: Rng, initState, initSeq: uint64) =
 proc newRng*(seed: uint64): Rng =
   result = Rng(st: RngState(state: 0, inc: PCG_INC_DEFAULT))
   result.init(seed, 54'u64)
+
+proc rngToJson*(r: Rng): JsonNode =
+  ## Blob PCG compatible `nimml-train-v1` / `nimml-rng-v1` (uint64 en chaînes).
+  %*{
+    "state": $r.st.state,
+    "inc": $r.st.inc,
+    "spareGauss": r.spareGauss,
+    "hasSpareGauss": r.hasSpareGauss
+  }
+
+proc rngFromJson*(r: Rng, node: JsonNode) =
+  ## Restaure l'état in-place (reprise bit à bit).
+  if node.isNil or node.kind != JObject:
+    raise newException(ValueError, "rngFromJson: objet JSON requis")
+  if not (node.hasKey("state") and node.hasKey("inc") and
+          node.hasKey("spareGauss") and node.hasKey("hasSpareGauss")):
+    raise newException(ValueError, "rngFromJson: champs state/inc/spareGauss/hasSpareGauss requis")
+  r.st.state = uint64(parseBiggestUInt(node["state"].getStr()))
+  r.st.inc = uint64(parseBiggestUInt(node["inc"].getStr()))
+  r.spareGauss = Scalar(node["spareGauss"].getFloat())
+  r.hasSpareGauss = node["hasSpareGauss"].getBool()
 
 proc nextF32*(r: Rng): Scalar {.inline.} =
   ## uniforme [0, 1)
