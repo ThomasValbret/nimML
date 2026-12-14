@@ -33,8 +33,9 @@ type Parameter = ref object
 
 Weight tying: one shared `Parameter` object ⇒ one `stableKey` (canonical owner path).
 
-Manifest contract (for checkpoint worker): index tensors / opt state by `stableKey`;
-may record `ParameterId` / `version` as optional metadata.
+Manifest contract (checkpoint lot, ACK’d): bundle `nimml-ckpt-v2` indexes
+`tensors[].key` by `stableKey`; opt moments reuse the same key with
+`role` = `opt.m` / `opt.v`. `ParameterId` / `version` optional metadata only.
 
 ## Contract
 
