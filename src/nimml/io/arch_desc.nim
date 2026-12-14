@@ -1,9 +1,9 @@
 ## Descripteur d'architecture sérialisable → rebuild automatique.
 ## Kinds supportés : sequential (couches lib), mlp, sequenceClassifier,
-## tinyVisionCnn, languageModel. `graph` : échec propre jusqu'à model-graph G4.
-import std/[json, strutils, sequtils]
+## tinyVisionCnn, languageModel, graph (model-graph G4).
+import std/[json, strutils, sequtils, tables]
 import ../core/tensor
-import ../nn/[model, layer]
+import ../nn/[model, layer, graph]
 import ../nn/layers/[linear, dense_fused, activation, dropout, batch_norm,
                      recurrent]
 import ../nn/architectures/mlp
@@ -239,9 +239,150 @@ proc rebuildLayer*(node: JsonNode): Layer =
   else:
     raise newException(ValueError, "type de couche inconnu: " & t)
 
+proc graphLayerDescId(m: Model; layer: Layer): string =
+  ## Id référencé par `nodes[].layer` — aligné sur le layerPath ACK.
+  graphLayerStablePath(m, layer)
+
+proc describeGraph(m: Model): JsonNode =
+  let g = m.graph
+  checkArch(g != nil, "describeGraph: pas de graphe")
+  var layerIdByIndex = newSeq[string](g.uniqueLayers.len)
+  var layers = newJArray()
+  for i, layer in g.uniqueLayers:
+    let id = graphLayerDescId(m, layer)
+    layerIdByIndex[i] = id
+    var node = describeLayer(layer)
+    node["id"] = %id
+    node["name"] = %id ## align rebuild Layer.name with stable path id
+    layers.add(node)
+
+  proc layerIdOf(layer: Layer): string =
+    for i, u in g.uniqueLayers:
+      if u == layer: return layerIdByIndex[i]
+    raise newException(ValueError, "couche absente de uniqueLayers")
+
+  var inputs = newJArray()
+  for id in g.inputs:
+    inputs.add(%*{"name": g.nodes[id].name})
+
+  var nodes = newJArray()
+  for id in g.order:
+    let n = g.nodes[id]
+    if n.kind in {nkInput, nkOutput}: continue
+    var preds = newJArray()
+    for p in n.preds:
+      preds.add(%*[g.nodes[p.node].name, p.port])
+    var j = newJObject()
+    j["id"] = %n.name
+    case n.kind
+    of nkLayer:
+      j["op"] = %"layer"
+      j["layer"] = %layerIdOf(n.layer)
+      j["inputs"] = preds
+    of nkAdd:
+      j["op"] = %"add"
+      j["inputs"] = preds
+    of nkMul:
+      j["op"] = %"mul"
+      j["inputs"] = preds
+    of nkConcat:
+      j["op"] = %"concat"
+      j["axis"] = %n.axis
+      j["inputs"] = preds
+    else:
+      discard
+    nodes.add(j)
+
+  var outputs = newJArray()
+  for id in g.outputs:
+    let n = g.nodes[id]
+    let src = n.preds[0]
+    outputs.add(%*{
+      "name": n.name,
+      "from": [g.nodes[src.node].name, src.port]
+    })
+
+  result = %*{
+    "kind": "graph",
+    "graphSchema": 1,
+    "name": m.name,
+    "inputs": inputs,
+    "outputs": outputs,
+    "layers": layers,
+    "nodes": nodes
+  }
+
+proc rebuildGraph(arch: JsonNode): Model =
+  checkArch(arch.hasKey("inputs") and arch.hasKey("outputs") and
+            arch.hasKey("layers") and arch.hasKey("nodes"),
+            "graph: champs inputs/outputs/layers/nodes requis")
+  let schema =
+    if arch.hasKey("graphSchema"): arch["graphSchema"].getInt() else: 1
+  checkArch(schema == 1, "graph: graphSchema non supporté (" & $schema & ")")
+
+  var layersById = initTable[string, Layer]()
+  for node in arch["layers"]:
+    checkArch(node.hasKey("id"), "graph layers[]: id manquant")
+    let id = node["id"].getStr()
+    checkArch(not layersById.hasKey(id), "graph: layer id dupliqué '" & id & "'")
+    layersById[id] = rebuildLayer(node)
+
+  let gname = if arch.hasKey("name"): arch["name"].getStr() else: "Graph"
+  let g = graph(gname)
+  var ports = initTable[string, PortRef]()
+  for inp in arch["inputs"]:
+    let name = inp["name"].getStr()
+    ports[name] = g.input(name)
+
+  proc readPreds(node: JsonNode): seq[PortRef] =
+    checkArch(node.hasKey("inputs"), "graph node: inputs manquant")
+    for edge in node["inputs"]:
+      checkArch(edge.kind == JArray and edge.len == 2,
+                "graph: edge attend [nodeId, port]")
+      let src = edge[0].getStr()
+      checkArch(ports.hasKey(src), "graph: port source inconnu '" & src & "'")
+      result.add(ports[src])
+
+  for node in arch["nodes"]:
+    let id = node["id"].getStr()
+    let op = node["op"].getStr()
+    case op
+    of "layer":
+      let lid = node["layer"].getStr()
+      checkArch(layersById.hasKey(lid), "graph: layer id inconnu '" & lid & "'")
+      let preds = readPreds(node)
+      checkArch(preds.len == 1, "graph layer: 1 entrée attendue")
+      ports[id] = g.node(layersById[lid], preds[0], name = id)
+    of "add":
+      let preds = readPreds(node)
+      checkArch(preds.len == 2, "graph add: 2 entrées")
+      ports[id] = g.add(preds[0], preds[1], name = id)
+    of "mul":
+      let preds = readPreds(node)
+      checkArch(preds.len == 2, "graph mul: 2 entrées")
+      ports[id] = g.mul(preds[0], preds[1], name = id)
+    of "concat":
+      let preds = readPreds(node)
+      let axis = if node.hasKey("axis"): node["axis"].getInt() else: 0
+      ports[id] = g.concat(preds, axis, name = id)
+    else:
+      raise newException(ValueError, "graph op inconnu: " & op)
+
+  for o in arch["outputs"]:
+    let name = o["name"].getStr()
+    checkArch(o.hasKey("from") and o["from"].kind == JArray and o["from"].len == 2,
+              "graph output: from [nodeId, port] requis")
+    let src = o["from"][0].getStr()
+    checkArch(ports.hasKey(src), "graph output: source inconnue '" & src & "'")
+    discard g.output(ports[src], name = name)
+
+  result = build(g)
+
 proc architectureDesc*(m: Model): JsonNode =
   ## Descripteur suffisant pour `rebuildFromDesc`.
   checkArch(m != nil, "model nil")
+  if m.graph != nil:
+    return describeGraph(m)
   # High-level : un seul composite connu
   if m.layers.len == 1 and m.layers[0] of TinyVisionCnn:
     var d = describeLayer(m.layers[0])
@@ -300,8 +441,7 @@ proc rebuildFromDesc*(arch: JsonNode): Model =
     else: "sequential"
   case kind
   of "graph":
-    raise newException(ValueError,
-      "architecture kind 'graph' : rebuild nécessite model-graph (pas encore sur main)")
+    result = rebuildGraph(arch)
   of "mlp":
     checkArch(arch.hasKey("sizes"), "mlp: sizes manquant")
     var sizes: seq[int]
