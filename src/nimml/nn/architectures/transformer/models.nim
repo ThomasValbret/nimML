@@ -4,7 +4,6 @@ import ../../../core/[alloc,tensor,token_ids]
 import ../../../ops/gemm
 import ../../layer
 import ../../../optim/optimizer
-import ../../../data/rng
 import ../../../nlp/sampling
 import ../../[transformer_ops,attention,transformer]
 export samplingConfig, SamplingConfig, sampleToken, BeamHypothesis, beamSearch,
@@ -380,6 +379,42 @@ proc pagedLanguageMaterializeCalls*(c: PagedLanguageCache): int =
   ## Somme des appels `materialize` (0 attendu sur le chemin chaud M-ATTN).
   for layer in c.layers: result += layer.materializeCalls
 
+proc estimateContiguousLanguageCacheBytes*(m: LanguageModelLayer;
+    batch, capacity: int): int =
+  ## Empreinte KV contiguë attendue (tous les slots alloués d'avance).
+  trCheck(batch > 0 and capacity > 0, "estimate cache dimensions")
+  if m.backbone.blocks.len == 0: return 0
+  let a = m.backbone.blocks[0].attn
+  let width = a.kvHeads * a.dh
+  m.backbone.blocks.len * 2 * batch * capacity * width * sizeof(Scalar)
+
+proc reset*(c: LanguageCache; revision: uint64) =
+  c.used = 0
+  c.revision = revision
+  c.valid = true
+  for layer in c.layers: reset(layer, revision)
+
+proc truncate*(c: LanguageCache; used: int) =
+  ## Prefix reuse: keep slots `[0, used)` and drop the logical suffix.
+  trCheck(c != nil and c.valid and used >= 0 and used <= c.used, "truncate LM cache")
+  c.used = used
+  for layer in c.layers: layer.used = used
+
+proc reset*(c: PagedLanguageCache; revision: uint64) =
+  c.used = 0
+  c.revision = revision
+  c.valid = true
+  for layer in c.layers: reset(layer, revision)
+
+proc truncate*(c: PagedLanguageCache; used: int) =
+  ## Non-ring only. Pages beyond `used` stay allocated but unread.
+  trCheck(c != nil and c.valid and not c.ring, "truncate paged ring unsupported")
+  trCheck(used >= 0 and used <= c.used, "truncate paged LM cache")
+  c.used = used
+  for layer in c.layers:
+    layer.used = used
+    layer.absPos = used
+
 proc cachedStep*(m: LanguageModelLayer,ids: TokenIds,c: LanguageCache): Tensor =
   trCheck(not m.training and c != nil and c.valid and c.owner == m and
     c.revision == m.revision and c.used < c.capacity and ids.shape == @[c.batch,1],
@@ -478,51 +513,5 @@ proc cachedPrefill*(m: LanguageModelLayer, ids: Tensor,
                     c: PagedLanguageCache): Tensor =
   m.cachedPrefill(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), c)
 
-proc lastTokenLogits(z: Tensor, vocab: int): Tensor =
-  ## Keep the final time step as [B,1,V] for decode sampling.
-  trCheck(z.shape.len == 3 and z.shape[2] == vocab and z.shape[1] >= 1,
-          "logits shape")
-  let bsz = z.shape[0]; let t = z.shape[1]
-  result = empty([bsz, 1, vocab])
-  for b in 0..<bsz:
-    for j in 0..<vocab:
-      result.basePtr[b*vocab + j] = z.basePtr[(b*t + (t-1))*vocab + j]
-
-proc generate*(m: LanguageModelLayer, prompt: openArray[int], maxNew: int,
-               cfg: SamplingConfig, eos = -1, seed = 42'u64): seq[int] =
-  ## Decode with full sampling config (penalties use the growing prefix).
-  ## Prompt tokens are filled via batched prefill, then decode steps.
-  let vocab = m.backbone.embedding.vocab
-  let maxLen = m.backbone.position.maxLen
-  trCheck(prompt.len > 0 and maxNew >= 0 and prompt.len <= maxLen and
-          maxNew <= maxLen - prompt.len and eos >= -1 and eos < vocab,
-          "generation length/eos")
-  for id in prompt: trCheck(id >= 0 and id < vocab, "prompt token")
-  result = @prompt
-  if maxNew == 0: return
-  let prev = m.training
-  m.training = false
-  let r = newRng(seed)
-  try:
-    let c = newLanguageCache(m, 1, prompt.len + maxNew)
-    var promptIds = tokenIds([1, prompt.len], prompt)
-    var z = lastTokenLogits(m.cachedPrefill(promptIds, c), vocab)
-    var stepIds = tokenIds([1, 1], [0])
-    var logits = newSeq[Scalar](vocab)
-    for i in 0..<maxNew:
-      for j in 0..<vocab: logits[j] = z.basePtr[j]
-      let id = sampleToken(logits, r, cfg, result)
-      result.add(id)
-      if id == eos or i + 1 == maxNew: break
-      stepIds.data[0] = TokenId(id)
-      z = m.cachedStep(stepIds, c)
-  finally:
-    m.training = prev
-
-proc generate*(m: LanguageModelLayer, prompt: openArray[int], maxNew: int,
-               eos = -1, temperature = 1.0, topK = 0, topP = 1.0,
-               seed = 42'u64): seq[int] =
-  ## Compatibility overload — delegates to `nlp/sampling`.
-  generate(m, prompt, maxNew,
-           samplingConfig(temperature = temperature, topK = topK, topP = topP),
-           eos = eos, seed = seed)
+# `generate` / `GenerationSession` live in `generation.nim` (re-exported by
+# `transformer_models`) so the public decode path can select paged vs contiguous KV.
