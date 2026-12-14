@@ -8,15 +8,19 @@ import ./sequence_common
 import ./sequence_linear
 import ../architectures/transformer/models
 
-type LoraLinearLayer* = ref object of Layer
-  base*: SeqLinearLayer
-  rank*: int
-  alpha*: Scalar
-  scale*: Scalar
-  freezeBase*: bool
-  merged*: bool
-  savedX: Tensor
-  savedDown: Tensor ## x @ A  [rows, rank]
+type
+  LoraCtx* = ref object of LayerCtx
+    savedX*: Tensor
+    savedDown*: Tensor ## x @ A  [rows, rank]
+    baseCtx*: LayerCtx
+
+  LoraLinearLayer* = ref object of Layer
+    base*: SeqLinearLayer
+    rank*: int
+    alpha*: Scalar
+    scale*: Scalar
+    freezeBase*: bool
+    merged*: bool
 
 proc wrapLora*(base: SeqLinearLayer, rank: int, alpha = 1.0'f32,
                freezeBase = true, name = "lora"): LoraLinearLayer =
@@ -42,12 +46,12 @@ proc attachLoraHead*(m: LanguageModelLayer, rank: int, alpha = 1.0'f32,
   m.loraHead = result
   attach(m, result)
 
-method forward*(l: LoraLinearLayer, x: Tensor): Tensor =
+proc forwardLoraCtx(l: LoraLinearLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   trCheck(x.shape.len in {2,3} and x.shape[^1] == l.base.inF, "LoRA shape")
   l.base.training = l.training
-  let baseY = forward(l.base, x)
+  let basePair = forwardCtx(l.base, x)
   if l.merged:
-    return baseY
+    return (basePair.y, LayerCtx(LoraCtx(baseCtx: basePair.ctx)))
   let rows = x.numel div l.base.inF
   let xc = x.contiguous
   let x2 = xc.reshape([rows, l.base.inF])
@@ -60,22 +64,24 @@ method forward*(l: LoraLinearLayer, x: Tensor): Tensor =
   var shape = x.shape
   shape[^1] = l.base.outF
   let delta = delta2.reshape(shape)
-  result = trAdd(baseY, delta)
+  let y = trAdd(basePair.y, delta)
+  var c = LoraCtx(baseCtx: basePair.ctx)
   if l.training:
-    l.savedX = trCopy(xc)
-    l.savedDown = down
-  else:
-    l.savedX = nil
-    l.savedDown = nil
+    c.savedX = trCopy(xc)
+    c.savedDown = down
+  (y, LayerCtx(c))
 
-method backward*(l: LoraLinearLayer, gy: Tensor): Tensor =
-  trCheck(l.savedX != nil and l.savedDown != nil,
+proc backwardLoraCtx(l: LoraLinearLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  let c = LoraCtx(ctx)
+  if l.merged:
+    return backwardCtx(l.base, c.baseCtx, gy)
+  trCheck(c.savedX != nil and c.savedDown != nil,
           "LoRA backward without training forward")
-  var expected = l.savedX.shape
+  var expected = c.savedX.shape
   expected[^1] = l.base.outF
   trCheck(gy.shape == expected, "LoRA gradient shape")
-  let rows = l.savedX.numel div l.base.inF
-  let x2 = l.savedX.reshape([rows, l.base.inF])
+  let rows = c.savedX.numel div l.base.inF
+  let x2 = c.savedX.reshape([rows, l.base.inF])
   let gc = gy.contiguous
   let g2 = gc.reshape([rows, l.base.outF])
   # d(delta)/d(down) = gy * scale @ Bᵀ ; dB = downᵀ @ (gy*scale)
@@ -83,7 +89,7 @@ method backward*(l: LoraLinearLayer, gy: Tensor): Tensor =
   for i in 0..<g2.numel: gScaled.basePtr[i] = g2.basePtr[i] * l.scale
   let gDown = zeros([rows, l.rank])
   matmulBA(gDown, gScaled, l.params[1])
-  let downT = l.savedDown.transpose.contiguous
+  let downT = c.savedDown.transpose.contiguous
   matmulAccum(l.grads[1], downT, gScaled)
   # dA = xᵀ @ gDown
   let xT = x2.transpose.contiguous
@@ -95,15 +101,27 @@ method backward*(l: LoraLinearLayer, gy: Tensor): Tensor =
   var embSnap: Tensor = nil
   if l.freezeBase and l.base of TiedLmHeadLayer:
     embSnap = trCopy(TiedLmHeadLayer(l.base).embedding.grads[0])
-  let dxBase = backward(l.base, gy)
+  let dxBase = backwardCtx(l.base, c.baseCtx, gy)
   if l.freezeBase:
     for g in l.base.grads:
       if g != nil: g.fill(0)
     if embSnap != nil:
       TiedLmHeadLayer(l.base).embedding.grads[0].copyInto(embSnap)
-  result = trAdd(dxBase, dxLora.reshape(l.savedX.shape))
-  l.savedX = nil
-  l.savedDown = nil
+  trAdd(dxBase, dxLora.reshape(c.savedX.shape))
+
+method forwardCtx*(l: LoraLinearLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardLoraCtx(l, x)
+
+method backwardCtx*(l: LoraLinearLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardLoraCtx(l, ctx, gy)
+
+method forward*(l: LoraLinearLayer, x: Tensor): Tensor =
+  let pair = forwardLoraCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: LoraLinearLayer, gy: Tensor): Tensor =
+  backwardLoraCtx(l, takeRunCtx(l), gy)
 
 proc mergeLora*(l: LoraLinearLayer) =
   ## Fold ΔW = (α/r)·A B into the base weight and clear adapters.
@@ -121,8 +139,7 @@ proc mergeLora*(l: LoraLinearLayer) =
   if l.grads[0] != nil: l.grads[0].fill(0)
   if l.grads[1] != nil: l.grads[1].fill(0)
   l.merged = true
-  l.savedX = nil
-  l.savedDown = nil
+  l.runCtx = nil
 
 proc loraStateDict*(l: LoraLinearLayer): Table[string, Tensor] =
   result = initTable[string, Tensor]()

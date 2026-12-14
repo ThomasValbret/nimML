@@ -6,9 +6,11 @@ import ../layer
 import ./sequence_common
 
 type
+  SeqLinearCtx* = ref object of LayerCtx
+    saved*: Tensor
+
   SeqLinearLayer* = ref object of Layer
     inF*, outF*: int
-    saved: Tensor
 
 proc seqLinear*(inF, outF: int, name = "seqLinear"): SeqLinearLayer =
   trCheck(inF > 0 and outF > 0, "invalid projection")
@@ -16,7 +18,7 @@ proc seqLinear*(inF, outF: int, name = "seqLinear"): SeqLinearLayer =
   result.params = @[initWeight([inF, outF], inF, outF), zeros([outF])]
   result.grads = @[zeros([inF, outF]), zeros([outF])]
 
-method forward*(l: SeqLinearLayer, x: Tensor): Tensor =
+proc forwardSeqLinearCtx(l: SeqLinearLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   trCheck(x.shape.len in {2,3} and x.shape[^1] == l.inF, "linear shape")
   let rows = x.numel div l.inF
   trCheck(rows > 0, "empty projection")
@@ -27,16 +29,18 @@ method forward*(l: SeqLinearLayer, x: Tensor): Tensor =
   addBiasRows(y2, l.params[1])
   var shape = x.shape
   shape[^1] = l.outF
-  result = y2.reshape(shape)
-  l.saved = if l.training: trCopy(xc) else: nil
+  let y = y2.reshape(shape)
+  let saved = if l.training: trCopy(xc) else: nil
+  (y, LayerCtx(SeqLinearCtx(saved: saved)))
 
-method backward*(l: SeqLinearLayer, gy: Tensor): Tensor =
-  trCheck(l.saved != nil, "linear backward without training forward")
-  var expected = l.saved.shape
+proc backwardSeqLinearCtx(l: SeqLinearLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  let c = SeqLinearCtx(ctx)
+  trCheck(c.saved != nil, "linear backward without training forward")
+  var expected = c.saved.shape
   expected[^1] = l.outF
   trCheck(gy.shape == expected, "linear gradient shape")
-  let rows = l.saved.numel div l.inF
-  let x2 = l.saved.reshape([rows,l.inF])
+  let rows = c.saved.numel div l.inF
+  let x2 = c.saved.reshape([rows,l.inF])
   let gc = gy.contiguous
   let g2 = gc.reshape([rows,l.outF])
   let dx = zeros([rows,l.inF])
@@ -44,13 +48,25 @@ method backward*(l: SeqLinearLayer, gy: Tensor): Tensor =
   let xt = x2.transpose.contiguous
   matmulAccum(l.grads[0], xt, g2)
   addBiasRowsGradPS(l.grads[1].basePtr, g2.basePtr, rows, l.outF)
-  result = dx.reshape(l.saved.shape)
-  l.saved = nil
+  dx.reshape(c.saved.shape)
+
+method forwardCtx*(l: SeqLinearLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardSeqLinearCtx(l, x)
+
+method backwardCtx*(l: SeqLinearLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardSeqLinearCtx(l, ctx, gy)
+
+method forward*(l: SeqLinearLayer, x: Tensor): Tensor =
+  let pair = forwardSeqLinearCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: SeqLinearLayer, gy: Tensor): Tensor =
+  backwardSeqLinearCtx(l, takeRunCtx(l), gy)
 
 proc clearSeqLinearTrainState*(l: SeqLinearLayer) =
   ## Libère cache forward + tenseurs params/grads (freeze compact).
   if l == nil: return
-  l.saved = nil
+  l.runCtx = nil
   l.params = @[]
   l.grads = @[]
-
