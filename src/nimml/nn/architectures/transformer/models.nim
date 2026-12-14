@@ -49,10 +49,13 @@ method backward*(m: TokenBackbone,gy: Tensor): Tensor =
     result = backward(m.blocks[i],result)
   result = backward(m.embedding,backward(m.position,result))
 
-type TiedLmHeadLayer* = ref object of SeqLinearLayer
-  ## LM head with W = Eᵀ (shared embedding table). Own params = bias only.
-  embedding*: TokenEmbeddingLayer
-  cacheX: Tensor
+type
+  TiedLmHeadCtx* = ref object of LayerCtx
+    cacheX*: Tensor
+
+  TiedLmHeadLayer* = ref object of SeqLinearLayer
+    ## LM head with W = Eᵀ (shared embedding table). Own params = bias only.
+    embedding*: TokenEmbeddingLayer
 
 proc tiedLmHead*(emb: TokenEmbeddingLayer, name = "lmHead"): TiedLmHeadLayer =
   trCheck(emb != nil and emb.vocab > 0 and emb.d > 0, "tied head embedding")
@@ -61,7 +64,7 @@ proc tiedLmHead*(emb: TokenEmbeddingLayer, name = "lmHead"): TiedLmHeadLayer =
   result.params = @[zeros([emb.vocab])]
   result.grads = @[zeros([emb.vocab])]
 
-method forward*(l: TiedLmHeadLayer, x: Tensor): Tensor =
+proc forwardTiedLmHeadCtx(l: TiedLmHeadLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   ## y = x @ Eᵀ + b  (E is [V,D]).
   trCheck(x.shape.len in {2,3} and x.shape[^1] == l.inF, "tied head shape")
   let rows = x.numel div l.inF
@@ -75,16 +78,18 @@ method forward*(l: TiedLmHeadLayer, x: Tensor): Tensor =
       y2.basePtr[i*l.outF+j] += l.params[0].basePtr[j]
   var shape = x.shape
   shape[^1] = l.outF
-  result = y2.reshape(shape)
-  l.cacheX = if l.training: trCopy(xc) else: nil
+  let y = y2.reshape(shape)
+  let cacheX = if l.training: trCopy(xc) else: nil
+  (y, LayerCtx(TiedLmHeadCtx(cacheX: cacheX)))
 
-method backward*(l: TiedLmHeadLayer, gy: Tensor): Tensor =
-  trCheck(l.cacheX != nil, "tied head backward without training forward")
-  var expected = l.cacheX.shape
+proc backwardTiedLmHeadCtx(l: TiedLmHeadLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  let c = TiedLmHeadCtx(ctx)
+  trCheck(c.cacheX != nil, "tied head backward without training forward")
+  var expected = c.cacheX.shape
   expected[^1] = l.outF
   trCheck(gy.shape == expected, "tied head gradient shape")
-  let rows = l.cacheX.numel div l.inF
-  let x2 = l.cacheX.reshape([rows, l.inF])
+  let rows = c.cacheX.numel div l.inF
+  let x2 = c.cacheX.reshape([rows, l.inF])
   let gc = gy.contiguous
   let g2 = gc.reshape([rows, l.outF])
   let dx = zeros([rows, l.inF])
@@ -96,8 +101,21 @@ method backward*(l: TiedLmHeadLayer, gy: Tensor): Tensor =
   for i in 0..<rows:
     for j in 0..<l.outF:
       l.grads[0].basePtr[j] += g2.basePtr[i*l.outF+j]
-  result = dx.reshape(l.cacheX.shape)
-  l.cacheX = nil
+  dx.reshape(c.cacheX.shape)
+
+method forwardCtx*(l: TiedLmHeadLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardTiedLmHeadCtx(l, x)
+
+method backwardCtx*(l: TiedLmHeadLayer, ctx: LayerCtx, gy: Tensor): Tensor =
+  backwardTiedLmHeadCtx(l, ctx, gy)
+
+method forward*(l: TiedLmHeadLayer, x: Tensor): Tensor =
+  let pair = forwardTiedLmHeadCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: TiedLmHeadLayer, gy: Tensor): Tensor =
+  backwardTiedLmHeadCtx(l, takeRunCtx(l), gy)
 
 type LanguageModelLayer* = ref object of Layer
   backbone*: TokenBackbone

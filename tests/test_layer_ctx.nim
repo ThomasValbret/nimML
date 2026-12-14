@@ -189,5 +189,55 @@ block denseFusedSharedWeightsBridge:
   axpy(expectW, b.grads[0], 1.0)
   closeT(shared.params[0].grad, expectW, 1e-4'f32)
 
+block loraSharedWeightsBridge:
+  ## Same LoRA applied twice; adapter grads == sum of two equal adapters.
+  setGlobalSeed(13)
+  let shared = wrapLora(seqLinear(4, 5), rank = 2, alpha = 4.0'f32, freezeBase = true)
+  # Non-zero B so adapter path is active.
+  for i in 0..<shared.params[1].numel:
+    shared.params[1].basePtr[i] = Scalar(0.05 * float64((i mod 3) + 1))
+  setGlobalSeed(13)
+  let a = wrapLora(seqLinear(4, 5), rank = 2, alpha = 4.0'f32, freezeBase = true)
+  for i in 0..<a.params[1].numel:
+    a.params[1].basePtr[i] = shared.params[1].basePtr[i]
+  a.params[0].copyInto(shared.params[0])
+  setGlobalSeed(13)
+  let b = wrapLora(seqLinear(4, 5), rank = 2, alpha = 4.0'f32, freezeBase = true)
+  for i in 0..<b.params[1].numel:
+    b.params[1].basePtr[i] = shared.params[1].basePtr[i]
+  b.params[0].copyInto(shared.params[0])
+  # Align frozen bases too.
+  shared.base.params[0].copyInto(a.base.params[0])
+  shared.base.params[1].copyInto(a.base.params[1])
+  b.base.params[0].copyInto(a.base.params[0])
+  b.base.params[1].copyInto(a.base.params[1])
+  var x1 = empty([2, 4])
+  var x2 = empty([2, 4])
+  fillSin(x1, 0.14'f32)
+  fillSin(x2, 0.24'f32)
+  let gy = ones([2, 5])
+  bindAutograd(shared)
+  zeroLayerGrads(shared)
+  zeroLayerGrads(shared.base)
+  let y1 = applyLayer(shared, x1)
+  let y2 = applyLayer(shared, x2)
+  backward(y1 + y2, gy)
+  zeroLayerGrads(a)
+  zeroLayerGrads(a.base)
+  zeroLayerGrads(b)
+  zeroLayerGrads(b.base)
+  discard forward(a, x1)
+  discard backward(a, gy)
+  discard forward(b, x2)
+  discard backward(b, gy)
+  var expectA = empty(a.grads[0].shape)
+  expectA.copyInto(a.grads[0])
+  axpy(expectA, b.grads[0], 1.0)
+  closeT(shared.params[0].grad, expectA, 1e-4'f32)
+  var expectB = empty(a.grads[1].shape)
+  expectB.copyInto(a.grads[1])
+  axpy(expectB, b.grads[1], 1.0)
+  closeT(shared.params[1].grad, expectB, 1e-4'f32)
+
 shutdownPool()
 echo "layer ctx OK"

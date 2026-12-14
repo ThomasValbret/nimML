@@ -10,18 +10,21 @@ import ./sequence_common
 import ./sequence_linear
 import ../architectures/transformer/models
 
-type QLoraLinearLayer* = ref object of Layer
-  inF*, outF*: int
-  rank*: int
-  bits*: int                 ## 4 ou 8
-  blockSize*: int            ## éléments par échelle (défaut 64)
-  alpha*: Scalar
-  scale*: Scalar             ## α/r
-  codes: seq[uint8]          ## poids quantifiés (layout [in, out] aplati)
-  scales: seq[Scalar]        ## une échelle par bloc
-  bias: Tensor
-  savedX: Tensor
-  savedDown: Tensor
+type
+  QLoraCtx* = ref object of LayerCtx
+    savedX*: Tensor
+    savedDown*: Tensor
+
+  QLoraLinearLayer* = ref object of Layer
+    inF*, outF*: int
+    rank*: int
+    bits*: int                 ## 4 ou 8
+    blockSize*: int            ## éléments par échelle (défaut 64)
+    alpha*: Scalar
+    scale*: Scalar             ## α/r
+    codes: seq[uint8]          ## poids quantifiés (layout [in, out] aplati)
+    scales: seq[Scalar]        ## une échelle par bloc
+    bias: Tensor
 
 proc qloraStorageBytes*(l: QLoraLinearLayer): int =
   ## Octets persistants : codes + scales + biais + adaptateurs F32.
@@ -139,7 +142,7 @@ proc attachQLoraHead*(m: LanguageModelLayer; rank: int; bits = 4;
   m.loraHead = result
   attach(m, result)
 
-method forward*(l: QLoraLinearLayer; x: Tensor): Tensor =
+proc forwardQLoraCtx(l: QLoraLinearLayer; x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   trCheck(x.shape.len in {2, 3} and x.shape[^1] == l.inF, "forme QLoRA")
   let rows = x.numel div l.inF
   let xc = x.contiguous
@@ -157,28 +160,28 @@ method forward*(l: QLoraLinearLayer; x: Tensor): Tensor =
     baseY2.basePtr[i] = baseY2.basePtr[i] + delta2.basePtr[i]
   var shape = x.shape
   shape[^1] = l.outF
-  result = baseY2.reshape(shape)
+  let y = baseY2.reshape(shape)
+  var c = QLoraCtx()
   if l.training:
-    l.savedX = trCopy(xc)
-    l.savedDown = down
-  else:
-    l.savedX = nil
-    l.savedDown = nil
+    c.savedX = trCopy(xc)
+    c.savedDown = down
+  (y, LayerCtx(c))
 
-method backward*(l: QLoraLinearLayer; gy: Tensor): Tensor =
+proc backwardQLoraCtx(l: QLoraLinearLayer; ctx: LayerCtx; gy: Tensor): Tensor =
   ## Gradients adaptateurs uniquement ; pas de grad sur codes/scales/biais base.
-  trCheck(l.savedX != nil and l.savedDown != nil, "QLoRA backward sans forward")
-  var expected = l.savedX.shape
+  let c = QLoraCtx(ctx)
+  trCheck(c.savedX != nil and c.savedDown != nil, "QLoRA backward sans forward")
+  var expected = c.savedX.shape
   expected[^1] = l.outF
   trCheck(gy.shape == expected, "gradient QLoRA")
-  let rows = l.savedX.numel div l.inF
-  let x2 = l.savedX.reshape([rows, l.inF])
+  let rows = c.savedX.numel div l.inF
+  let x2 = c.savedX.reshape([rows, l.inF])
   let g2 = gy.contiguous.reshape([rows, l.outF])
   var gScaled = empty([rows, l.outF])
   for i in 0..<g2.numel: gScaled.basePtr[i] = g2.basePtr[i] * l.scale
   let gDown = zeros([rows, l.rank])
   matmulBA(gDown, gScaled, l.params[1])
-  let downT = l.savedDown.transpose.contiguous
+  let downT = c.savedDown.transpose.contiguous
   matmulAccum(l.grads[1], downT, gScaled)
   let xT = x2.transpose.contiguous
   matmulAccum(l.grads[0], xT, gDown)
@@ -193,30 +196,42 @@ method backward*(l: QLoraLinearLayer; gy: Tensor): Tensor =
   var i0 = 0
   while i0 < l.inF:
     let ib = min(rowTile, l.inF - i0)
-    for c in 0..<ib:
+    for col in 0..<ib:
       for o in 0..<l.outF:
-        let pos = (i0 + c) * l.outF + o
-        wT.basePtr[o * rowTile + c] = dequantCode(l, pos)
+        let pos = (i0 + col) * l.outF + o
+        wT.basePtr[o * rowTile + col] = dequantCode(l, pos)
     if ib == rowTile:
       ## gTile = gy @ wT
       matmul(gTile, g2, wT)
       for r in 0..<rows:
-        for c in 0..<ib:
-          dxBase.basePtr[r * l.inF + i0 + c] = gTile.basePtr[r * rowTile + c]
+        for col in 0..<ib:
+          dxBase.basePtr[r * l.inF + i0 + col] = gTile.basePtr[r * rowTile + col]
     else:
       for r in 0..<rows:
-        for c in 0..<ib:
+        for col in 0..<ib:
           var s = 0.0
           for o in 0..<l.outF:
             s += float64(g2.basePtr[r * l.outF + o]) *
-                 float64(wT.basePtr[o * rowTile + c])
-          dxBase.basePtr[r * l.inF + i0 + c] = Scalar(s)
+                 float64(wT.basePtr[o * rowTile + col])
+          dxBase.basePtr[r * l.inF + i0 + col] = Scalar(s)
     i0 += ib
   for i in 0..<dxBase.numel:
     dxBase.basePtr[i] = dxBase.basePtr[i] + dxLora.basePtr[i]
-  result = dxBase.reshape(l.savedX.shape)
-  l.savedX = nil
-  l.savedDown = nil
+  dxBase.reshape(c.savedX.shape)
+
+method forwardCtx*(l: QLoraLinearLayer; x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
+  forwardQLoraCtx(l, x)
+
+method backwardCtx*(l: QLoraLinearLayer; ctx: LayerCtx; gy: Tensor): Tensor =
+  backwardQLoraCtx(l, ctx, gy)
+
+method forward*(l: QLoraLinearLayer; x: Tensor): Tensor =
+  let pair = forwardQLoraCtx(l, x)
+  stashRunCtx(l, pair.ctx)
+  pair.y
+
+method backward*(l: QLoraLinearLayer; gy: Tensor): Tensor =
+  backwardQLoraCtx(l, takeRunCtx(l), gy)
 
 proc qloraStateDict*(l: QLoraLinearLayer): Table[string, Tensor] =
   result = initTable[string, Tensor]()
