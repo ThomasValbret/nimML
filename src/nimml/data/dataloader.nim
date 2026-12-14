@@ -26,8 +26,10 @@ type
     xb2*, yb2*: Tensor
     indices*: seq[int]
     epoch*: int
+    ## Index de batch pour reprise mid-epoch (checkpoints v2).
+    cursor*: int
     prefetchDepth*: int
-    fillSlot: int ## alterne xb/xb2 pour fillBatch
+    fillSlot*: int ## alterne xb/xb2 pour fillBatch
     # État prefetch (initialisé seulement si prefetchDepth > 0).
     pfLock: Lock
     pfCanPush, pfCanPop: Cond
@@ -232,6 +234,7 @@ proc prepareEpoch*(dl: DataLoader) =
     shuffle(dl.rng, dl.indices)
   inc dl.epoch
   dl.pfConsume = 0
+  dl.cursor = 0
   if dl.prefetchDepth > 0:
     startPrefetch(dl)
 
