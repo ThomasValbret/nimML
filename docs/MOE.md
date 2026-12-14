@@ -69,8 +69,17 @@ correct.
 
 ## Transformer block
 
-A later lot wires `ff: Layer` polymorphism on `TransformerBlock` (dense FFN
-default, MoE optional) without breaking existing checkpoints or benches.
+`TransformerBlockLayer.ff` is a polymorphic `Layer` (dense `FeedForwardLayer`
+by default). Opt into MoE without changing dense checkpoints:
+
+```nim
+var cfg = transformerConfig(64, 4, 128)
+enableMoe(cfg, nExperts = 4, topK = 2)
+let block = transformerBlock(cfg)
+```
+
+Helpers: `denseFfn(block)`, `asMoeFfn(block)`, `requireDenseFfn(block)`
+(HF map / quant / compact stay dense-only and raise on MoE).
 
 ## Tests
 

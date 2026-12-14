@@ -214,7 +214,7 @@ proc quantizeReversible*(m: LanguageModelLayer, bits = 8) =
   m.training = false
   for b in m.backbone.blocks:
     quantizeAttentionReversible(b.attn, bits)
-    quantizeFeedForwardReversible(b.ff, bits)
+    quantizeFeedForwardReversible(requireDenseFfn(b), bits)
   m.headQuant = quantizedLinear(m.head, bits)
 
 proc dequantizeRestore*(m: LanguageModelLayer) =
@@ -223,7 +223,7 @@ proc dequantizeRestore*(m: LanguageModelLayer) =
           "compact inference model: training/backward unavailable")
   for b in m.backbone.blocks:
     dequantizeAttentionRestore(b.attn)
-    dequantizeFeedForwardRestore(b.ff)
+    dequantizeFeedForwardRestore(requireDenseFfn(b))
   m.headQuant = nil
 
 ## Alias historiques (compat) — préférer `quantizeReversible` / `dequantizeRestore`.
@@ -248,7 +248,9 @@ proc disableLanguageModelQuant*(m: LanguageModelLayer) {.inline.} =
 proc languageModelUsesQuant*(m: LanguageModelLayer): bool =
   if m.headQuant != nil: return true
   for b in m.backbone.blocks:
-    if attentionUsesQuant(b.attn) or feedForwardUsesQuant(b.ff): return true
+    let ff = denseFfn(b)
+    if attentionUsesQuant(b.attn) or (ff != nil and feedForwardUsesQuant(ff)):
+      return true
   false
 
 proc seqLinearStorageBytes*(l: SeqLinearLayer): int =
@@ -269,8 +271,9 @@ proc languageModelFloatLinearStorageBytes*(m: LanguageModelLayer): int =
     let a = b.attn
     result += seqLinearStorageBytes(a.qProj) + seqLinearStorageBytes(a.kProj) +
               seqLinearStorageBytes(a.vProj) + seqLinearStorageBytes(a.oProj)
-    result += seqLinearStorageBytes(b.ff.up) + seqLinearStorageBytes(b.ff.down)
-    if b.ff.gate != nil: result += seqLinearStorageBytes(b.ff.gate)
+    let ff = requireDenseFfn(b)
+    result += seqLinearStorageBytes(ff.up) + seqLinearStorageBytes(ff.down)
+    if ff.gate != nil: result += seqLinearStorageBytes(ff.gate)
 
 proc languageModelFloatLinearGradStorageBytes*(m: LanguageModelLayer): int =
   ## Gradients F32 des mêmes projections (0 après freeze compact).
@@ -279,8 +282,9 @@ proc languageModelFloatLinearGradStorageBytes*(m: LanguageModelLayer): int =
     let a = b.attn
     result += seqLinearGradStorageBytes(a.qProj) + seqLinearGradStorageBytes(a.kProj) +
               seqLinearGradStorageBytes(a.vProj) + seqLinearGradStorageBytes(a.oProj)
-    result += seqLinearGradStorageBytes(b.ff.up) + seqLinearGradStorageBytes(b.ff.down)
-    if b.ff.gate != nil: result += seqLinearGradStorageBytes(b.ff.gate)
+    let ff = requireDenseFfn(b)
+    result += seqLinearGradStorageBytes(ff.up) + seqLinearGradStorageBytes(ff.down)
+    if ff.gate != nil: result += seqLinearGradStorageBytes(ff.gate)
 
 proc languageModelQuantStorageBytes*(m: LanguageModelLayer): int =
   ## Storage of active QuantLinear overlays only (0 if quant disabled).
@@ -290,8 +294,10 @@ proc languageModelQuantStorageBytes*(m: LanguageModelLayer): int =
     let a = b.attn
     for q in [a.qQuant, a.kQuant, a.vQuant, a.oQuant]:
       if q != nil: result += quantizedStorageBytes(asQuantLinear(q))
-    for q in [b.ff.upQuant, b.ff.gateQuant, b.ff.downQuant]:
-      if q != nil: result += quantizedStorageBytes(asQuantLinear(q))
+    let ff = denseFfn(b)
+    if ff != nil:
+      for q in [ff.upQuant, ff.gateQuant, ff.downQuant]:
+        if q != nil: result += quantizedStorageBytes(asQuantLinear(q))
 
 proc languageModelProjectionStorageBytes*(m: LanguageModelLayer): int =
   ## Total projections actives : F32 restants + overlays quantifiés.
@@ -390,7 +396,7 @@ proc sealLanguageModelCompact*(m: LanguageModelLayer; opt: Optimizer = nil) =
     return
   for b in m.backbone.blocks:
     freezeAttentionForInference(b.attn, 8)
-    freezeFeedForwardForInference(b.ff, 8)
+    freezeFeedForwardForInference(requireDenseFfn(b), 8)
     rebuildBlockParams(b)
   if m.headQuant == nil:
     raise newException(ValueError, "sealLanguageModelCompact: missing headQuant")

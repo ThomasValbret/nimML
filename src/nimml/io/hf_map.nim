@@ -3,7 +3,7 @@
 import std/tables
 import ../core/[alloc, tensor]
 import ../nn/layer
-import ../nn/architectures/transformer/models
+import ../nn/architectures/transformer/[models, blocks]
 import ../nn/layers/sequence_common
 
 type
@@ -45,10 +45,11 @@ proc languageModelNamedWeightViews*(m: LanguageModelLayer): Table[string, Tensor
     putParamViews(result, p & ".attn.o", blk.attn.oProj)
     putParamViews(result, p & ".norm1", blk.norm1)
     putParamViews(result, p & ".norm2", blk.norm2)
-    putParamViews(result, p & ".ff.up", blk.ff.up)
-    putParamViews(result, p & ".ff.down", blk.ff.down)
-    if blk.ff.gate != nil:
-      putParamViews(result, p & ".ff.gate", blk.ff.gate)
+    let ff = requireDenseFfn(blk)
+    putParamViews(result, p & ".ff.up", ff.up)
+    putParamViews(result, p & ".ff.down", ff.down)
+    if ff.gate != nil:
+      putParamViews(result, p & ".ff.gate", ff.gate)
   putParamViews(result, "model.norm", bb.norm)
   if m.tiedEmbeddings:
     trCheck(m.head of TiedLmHeadLayer and m.head.params.len == 1,
