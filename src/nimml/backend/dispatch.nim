@@ -1,6 +1,8 @@
 ## Dispatch ISA : scalaire → NEON (ARM) / AVX2 → AVX-512 (x86).
 ## Contrat public stable : `dispatch*PS` / `dispatchMicro8x8`.
 ## API additive : `isaNeon`, `isaSve`, `hardwareNeon`, `hardwareSve`, `hardwareDotProd`.
+## Init thread-safe : DCL + Atomic (moAcquire/moRelease) ; chemin chaud = 1 load.
+import std/[atomics, locks]
 import ../core/alloc
 import ./cpu_features
 import ./scalar/kernels
@@ -15,35 +17,55 @@ export cpu_features
 type P = ptr UncheckedArray[Scalar]
 
 var
-  gActiveIsa*: CpuIsa = isaScalar
-  gDispatchReady: bool
+  gActiveIsaStorage: Atomic[cint]
+  gDispatchReady: Atomic[bool]
+  gDispatchLock: Lock
+
+initLock(gDispatchLock)
+gActiveIsaStorage.store(cint(ord(isaScalar)), moRelaxed)
+gDispatchReady.store(false, moRelaxed)
+
+proc publishIsa(isa: CpuIsa) {.inline.} =
+  gActiveIsaStorage.store(cint(ord(isa)), moRelaxed)
+  gDispatchReady.store(true, moRelease)
 
 proc ensureDispatch*() =
-  if gDispatchReady: return
-  gActiveIsa = detectCpuIsa()
-  gDispatchReady = true
+  ## Première publication sous verrou ; ensuite 1× load acquire (pas de lock).
+  if gDispatchReady.load(moAcquire): return
+  acquire(gDispatchLock)
+  try:
+    if not gDispatchReady.load(moRelaxed):
+      publishIsa(detectCpuIsa())
+  finally:
+    release(gDispatchLock)
 
 proc activeIsa*: CpuIsa =
   ensureDispatch()
-  gActiveIsa
+  CpuIsa(gActiveIsaStorage.load(moRelaxed))
 
-proc forceIsaForTests*(isa: CpuIsa) =
-  ## Tests : force le chemin (ISA ignorée si matériel incapable).
+proc resolveForcedIsa(isa: CpuIsa): CpuIsa =
   case isa
   of isaAvx512Fma:
-    if hardwareAvx512Fma(): gActiveIsa = isaAvx512Fma
-    elif hardwareAvx2Fma(): gActiveIsa = isaAvx2Fma
-    else: gActiveIsa = isaScalar
+    if hardwareAvx512Fma(): isaAvx512Fma
+    elif hardwareAvx2Fma(): isaAvx2Fma
+    else: isaScalar
   of isaAvx2Fma:
-    if hardwareAvx2Fma(): gActiveIsa = isaAvx2Fma
-    else: gActiveIsa = isaScalar
+    if hardwareAvx2Fma(): isaAvx2Fma
+    else: isaScalar
   of isaNeon, isaSve:
     ## Noyaux runtime = NEON ; isaSve est diagnostique pour l'instant.
-    if hardwareNeon(): gActiveIsa = isaNeon
-    else: gActiveIsa = isaScalar
+    if hardwareNeon(): isaNeon
+    else: isaScalar
   of isaScalar:
-    gActiveIsa = isaScalar
-  gDispatchReady = true
+    isaScalar
+
+proc forceIsaForTests*(isa: CpuIsa) =
+  ## Tests : force le chemin (ISA ignorée si matériel incapable). Thread-safe.
+  acquire(gDispatchLock)
+  try:
+    publishIsa(resolveForcedIsa(isa))
+  finally:
+    release(gDispatchLock)
 
 template useAvx512(): bool =
   when defined(amd64) or defined(i386):
