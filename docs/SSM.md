@@ -2,17 +2,19 @@
 
 CPU-first S4D / selective SSM family under `nn/architectures/ssm/`.
 
-## Status (lot S1)
+## Status (lots S1–S2)
 
 Shipped:
 
-- `SsmConfig` / `SsmScanKind`
+- `SsmConfig` / `SsmScanKind` / `resolveScanKind`
 - ZOH discretization (Mamba approx + exact diagonal) on S4D-Real `A = -exp(A_log)`
 - Sequential scan forward / backward + single-token `ssmScanStep`
-- `packBuX` helper
+- Parallel associative prefix-scan (`ssmScanParallel`, Hillis–Steele) with
+  forward parity vs sequential (`maxAbsDiff < 1e-5`); backward reuses sequential
+  on stored `hSeq`
+- Selective helpers: `softplusDelta`, `initALog`, `packBuX`
 
-Next lots: parallel associative scan, selective projections, `SsmBlock` Layer,
-language model, benches vs attention.
+Next lots: `SsmBlock` Layer + causal conv, language model, benches vs attention.
 
 ## Layouts
 

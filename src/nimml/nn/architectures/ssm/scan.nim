@@ -181,6 +181,104 @@ proc ssmScanSequentialBwd*(
         for n in 0..<N:
           pGH0[off0 + n] += gh[n]
 
+proc ssmScanParallel*(
+    y: Tensor;
+    aBar, buX, c: Tensor;
+    dSkip, x: Tensor;
+    h0: Tensor;
+    hSeq: Tensor) =
+  ## Forward via prefix-scan associatif (Hillis–Steele) par canal (b,d).
+  ## Opérateur : (a1,b1) ⊕ (a2,b2) = (a2⊙a1, a2⊙b1 + b2).
+  ## Produit les mêmes `y` / `hSeq` que `ssmScanSequential` (parité F32).
+  ## Le backward réutilise `ssmScanSequentialBwd` sur `hSeq`.
+  doAssert aBar.shape.len == 4
+  let B = aBar.shape[0]
+  let T = aBar.shape[1]
+  let D = aBar.shape[2]
+  let N = aBar.shape[3]
+  doAssert buX.shape == aBar.shape and hSeq.shape == aBar.shape
+  doAssert c.shape == @[B, T, N]
+  doAssert y.shape == @[B, T, D]
+  let useSkip = dSkip != nil
+  if useSkip:
+    doAssert dSkip.shape == @[D] and x != nil and x.shape == @[B, T, D]
+    doAssert dSkip.isContiguous and x.isContiguous
+  if h0 != nil:
+    doAssert h0.shape == @[B, D, N] and h0.isContiguous
+  doAssert aBar.isContiguous and buX.isContiguous and c.isContiguous
+  doAssert y.isContiguous and hSeq.isContiguous
+
+  let pA = aBar.basePtr
+  let pBu = buX.basePtr
+  let pC = c.basePtr
+  let pY = y.basePtr
+  let pH = hSeq.basePtr
+  let pD = if useSkip: dSkip.basePtr else: nil
+  let pX = if useSkip: x.basePtr else: nil
+  let pH0 = if h0 != nil: h0.basePtr else: nil
+
+  # Double buffers [T, N] — une alloc hors boucle temps / canaux.
+  var bufA0 = newSeq[Scalar](T * N)
+  var bufB0 = newSeq[Scalar](T * N)
+  var bufA1 = newSeq[Scalar](T * N)
+  var bufB1 = newSeq[Scalar](T * N)
+  var h0v = newSeq[Scalar](N)
+
+  for bi in 0..<B:
+    for d in 0..<D:
+      if pH0 != nil:
+        let off0 = (bi * D + d) * N
+        for n in 0..<N: h0v[n] = pH0[off0 + n]
+      else:
+        for n in 0..<N: h0v[n] = Scalar(0)
+
+      # Charge les paires (ABar, BuX) du canal
+      for t in 0..<T:
+        let base = ((bi * T + t) * D + d) * N
+        let toff = t * N
+        for n in 0..<N:
+          bufA0[toff + n] = pA[base + n]
+          bufB0[toff + n] = pBu[base + n]
+
+      var srcA = cast[ptr UncheckedArray[Scalar]](addr bufA0[0])
+      var srcB = cast[ptr UncheckedArray[Scalar]](addr bufB0[0])
+      var dstA = cast[ptr UncheckedArray[Scalar]](addr bufA1[0])
+      var dstB = cast[ptr UncheckedArray[Scalar]](addr bufB1[0])
+      var offset = 1
+      while offset < T:
+        for t in 0..<T:
+          let toff = t * N
+          if t >= offset:
+            let loff = (t - offset) * N
+            for n in 0..<N:
+              let a2 = srcA[toff + n]
+              let a1 = srcA[loff + n]
+              let b1 = srcB[loff + n]
+              let b2 = srcB[toff + n]
+              dstA[toff + n] = a2 * a1
+              dstB[toff + n] = a2 * b1 + b2
+          else:
+            for n in 0..<N:
+              dstA[toff + n] = srcA[toff + n]
+              dstB[toff + n] = srcB[toff + n]
+        swap srcA, dstA
+        swap srcB, dstB
+        offset = offset shl 1
+
+      # h_t = A*_t ⊙ h0 + B*_t ; y_t = ⟨C,h⟩ + D x
+      for t in 0..<T:
+        let base = ((bi * T + t) * D + d) * N
+        let toff = t * N
+        let cBase = (bi * T + t) * N
+        var acc = Scalar(0)
+        for n in 0..<N:
+          let hv = srcA[toff + n] * h0v[n] + srcB[toff + n]
+          pH[base + n] = hv
+          acc += pC[cBase + n] * hv
+        if useSkip:
+          acc += pD[d] * pX[(bi * T + t) * D + d]
+        pY[(bi * T + t) * D + d] = acc
+
 proc ssmScanStep*(
     y: Tensor;
     h: Tensor;
