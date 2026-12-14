@@ -175,7 +175,8 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
         if p != nil and p.requiresGrad:
           addGrad(p, contrib[i])
           # If Layer.grads aliases param.grad (Parameter), addGrad already
-          # accumulated into the durable buffer.
+          # accumulated into the durable buffer. Alias via sameBuffer+offset
+          # (public API; Tensor.buf is private since #47).
           if p.grad != nil and prevGrads[i] != nil and
              (p.grad == prevGrads[i] or
               (sameBuffer(p.grad, prevGrads[i]) and
