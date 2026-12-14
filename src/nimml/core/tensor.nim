@@ -7,15 +7,17 @@ import ./alloc
 type
   TensorError* = object of ValueError
   Tensor* = ref object
-    buf*: Buffer
-    shape*: seq[int]
-    strides*: seq[int]
-    offset*: int
+    ## Champs non exportés : accès lecture via getters ; écriture Autograd
+    ## via `attachOp` / setters ; géométrie brute via `tensor_unsafe`.
+    buf: Buffer
+    shape: seq[int]
+    strides: seq[int]
+    offset: int
     # ---- autograd (nil/false when not tracing) ----
-    requiresGrad*: bool
-    grad*: Tensor
-    parents*: seq[Tensor]
-    backwardFn*: proc(g: Tensor) {.gcsafe, closure.}
+    requiresGrad: bool
+    grad: Tensor
+    parents: seq[Tensor]
+    backwardFn: proc(g: Tensor) {.gcsafe, closure.}
 
   ViewOpKind* = enum
     voReshape
@@ -34,6 +36,29 @@ type
 
 ## Enregistré par `autograd` au chargement du module (évite le cycle d'import).
 var trackViewImpl*: TrackViewFn
+
+# ---- Accesseurs publics (lecture) / setters Autograd ----
+
+proc shape*(t: Tensor): lent seq[int] {.inline.} = t.shape
+proc strides*(t: Tensor): lent seq[int] {.inline.} = t.strides
+proc offset*(t: Tensor): int {.inline.} = t.offset
+proc requiresGrad*(t: Tensor): bool {.inline.} = t.requiresGrad
+proc `requiresGrad=`*(t: Tensor; v: bool) {.inline.} = t.requiresGrad = v
+proc grad*(t: Tensor): Tensor {.inline.} = t.grad
+proc `grad=`*(t: Tensor; g: Tensor) {.inline.} = t.grad = g
+proc parents*(t: Tensor): lent seq[Tensor] {.inline.} = t.parents
+proc backwardFn*(t: Tensor): proc(g: Tensor) {.gcsafe, closure.} {.inline.} =
+  t.backwardFn
+
+proc attachOp*(d: Tensor; parents: seq[Tensor];
+              bwd: proc(g: Tensor) {.gcsafe, closure.}) {.inline.} =
+  ## Écriture centralisée parents/backwardFn/requiresGrad (ex-makeOp).
+  d.parents = parents
+  d.backwardFn = bwd
+  d.requiresGrad = true
+
+proc sameBuffer*(a, b: Tensor): bool {.inline.} =
+  a != nil and b != nil and a.buf != nil and a.buf == b.buf
 
 proc computeStrides*(shape: openArray[int]): seq[int] =
   result = newSeq[int](shape.len)
@@ -117,6 +142,14 @@ proc basePtr*(t: Tensor): ptr UncheckedArray[Scalar] {.inline.} =
 
 proc offsetPtr*(p: ptr UncheckedArray[Scalar], i: int): ptr UncheckedArray[Scalar] {.inline.} =
   cast[ptr UncheckedArray[Scalar]](cast[uint](p) + uint(i * sizeof(Scalar)))
+
+proc unsafeBuf*(t: Tensor): Buffer {.inline.} = t.buf
+proc unsafeData*(t: Tensor): ptr UncheckedArray[Scalar] {.inline.} =
+  if t.buf.isNil: nil else: t.buf.data
+proc unsafeOffset*(t: Tensor): int {.inline.} = t.offset
+proc unsafeStrides*(t: Tensor): seq[int] {.inline.} = t.strides
+proc unsafeShape*(t: Tensor): seq[int] {.inline.} = t.shape
+proc unsafeBasePtr*(t: Tensor): ptr UncheckedArray[Scalar] {.inline.} = t.basePtr
 
 proc newTensor*(shape: openArray[int], alignment: int = DefaultAlign,
                zeroed: bool = true): Tensor =

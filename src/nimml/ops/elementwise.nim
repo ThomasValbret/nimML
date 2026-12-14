@@ -8,7 +8,7 @@ proc addInto*(d, a, b: Tensor) =
     raise newException(ValueError, "formes incompatibles")
   if not (d.isContiguous and a.isContiguous and b.isContiguous):
     raise newException(ValueError, "kernel Into: tenseurs contigus requis")
-  if (d.buf == a.buf and d.offset != a.offset) or (d.buf == b.buf and d.offset != b.offset):
+  if (sameBuffer(d, a) and d.offset != a.offset) or (sameBuffer(d, b) and d.offset != b.offset):
     raise newException(ValueError, "recouvrement partiel interdit")
   let n = a.numel
   let pa = a.basePtr; let pb = b.basePtr; let pd = d.basePtr
@@ -20,7 +20,7 @@ proc subInto*(d, a, b: Tensor) =
     raise newException(ValueError, "formes incompatibles")
   if not (d.isContiguous and a.isContiguous and b.isContiguous):
     raise newException(ValueError, "kernel Into: tenseurs contigus requis")
-  if (d.buf == a.buf and d.offset != a.offset) or (d.buf == b.buf and d.offset != b.offset):
+  if (sameBuffer(d, a) and d.offset != a.offset) or (sameBuffer(d, b) and d.offset != b.offset):
     raise newException(ValueError, "recouvrement partiel interdit")
   let n = a.numel
   let pa = a.basePtr; let pb = b.basePtr; let pd = d.basePtr
@@ -32,7 +32,7 @@ proc mulInto*(d, a, b: Tensor) =
     raise newException(ValueError, "formes incompatibles")
   if not (d.isContiguous and a.isContiguous and b.isContiguous):
     raise newException(ValueError, "kernel Into: tenseurs contigus requis")
-  if (d.buf == a.buf and d.offset != a.offset) or (d.buf == b.buf and d.offset != b.offset):
+  if (sameBuffer(d, a) and d.offset != a.offset) or (sameBuffer(d, b) and d.offset != b.offset):
     raise newException(ValueError, "recouvrement partiel interdit")
   let n = a.numel
   let pa = a.basePtr; let pb = b.basePtr; let pd = d.basePtr
@@ -43,7 +43,7 @@ proc scaleInto*(d, a: Tensor, s: Scalar) =
   ## d = a * s
   if d.shape != a.shape or not (d.isContiguous and a.isContiguous):
     raise newException(ValueError, "scaleInto: formes identiques et contiguites requises")
-  if d.buf == a.buf and d.offset != a.offset:
+  if sameBuffer(d, a) and d.offset != a.offset:
     raise newException(ValueError, "recouvrement partiel")
   let n = a.numel
   let pa = a.basePtr; let pd = d.basePtr
@@ -59,7 +59,7 @@ proc scale*(d, a: Tensor, s: Scalar) {.inline.} = scaleInto(d, a, s)
 proc axpy*(y, x: Tensor, a: Scalar) =
   if y.shape != x.shape or not (y.isContiguous and x.isContiguous):
     raise newException(ValueError, "axpy: formes identiques et contiguites requises")
-  if y.buf == x.buf and y.offset != x.offset:
+  if sameBuffer(y, x) and y.offset != x.offset:
     raise newException(ValueError, "recouvrement partiel")
   let n = y.numel
   let py = y.basePtr; let px = x.basePtr

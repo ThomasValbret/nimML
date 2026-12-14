@@ -49,7 +49,7 @@ block weight_tying:
   doAssert lm.head.params.len == 1 # bias only
   var seen: seq[pointer]
   for p in lm.params:
-    let addrP = cast[pointer](p.buf)
+    let addrP = cast[pointer](unsafeBuf(p))
     for s in seen: doAssert s != addrP, "tied weight listed twice"
     seen.add(addrP)
   lm.training = true
