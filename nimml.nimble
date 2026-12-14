@@ -36,6 +36,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_lm_inference tests/test_lm_inference.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_lm_extensions tests/test_lm_extensions.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_api_train tests/test_api_train.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_checkpoint_v2 tests/test_checkpoint_v2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_lm_fit tests/test_lm_fit.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_metrics_f1 tests/test_metrics_f1.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_rope tests/test_rope.nim"
@@ -84,6 +85,7 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_lm_inference tests/test_lm_inference.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_lm_extensions tests/test_lm_extensions.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_api_train tests/test_api_train.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_checkpoint_v2 tests/test_checkpoint_v2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_lm_fit tests/test_lm_fit.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_metrics_f1 tests/test_metrics_f1.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_rope tests/test_rope.nim"
@@ -125,6 +127,8 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_train_fused_asan tests/test_train_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_checkpoint_v2_asan tests/test_checkpoint_v2.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_isa_dispatch_asan tests/test_isa_dispatch.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_dispatch_race_asan tests/test_dispatch_race.nim"
@@ -155,6 +159,8 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_cnn_arch_bounds tests/test_cnn_arch.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_train_fused_bounds tests/test_train_fused.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_checkpoint_v2_bounds tests/test_checkpoint_v2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_isa_dispatch_bounds tests/test_isa_dispatch.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
