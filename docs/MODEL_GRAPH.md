@@ -1,12 +1,12 @@
 # Functional model graph
 
 Compose networks beyond a linear `Sequential` chain: a validated DAG of
-named nodes with ports. **G1** covers `input` → `node(layer)` → `output`,
-mono-tensor `Model.forward` / `Model.backward`, and construction checks
-(cycles, missing ports, duplicate names, reachability).
+named nodes with ports. **G1–G2** cover `input` → `node(layer)` /
+`add` / `mul` / `concat` → `output`, mono-tensor `Model.forward` /
+`Model.backward`, and construction checks (cycles, missing ports,
+duplicate names, reachability, merge arity).
 
-Merge ops (`add` / `mul` / `concat`), multi-input tables, and checkpoint
-descriptors land in follow-up lots.
+Multi-input tables and checkpoint descriptors land in follow-up lots.
 
 ## Quick start
 
@@ -29,6 +29,16 @@ let pred = forward(m, xb)
 
 `build` validates and seals the builder. The resulting `Model` keeps
 `layers` as the **unique** layer objects (shared instances appear once).
+
+Residual-style skip:
+
+```nim
+let h = g.node(d1, x, name = "trunk")
+let y = g.add(h, x, name = "res")   # same shape as x
+discard g.output(y)
+```
+
+`concat(g, [a, b], axis = 1)` joins along an axis; non-concat dims must match.
 
 ## Sequential compatibility
 

@@ -1,8 +1,8 @@
 ## Functional model graph (DAG): builder, validation, topo forward/backward.
 ## Sequential stays the default Model path; attach a CompiledGraph for free composition.
-## G1: input / layer / output only (merge ops in a later lot).
+## G2: input / layer / add / mul / concat / output.
 import std/[tables, strutils]
-import ../core/tensor
+import ../core/[tensor, autograd]
 import ../ops/elementwise
 import ./layer
 
@@ -15,6 +15,9 @@ type
   NodeKind* = enum
     nkInput
     nkLayer
+    nkAdd
+    nkMul
+    nkConcat
     nkOutput
 
   GraphNode* = object
@@ -25,6 +28,7 @@ type
     preds*: seq[PortRef]
     outPort*: string
     shapeHint*: seq[int] ## optional rank/shape hint (inputs)
+    axis*: int ## nkConcat
 
   GraphRun* = ref object
     ## Per-execution caches (LayerCtx) and intermediate values — never on layers.
@@ -68,13 +72,13 @@ proc registerName(g: GraphBuilder; name: string; id: int) =
 
 proc addNode(g: GraphBuilder; kind: NodeKind; name: string;
              layer: Layer; preds: seq[PortRef];
-             shapeHint: seq[int] = @[]): PortRef =
+             shapeHint: seq[int] = @[]; axis = 0): PortRef =
   ensureOpen(g)
   let id = g.nodes.len
   registerName(g, name, id)
   g.nodes.add(GraphNode(
     id: id, kind: kind, name: name, layer: layer, preds: preds,
-    outPort: "out", shapeHint: shapeHint))
+    outPort: "out", shapeHint: shapeHint, axis: axis))
   port(id, "out")
 
 proc input*(g: GraphBuilder; name = "input";
@@ -93,8 +97,28 @@ proc node*(g: GraphBuilder; layer: Layer; input: PortRef;
     else: n = "node_" & $g.nodes.len
   addNode(g, nkLayer, n, layer, @[input])
 
+proc add*(g: GraphBuilder; a, b: PortRef; name = ""): PortRef =
+  ## Elementwise add (broadcast-capable via Tensor.add).
+  let n = if name.len > 0: name else: "add_" & $g.nodes.len
+  addNode(g, nkAdd, n, nil, @[a, b])
+
+proc mul*(g: GraphBuilder; a, b: PortRef; name = ""): PortRef =
+  ## Elementwise multiply.
+  let n = if name.len > 0: name else: "mul_" & $g.nodes.len
+  addNode(g, nkMul, n, nil, @[a, b])
+
+proc concat*(g: GraphBuilder; xs: openArray[PortRef]; axis: int;
+             name = ""): PortRef =
+  ## Concatenate tensors along `axis` (≥2 inputs).
+  if xs.len < 2:
+    graphError("concat requires at least 2 inputs")
+  if axis < 0:
+    graphError("concat axis must be >= 0")
+  let n = if name.len > 0: name else: "concat_" & $g.nodes.len
+  addNode(g, nkConcat, n, nil, @xs, axis = axis)
+
 proc output*(g: GraphBuilder; x: PortRef; name = "output"): PortRef =
-  ## Declare a named output (G1: one primary output for Model.forward).
+  ## Declare a named output (mono path uses the sole / primary output).
   addNode(g, nkOutput, name, nil, @[x])
 
 proc resolvePort(g: GraphBuilder; p: PortRef; ctx: string) =
@@ -129,7 +153,6 @@ proc topoSort(nodes: seq[GraphNode]): seq[int] =
       dec indeg[v]
       if indeg[v] == 0: q.add(v)
   if result.len != n:
-    # Find a node still in the residual for a clearer message.
     var involved: seq[string]
     for i in 0..<n:
       if indeg[i] > 0: involved.add(nodes[i].name)
@@ -166,6 +189,19 @@ proc validateAndCompile(g: GraphBuilder): CompiledGraph =
         graphError("node '" & node.name & "': expected 1 input, got " &
                    $node.preds.len)
       resolvePort(g, node.preds[0], "node '" & node.name & "'")
+    of nkAdd, nkMul:
+      if node.preds.len != 2:
+        graphError("node '" & node.name & "': expected 2 inputs, got " &
+                   $node.preds.len)
+      for i, p in node.preds:
+        resolvePort(g, p, "node '" & node.name & "' input " & $i)
+    of nkConcat:
+      if node.preds.len < 2:
+        graphError("concat '" & node.name & "': need ≥2 inputs")
+      if node.axis < 0:
+        graphError("concat '" & node.name & "': invalid axis")
+      for i, p in node.preds:
+        resolvePort(g, p, "concat '" & node.name & "' input " & $i)
     of nkOutput:
       if node.preds.len != 1:
         graphError("output '" & node.name & "': expected 1 source, got " &
@@ -180,7 +216,6 @@ proc validateAndCompile(g: GraphBuilder): CompiledGraph =
 
   let order = topoSort(g.nodes)
 
-  # Reachability: every node must be reachable from some input and reach some output.
   var fromInput = newSeq[bool](g.nodes.len)
   var stack = inputs
   for i in inputs: fromInput[i] = true
@@ -253,6 +288,62 @@ proc readPred(run: GraphRun; nodes: seq[GraphNode]; p: PortRef): Tensor =
                nodes[p.node].name & "'")
   t
 
+proc accumGrad(grads: var seq[Tensor]; nodeId: int; g: Tensor) =
+  if g == nil: return
+  if grads[nodeId] == nil:
+    grads[nodeId] = g
+  else:
+    var acc = empty(g.shape)
+    addInto(acc, grads[nodeId], g)
+    grads[nodeId] = acc
+
+proc concatTensors(xs: seq[Tensor]; axis: int; nodeName: string): Tensor =
+  if xs.len == 0:
+    graphError("concat '" & nodeName & "': empty")
+  let rank = xs[0].shape.len
+  if axis >= rank:
+    graphError("concat '" & nodeName & "': axis " & $axis &
+               " out of rank " & $rank)
+  var outShape = xs[0].shape
+  var axisLen = 0
+  for i, t in xs:
+    if t.shape.len != rank:
+      graphError("concat '" & nodeName & "': rank mismatch at input " & $i)
+    for d in 0..<rank:
+      if d == axis: continue
+      if t.shape[d] != xs[0].shape[d]:
+        graphError("concat '" & nodeName &
+                   "': shape mismatch on non-concat dim " & $d)
+    axisLen += t.shape[axis]
+  outShape[axis] = axisLen
+  result = empty(outShape)
+  var offset = 0
+  for t in xs:
+    let n = t.shape[axis]
+    # Public API only (no Tensor.buf) — ready for privatized Tensor fields.
+    var view = result.slice(axis, offset, offset + n)
+    view.copyInto(t.contiguous)
+    offset += n
+
+proc concatForward(xs: seq[Tensor]; axis: int; nodeName: string;
+                   useAutograd: bool): Tensor =
+  result = concatTensors(xs, axis, nodeName)
+  if useAutograd and isGradEnabled():
+    var tracked = false
+    for t in xs:
+      if isTracked(t): tracked = true; break
+    if tracked:
+      let parents = xs
+      let ax = axis
+      makeOp(result, parents, proc(g: Tensor) {.gcsafe.} =
+        var off = 0
+        for p in parents:
+          let n = p.shape[ax]
+          let gSlice = g.slice(ax, off, off + n).contiguous
+          if p.requiresGrad:
+            addGrad(p, gSlice)
+          off += n)
+
 proc forward*(g: CompiledGraph; x: Tensor; useAutograd: bool): Tensor =
   ## Mono-I/O forward (exactly one input and one output).
   if g.inputs.len != 1 or g.outputs.len != 1:
@@ -282,6 +373,35 @@ proc forward*(g: CompiledGraph; x: Tensor; useAutograd: bool): Tensor =
         let pair = forwardCtx(node.layer, xin)
         run.values[id] = pair.y
         run.ctxs[id] = pair.ctx
+    of nkAdd:
+      let a = readPred(run, g.nodes, node.preds[0])
+      let b = readPred(run, g.nodes, node.preds[1])
+      if a.shape != b.shape:
+        graphError("add '" & node.name & "': shape mismatch " &
+                   $a.shape & " vs " & $b.shape)
+      if useAutograd:
+        run.values[id] = add(a, b)
+      else:
+        var y = empty(a.shape)
+        addInto(y, a, b)
+        run.values[id] = y
+    of nkMul:
+      let a = readPred(run, g.nodes, node.preds[0])
+      let b = readPred(run, g.nodes, node.preds[1])
+      if a.shape != b.shape:
+        graphError("mul '" & node.name & "': shape mismatch " &
+                   $a.shape & " vs " & $b.shape)
+      if useAutograd:
+        run.values[id] = mul(a, b)
+      else:
+        var y = empty(a.shape)
+        mulInto(y, a, b)
+        run.values[id] = y
+    of nkConcat:
+      var xs = newSeq[Tensor](node.preds.len)
+      for i, p in node.preds:
+        xs[i] = readPred(run, g.nodes, p)
+      run.values[id] = concatForward(xs, node.axis, node.name, useAutograd)
     of nkOutput:
       run.values[id] = readPred(run, g.nodes, node.preds[0])
 
@@ -305,14 +425,7 @@ proc backward*(g: CompiledGraph; gy: Tensor): Tensor =
     if gout == nil: continue
     case node.kind
     of nkOutput:
-      let p = node.preds[0]
-      if grads[p.node] == nil:
-        grads[p.node] = gout
-      else:
-        # Fan-in accumulation (future multi-consumer); G1 chains are single-use.
-        var acc = empty(gout.shape)
-        addInto(acc, grads[p.node], gout)
-        grads[p.node] = acc
+      accumGrad(grads, node.preds[0].node, gout)
     of nkLayer:
       if node.layer.autogradBound:
         graphError("layer '" & node.name &
@@ -321,13 +434,27 @@ proc backward*(g: CompiledGraph; gy: Tensor): Tensor =
       if ctx == nil:
         graphError("node '" & node.name & "': missing LayerCtx for backward")
       let dx = backwardCtx(node.layer, ctx, gout)
-      let p = node.preds[0]
-      if grads[p.node] == nil:
-        grads[p.node] = dx
-      else:
-        var acc = empty(dx.shape)
-        addInto(acc, grads[p.node], dx)
-        grads[p.node] = acc
+      accumGrad(grads, node.preds[0].node, dx)
+    of nkAdd:
+      accumGrad(grads, node.preds[0].node, gout)
+      accumGrad(grads, node.preds[1].node, gout)
+    of nkMul:
+      let a = readPred(run, g.nodes, node.preds[0])
+      let b = readPred(run, g.nodes, node.preds[1])
+      var ga = empty(gout.shape)
+      var gb = empty(gout.shape)
+      mulInto(ga, gout, b)
+      mulInto(gb, gout, a)
+      accumGrad(grads, node.preds[0].node, ga)
+      accumGrad(grads, node.preds[1].node, gb)
+    of nkConcat:
+      var offset = 0
+      for p in node.preds:
+        let t = readPred(run, g.nodes, p)
+        let n = t.shape[node.axis]
+        let gSlice = gout.slice(node.axis, offset, offset + n).contiguous
+        accumGrad(grads, p.node, gSlice)
+        offset += n
     of nkInput:
       discard
 
