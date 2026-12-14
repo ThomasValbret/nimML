@@ -10,6 +10,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t3 tests/test_t3.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_tensor_safety tests/test_tensor_safety.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_tensor_unsafe tests/test_tensor_unsafe.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_dtype_tensorof tests/test_dtype_tensorof.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t4 tests/test_t4.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t5 tests/test_t5.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t6 tests/test_t6.nim"

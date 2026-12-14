@@ -1,23 +1,31 @@
-## Tensor float32 — vues NumPy-like, buffers alignés.
+## `TensorOf[T]` générique ; `Tensor` = alias Float32 (API publique inchangée).
 ## Remplissage aléatoire via `data/rng` (PCG32 thread-local), pas `std/random`.
 ## Validation géométrique aux frontières publiques ; pas dans les boucles chaudes.
 import std/math
-import ./alloc
+import ./[alloc, dtype]
 
 type
   TensorError* = object of ValueError
-  Tensor* = ref object
+  TensorOf*[T] = ref object
     ## Champs non exportés : accès lecture via getters ; écriture Autograd
     ## via `attachOp` / setters ; géométrie brute via `tensor_unsafe`.
-    buf: Buffer
+    storage: Storage[T]
     shape: seq[int]
     strides: seq[int]
     offset: int
-    # ---- autograd (nil/false when not tracing) ----
+    device: Device
+    # ---- autograd (nil/false when not tracing; float only) ----
     requiresGrad: bool
-    grad: Tensor
-    parents: seq[Tensor]
-    backwardFn: proc(g: Tensor) {.gcsafe, closure.}
+    grad: TensorOf[T]
+    parents: seq[TensorOf[T]]
+    backwardFn: proc(g: TensorOf[T]) {.gcsafe, closure.}
+
+  Tensor* = TensorOf[float32]
+  TensorF32* = TensorOf[float32]
+  TensorF64* = TensorOf[float64]
+  TensorI32* = TensorOf[int32]
+  TensorI64* = TensorOf[int64]
+  TensorBool* = TensorOf[bool]
 
   ViewOpKind* = enum
     voReshape
@@ -39,26 +47,35 @@ var trackViewImpl*: TrackViewFn
 
 # ---- Accesseurs publics (lecture) / setters Autograd ----
 
-proc shape*(t: Tensor): lent seq[int] {.inline.} = t.shape
-proc strides*(t: Tensor): lent seq[int] {.inline.} = t.strides
-proc offset*(t: Tensor): int {.inline.} = t.offset
-proc requiresGrad*(t: Tensor): bool {.inline.} = t.requiresGrad
-proc `requiresGrad=`*(t: Tensor; v: bool) {.inline.} = t.requiresGrad = v
-proc grad*(t: Tensor): Tensor {.inline.} = t.grad
-proc `grad=`*(t: Tensor; g: Tensor) {.inline.} = t.grad = g
-proc parents*(t: Tensor): lent seq[Tensor] {.inline.} = t.parents
-proc backwardFn*(t: Tensor): proc(g: Tensor) {.gcsafe, closure.} {.inline.} =
+proc shape*[T](t: TensorOf[T]): lent seq[int] {.inline.} = t.shape
+proc strides*[T](t: TensorOf[T]): lent seq[int] {.inline.} = t.strides
+proc offset*[T](t: TensorOf[T]): int {.inline.} = t.offset
+proc device*[T](t: TensorOf[T]): Device {.inline.} = t.device
+proc layout*[T](t: TensorOf[T]): TensorLayout {.inline.} =
+  layoutOf(t.shape, t.strides, t.offset)
+proc requiresGrad*[T](t: TensorOf[T]): bool {.inline.} = t.requiresGrad
+proc `requiresGrad=`*[T](t: TensorOf[T]; v: bool) {.inline.} =
+  when T is SomeFloat:
+    t.requiresGrad = v
+  else:
+    if v:
+      raise newException(TensorError, "requiresGrad: type non flottant")
+    t.requiresGrad = false
+proc grad*[T](t: TensorOf[T]): TensorOf[T] {.inline.} = t.grad
+proc `grad=`*[T](t: TensorOf[T]; g: TensorOf[T]) {.inline.} = t.grad = g
+proc parents*[T](t: TensorOf[T]): lent seq[TensorOf[T]] {.inline.} = t.parents
+proc backwardFn*[T](t: TensorOf[T]): proc(g: TensorOf[T]) {.gcsafe, closure.} {.inline.} =
   t.backwardFn
 
 proc attachOp*(d: Tensor; parents: seq[Tensor];
               bwd: proc(g: Tensor) {.gcsafe, closure.}) {.inline.} =
-  ## Écriture centralisée parents/backwardFn/requiresGrad (ex-makeOp).
+  ## Écriture centralisée parents/backwardFn/requiresGrad (ex-makeOp). F32 only.
   d.parents = parents
   d.backwardFn = bwd
   d.requiresGrad = true
 
-proc sameBuffer*(a, b: Tensor): bool {.inline.} =
-  a != nil and b != nil and a.buf != nil and a.buf == b.buf
+proc sameBuffer*[T](a, b: TensorOf[T]): bool {.inline.} =
+  a != nil and b != nil and a.storage != nil and a.storage == b.storage
 
 proc computeStrides*(shape: openArray[int]): seq[int] =
   result = newSeq[int](shape.len)
@@ -77,7 +94,7 @@ proc numel*(shape: openArray[int]): int =
       raise newException(TensorError, "taille excessive")
     result *= d
 
-proc numel*(t: Tensor): int =
+proc numel*[T](t: TensorOf[T]): int =
   numel(t.shape)
 
 proc reachableIndexRange*(shape, strides: openArray[int], offset: int): tuple[minI, maxI: int] =
@@ -98,8 +115,8 @@ proc reachableIndexRange*(shape, strides: openArray[int], offset: int): tuple[mi
       minI += last * strides[i]
   (minI, maxI)
 
-proc validateGeometry*(buf: Buffer; shape, strides: openArray[int]; offset: int) =
-  ## Invariants de vue : rangs, offset, span ⊆ buffer.
+proc validateGeometry*[T](buf: Storage[T]; shape, strides: openArray[int]; offset: int) =
+  ## Invariants de vue : rangs, offset, span ⊆ storage.
   if shape.len != strides.len:
     raise newException(TensorError, "shape/strides de rangs différents")
   if offset < 0:
@@ -115,15 +132,15 @@ proc validateGeometry*(buf: Buffer; shape, strides: openArray[int]; offset: int)
     raise newException(TensorError,
       "vue hors buffer (min=" & $minI & " max=" & $maxI & " len=" & $buf.len & ")")
 
-proc checkTensor*(t: Tensor) =
+proc checkTensor*[T](t: TensorOf[T]) =
   ## Valide la géométrie d'un tenseur existant (frontière / debug).
   if t == nil:
     raise newException(TensorError, "tenseur nil")
-  validateGeometry(t.buf, t.shape, t.strides, t.offset)
+  validateGeometry(t.storage, t.shape, t.strides, t.offset)
   if t.grad != nil and t.grad.shape != t.shape:
     raise newException(TensorError, "grad.shape != tensor.shape")
 
-proc isContiguous*(t: Tensor): bool =
+proc isContiguous*[T](t: TensorOf[T]): bool =
   if t.shape.len == 0 or t.numel == 0: return true
   var expected = 1
   for i in countdown(t.shape.len - 1, 0):
@@ -133,38 +150,54 @@ proc isContiguous*(t: Tensor): bool =
     expected *= t.shape[i]
   true
 
-proc basePtr*(t: Tensor): ptr UncheckedArray[Scalar] {.inline.} =
+proc basePtr*[T](t: TensorOf[T]): ptr UncheckedArray[T] {.inline.} =
   ## Pointeur sur `t[0]` (offset inclus).
-  if t.buf == nil or t.buf.data == nil: return nil
-  if t.offset == 0: t.buf.data
-  else: cast[ptr UncheckedArray[Scalar]](
-          cast[uint](t.buf.data) + uint(t.offset * sizeof(Scalar)))
+  if t.storage == nil or t.storage.data == nil: return nil
+  if t.offset == 0: t.storage.data
+  else: cast[ptr UncheckedArray[T]](
+          cast[uint](t.storage.data) + uint(t.offset * sizeof(T)))
 
-proc offsetPtr*(p: ptr UncheckedArray[Scalar], i: int): ptr UncheckedArray[Scalar] {.inline.} =
-  cast[ptr UncheckedArray[Scalar]](cast[uint](p) + uint(i * sizeof(Scalar)))
+proc offsetPtr*[T](p: ptr UncheckedArray[T], i: int): ptr UncheckedArray[T] {.inline.} =
+  cast[ptr UncheckedArray[T]](cast[uint](p) + uint(i * sizeof(T)))
 
-proc unsafeBuf*(t: Tensor): Buffer {.inline.} = t.buf
-proc unsafeData*(t: Tensor): ptr UncheckedArray[Scalar] {.inline.} =
-  if t.buf.isNil: nil else: t.buf.data
-proc unsafeOffset*(t: Tensor): int {.inline.} = t.offset
-proc unsafeStrides*(t: Tensor): seq[int] {.inline.} = t.strides
-proc unsafeShape*(t: Tensor): seq[int] {.inline.} = t.shape
-proc unsafeBasePtr*(t: Tensor): ptr UncheckedArray[Scalar] {.inline.} = t.basePtr
+proc unsafeBuf*(t: Tensor): Buffer {.inline.} = t.storage
+proc unsafeStorage*[T](t: TensorOf[T]): Storage[T] {.inline.} = t.storage
+proc unsafeData*[T](t: TensorOf[T]): ptr UncheckedArray[T] {.inline.} =
+  if t.storage.isNil: nil else: t.storage.data
+proc unsafeOffset*[T](t: TensorOf[T]): int {.inline.} = t.offset
+proc unsafeStrides*[T](t: TensorOf[T]): seq[int] {.inline.} = t.strides
+proc unsafeShape*[T](t: TensorOf[T]): seq[int] {.inline.} = t.shape
+proc unsafeBasePtr*[T](t: TensorOf[T]): ptr UncheckedArray[T] {.inline.} = t.basePtr
+
+proc newTensorOf*[T](shape: openArray[int], alignment: int = DefaultAlign,
+                     zeroed: bool = true; device = defaultCpu): TensorOf[T] =
+  let strides = computeStrides(shape)
+  result = TensorOf[T](storage: newStorage[T](numel(shape), alignment, zeroed),
+                       shape: @shape, strides: strides, offset: 0, device: device)
+  validateGeometry(result.storage, result.shape, result.strides, result.offset)
 
 proc newTensor*(shape: openArray[int], alignment: int = DefaultAlign,
                zeroed: bool = true): Tensor =
-  let strides = computeStrides(shape)
-  result = Tensor(buf: newBuffer(numel(shape), alignment, zeroed),
-                  shape: @shape, strides: strides, offset: 0)
-  validateGeometry(result.buf, result.shape, result.strides, result.offset)
+  newTensorOf[float32](shape, alignment, zeroed)
 
-proc zeros*(shape: openArray[int]): Tensor = newTensor(shape, zeroed = true)
-proc empty*(shape: openArray[int]): Tensor = newTensor(shape, zeroed = false)
-proc zerosLike*(t: Tensor): Tensor = newTensor(t.shape)
+proc zerosOf*[T](shape: openArray[int]): TensorOf[T] =
+  newTensorOf[T](shape, zeroed = true)
+proc emptyOf*[T](shape: openArray[int]): TensorOf[T] =
+  newTensorOf[T](shape, zeroed = false)
+proc onesOf*[T](shape: openArray[int]): TensorOf[T] =
+  result = emptyOf[T](shape)
+  if result.numel == 0: return
+  let p = result.basePtr
+  let n = result.numel
+  for i in 0..<n: p[i] = T(1)
 
-proc fill*(t: Tensor, v: Scalar) =
+proc zeros*(shape: openArray[int]): Tensor = zerosOf[float32](shape)
+proc empty*(shape: openArray[int]): Tensor = emptyOf[float32](shape)
+proc zerosLike*[T](t: TensorOf[T]): TensorOf[T] = zerosOf[T](t.shape)
+
+proc fill*[T](t: TensorOf[T], v: T) =
   if t.numel == 0: return
-  for i,s in t.strides:
+  for i, s in t.strides:
     if s == 0 and t.shape[i] > 1:
       raise newException(TensorError, "vue diffusee en lecture seule")
   if t.isContiguous:
@@ -176,7 +209,7 @@ proc fill*(t: Tensor, v: Scalar) =
     while true:
       var off = t.offset
       for d in 0..<t.shape.len: off += idx[d] * t.strides[d]
-      t.buf.data[off] = v
+      t.storage.data[off] = v
       var k = t.shape.len - 1
       while k >= 0:
         inc idx[k]
@@ -184,23 +217,30 @@ proc fill*(t: Tensor, v: Scalar) =
         idx[k] = 0; dec k
       if k < 0: break
 
+proc fill*(t: Tensor, v: Scalar) {.inline.} =
+  ## Surcharge F32 : littéraux float64 convertis en Scalar.
+  fill[float32](t, v)
+
 proc ones*(shape: openArray[int]): Tensor =
-  result = empty(shape)
-  result.fill(1.0)
+  onesOf[float32](shape)
+
+proc fullOf*[T](shape: openArray[int], v: T): TensorOf[T] =
+  result = emptyOf[T](shape)
+  result.fill(v)
 
 proc full*(shape: openArray[int], v: Scalar): Tensor =
-  result = empty(shape)
-  result.fill(v)
+  ## API F32 inchangée : accepte aussi les littéraux float64 (conversion).
+  fullOf[float32](shape, v)
 
 proc eye*(n: int): Tensor =
   result = zeros([n, n])
-  for i in 0..<n: result.buf.data[i * n + i] = 1.0
+  for i in 0..<n: result.storage.data[i * n + i] = 1.0
 
 proc arange*(n: int): Tensor =
   result = newTensor([n])
-  for i in 0..<n: result.buf.data[i] = Scalar(i)
+  for i in 0..<n: result.storage.data[i] = Scalar(i)
 
-proc `[]`*(t: Tensor, idx: varargs[int]): Scalar =
+proc `[]`*[T](t: TensorOf[T], idx: varargs[int]): T =
   if idx.len != t.shape.len:
     raise newException(TensorError, "rang invalide")
   var off = t.offset
@@ -208,11 +248,11 @@ proc `[]`*(t: Tensor, idx: varargs[int]): Scalar =
     if idx[i] < 0 or idx[i] >= t.shape[i]:
       raise newException(IndexDefect, "indice invalide")
     off += idx[i] * t.strides[i]
-  if t.buf == nil or t.buf.data == nil or off < 0 or off >= t.buf.len:
+  if t.storage == nil or t.storage.data == nil or off < 0 or off >= t.storage.len:
     raise newException(TensorError, "lecture hors buffer")
-  t.buf.data[off]
+  t.storage.data[off]
 
-proc `[]=`*(t: Tensor, idx: varargs[int], v: Scalar) =
+proc `[]=`*[T](t: TensorOf[T], idx: varargs[int], v: T) =
   if idx.len != t.shape.len: raise newException(TensorError, "rang invalide")
   var off = t.offset
   for i in 0..<idx.len:
@@ -221,9 +261,9 @@ proc `[]=`*(t: Tensor, idx: varargs[int], v: Scalar) =
     if t.strides[i] == 0 and t.shape[i] > 1:
       raise newException(TensorError, "vue diffusee en lecture seule")
     off += idx[i] * t.strides[i]
-  if t.buf == nil or t.buf.data == nil or off < 0 or off >= t.buf.len:
+  if t.storage == nil or t.storage.data == nil or off < 0 or off >= t.storage.len:
     raise newException(TensorError, "ecriture hors buffer")
-  t.buf.data[off] = v
+  t.storage.data[off] = v
 
 proc maybeTrackView(view, parent: Tensor; meta: ViewMeta) {.inline, gcsafe.} =
   ## `trackViewImpl` est un global enregistré par autograd ; cast gcsafe
@@ -237,59 +277,72 @@ proc maybeTrackView(view, parent: Tensor; meta: ViewMeta) {.inline, gcsafe.} =
 # Vues géométriques sans Autograd (contrat expert : géométrie déjà valide)
 # ---------------------------------------------------------------------------
 
-proc unsafeReshape*(t: Tensor, shape: openArray[int]): Tensor =
+proc unsafeReshape*[T](t: TensorOf[T], shape: openArray[int]): TensorOf[T] =
   ## Vue reshape sans validation ni Autograd.
-  Tensor(buf: t.buf, shape: @shape, strides: computeStrides(shape), offset: t.offset)
+  TensorOf[T](storage: t.storage, shape: @shape, strides: computeStrides(shape),
+              offset: t.offset, device: t.device)
 
-proc unsafeTranspose*(t: Tensor): Tensor =
+proc unsafeTranspose*[T](t: TensorOf[T]): TensorOf[T] =
   ## Vue transpose 2D sans validation ni Autograd.
-  Tensor(buf: t.buf, shape: @[t.shape[1], t.shape[0]],
-         strides: @[t.strides[1], t.strides[0]], offset: t.offset)
+  TensorOf[T](storage: t.storage, shape: @[t.shape[1], t.shape[0]],
+              strides: @[t.strides[1], t.strides[0]], offset: t.offset,
+              device: t.device)
 
-proc unsafeSlice*(t: Tensor, dim, a, b: int): Tensor =
+proc unsafeSlice*[T](t: TensorOf[T], dim, a, b: int): TensorOf[T] =
   ## Vue slice sans validation ni Autograd.
   var sh = t.shape
   sh[dim] = b - a
-  Tensor(buf: t.buf, shape: sh, strides: t.strides,
-         offset: t.offset + a * t.strides[dim])
+  TensorOf[T](storage: t.storage, shape: sh, strides: t.strides,
+              offset: t.offset + a * t.strides[dim], device: t.device)
 
-proc unsafeBroadcastTo*(t: Tensor, shape: openArray[int]): Tensor =
+proc unsafeBroadcastTo*[T](t: TensorOf[T], shape: openArray[int]): TensorOf[T] =
   ## Vue broadcast sans validation ni Autograd.
   let extra = shape.len - t.shape.len
   var st = newSeq[int](shape.len)
   for i in 0..<extra: st[i] = 0
   for i in 0..<t.shape.len:
     st[extra + i] = if t.shape[i] == 1: 0 else: t.strides[i]
-  Tensor(buf: t.buf, shape: @shape, strides: st, offset: t.offset)
+  TensorOf[T](storage: t.storage, shape: @shape, strides: st, offset: t.offset,
+              device: t.device)
+
+proc unsafeTensorOf*[T](storage: Storage[T]; shape, strides: openArray[int];
+                        offset: int; device = defaultCpu): TensorOf[T] =
+  ## Construction brute sans validation (API experte).
+  TensorOf[T](storage: storage, shape: @shape, strides: @strides, offset: offset,
+              device: device)
 
 proc unsafeTensor*(buf: Buffer; shape, strides: openArray[int]; offset: int): Tensor =
-  ## Construction brute sans validation (API experte).
-  Tensor(buf: buf, shape: @shape, strides: @strides, offset: offset)
+  ## Construction brute F32 sans validation (API experte).
+  unsafeTensorOf[float32](buf, shape, strides, offset)
 
 # ---------------------------------------------------------------------------
-# API publique : validation + Autograd via hook
+# API publique : validation + Autograd via hook (F32 tracked)
 # ---------------------------------------------------------------------------
 
-proc reshape*(t: Tensor, shape: openArray[int]): Tensor =
+proc reshape*[T](t: TensorOf[T], shape: openArray[int]): TensorOf[T] =
   if not t.isContiguous:
     raise newException(TensorError, "reshape: tenseur non contigu")
   if numel(shape) != t.numel:
     raise newException(TensorError, "reshape: numel incompatible")
   let strides = computeStrides(shape)
-  validateGeometry(t.buf, shape, strides, t.offset)
-  result = Tensor(buf: t.buf, shape: @shape, strides: strides, offset: t.offset)
-  maybeTrackView(result, t, ViewMeta(kind: voReshape))
+  validateGeometry(t.storage, shape, strides, t.offset)
+  result = TensorOf[T](storage: t.storage, shape: @shape, strides: strides,
+                       offset: t.offset, device: t.device)
+  when T is float32:
+    maybeTrackView(result, t, ViewMeta(kind: voReshape))
 
-proc transpose*(t: Tensor): Tensor =
+proc transpose*[T](t: TensorOf[T]): TensorOf[T] =
   if t.shape.len != 2:
     raise newException(TensorError, "transpose: rang != 2")
   let sh = [t.shape[1], t.shape[0]]
   let st = [t.strides[1], t.strides[0]]
-  validateGeometry(t.buf, sh, st, t.offset)
-  result = Tensor(buf: t.buf, shape: @sh, strides: @st, offset: t.offset)
-  maybeTrackView(result, t, ViewMeta(kind: voTranspose))
+  validateGeometry(t.storage, sh, st, t.offset)
+  result = TensorOf[T](storage: t.storage, shape: @sh, strides: @st,
+                       offset: t.offset, device: t.device)
+  when T is float32:
+    maybeTrackView(result, t, ViewMeta(kind: voTranspose))
 
-proc slice*(t: Tensor, dim, a, b: int): Tensor =
+proc slice*[T](t: TensorOf[T], dim, a, b: int): TensorOf[T] =
   if dim < 0 or dim >= t.shape.len:
     raise newException(TensorError, "slice: dimension invalide")
   if a < 0 or b > t.shape[dim] or a >= b:
@@ -297,34 +350,38 @@ proc slice*(t: Tensor, dim, a, b: int): Tensor =
   var sh = t.shape
   sh[dim] = b - a
   let off = t.offset + a * t.strides[dim]
-  validateGeometry(t.buf, sh, t.strides, off)
-  result = Tensor(buf: t.buf, shape: sh, strides: t.strides, offset: off)
-  maybeTrackView(result, t, ViewMeta(kind: voSlice, sliceDim: dim, sliceA: a, sliceB: b))
+  validateGeometry(t.storage, sh, t.strides, off)
+  result = TensorOf[T](storage: t.storage, shape: sh, strides: t.strides,
+                       offset: off, device: t.device)
+  when T is float32:
+    maybeTrackView(result, t, ViewMeta(kind: voSlice, sliceDim: dim, sliceA: a, sliceB: b))
 
-proc contiguous*(t: Tensor): Tensor =
+proc contiguous*[T](t: TensorOf[T]): TensorOf[T] =
   ## Matérialise une copie C-contiguë si nécessaire.
   if t.isContiguous: return t
-  result = newTensor(t.shape)
+  result = newTensorOf[T](t.shape)
   if t.numel == 0:
-    maybeTrackView(result, t, ViewMeta(kind: voContiguous))
+    when T is float32:
+      maybeTrackView(result, t, ViewMeta(kind: voContiguous))
     return
   var idx = newSeq[int](t.shape.len)
   var lin = 0
   while true:
     var off = t.offset
     for d in 0..<t.shape.len: off += idx[d] * t.strides[d]
-    if off < 0 or t.buf == nil or off >= t.buf.len:
+    if off < 0 or t.storage == nil or off >= t.storage.len:
       raise newException(TensorError, "contiguous: lecture hors buffer")
-    result.buf.data[lin] = t.buf.data[off]; inc lin
+    result.storage.data[lin] = t.storage.data[off]; inc lin
     var k = t.shape.len - 1
     while k >= 0:
       inc idx[k]
       if idx[k] < t.shape[k]: break
       idx[k] = 0; dec k
     if k < 0: break
-  maybeTrackView(result, t, ViewMeta(kind: voContiguous))
+  when T is float32:
+    maybeTrackView(result, t, ViewMeta(kind: voContiguous))
 
-proc copyInto*(dst, src: Tensor) =
+proc copyInto*[T](dst, src: TensorOf[T]) =
   ## Copie logique src -> dst. Les vues diffusées ne sont pas des sorties valides.
   if dst.numel != src.numel:
     raise newException(TensorError, "copyInto: numel incompatible")
@@ -334,21 +391,21 @@ proc copyInto*(dst, src: Tensor) =
     if stride == 0 and dst.shape[i] > 1:
       raise newException(TensorError, "copyInto: destination diffusee")
   var s = src.contiguous
-  if dst.buf == s.buf:
-    var snapshot = empty(src.shape)
-    copyMem(snapshot.basePtr, s.basePtr, n * sizeof(Scalar))
+  if dst.storage == s.storage:
+    var snapshot = emptyOf[T](src.shape)
+    copyMem(snapshot.basePtr, s.basePtr, n * sizeof(T))
     s = snapshot
   if dst.isContiguous:
-    copyMem(dst.basePtr, s.basePtr, n * sizeof(Scalar))
+    copyMem(dst.basePtr, s.basePtr, n * sizeof(T))
   else:
     var idx = newSeq[int](dst.shape.len)
     var lin = 0
     while true:
       var off = dst.offset
       for d in 0..<dst.shape.len: off += idx[d] * dst.strides[d]
-      if off < 0 or dst.buf == nil or off >= dst.buf.len:
+      if off < 0 or dst.storage == nil or off >= dst.storage.len:
         raise newException(TensorError, "copyInto: ecriture hors buffer")
-      dst.buf.data[off] = s.buf.data[s.offset + lin]; inc lin
+      dst.storage.data[off] = s.storage.data[s.offset + lin]; inc lin
       var k = dst.shape.len - 1
       while k >= 0:
         inc idx[k]
@@ -356,7 +413,7 @@ proc copyInto*(dst, src: Tensor) =
         idx[k] = 0; dec k
       if k < 0: break
 
-proc broadcastTo*(t: Tensor, shape: openArray[int]): Tensor =
+proc broadcastTo*[T](t: TensorOf[T], shape: openArray[int]): TensorOf[T] =
   ## Vue strided avec strides=0 sur les dimensions diffusées.
   discard numel(shape)
   let extra = shape.len - t.shape.len
@@ -369,6 +426,18 @@ proc broadcastTo*(t: Tensor, shape: openArray[int]): Tensor =
   for i in 0..<extra: st[i] = 0
   for i in 0..<t.shape.len:
     st[extra + i] = if t.shape[i] == 1: 0 else: t.strides[i]
-  validateGeometry(t.buf, shape, st, t.offset)
-  result = Tensor(buf: t.buf, shape: @shape, strides: st, offset: t.offset)
-  maybeTrackView(result, t, ViewMeta(kind: voBroadcast))
+  validateGeometry(t.storage, shape, st, t.offset)
+  result = TensorOf[T](storage: t.storage, shape: @shape, strides: st,
+                       offset: t.offset, device: t.device)
+  when T is float32:
+    maybeTrackView(result, t, ViewMeta(kind: voBroadcast))
+
+proc to*[T, U](t: TensorOf[T]; _: typedesc[U]): TensorOf[U] =
+  ## Conversion explicite élément par élément (allouante).
+  result = emptyOf[U](t.shape)
+  if t.numel == 0: return
+  let src = t.contiguous
+  let ps = src.basePtr
+  let pd = result.basePtr
+  for i in 0..<src.numel:
+    pd[i] = U(ps[i])

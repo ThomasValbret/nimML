@@ -1,17 +1,21 @@
 ## Allocation de buffers alignés 64 B (AVX-friendly).
+## `Storage[T]` générique ; `Buffer` = `Storage[float32]` (compat F32).
 ## THP désactivé sur allocShared — backend mmap dédié à qualifier.
 ## Limite mémoire optionnelle via TLS (ExecutionContext.memoryLimit).
 import std/[atomics, posix]
 
 type
   Scalar* = float32
-  BufferObj* = object
+  StorageObj*[T] = object
     base*: pointer                         ## pointeur brut (à libérer)
-    data*: ptr UncheckedArray[Scalar]      ## pointeur aligné
+    data*: ptr UncheckedArray[T]           ## pointeur aligné
     len*: int
     allocBytes: int                        ## octets bruts (suivi limite ctx)
     memAccount: ptr Atomic[int]            ## compteur ctx (nil si hors limite)
-  Buffer* = ref BufferObj
+  Storage*[T] = ref StorageObj[T]
+  Buffer* = Storage[float32]
+  ## Alias historique : même représentation que `StorageObj[float32]`.
+  BufferObj* = StorageObj[float32]
   MemoryLimitError* = object of CatchableError
 
 const
@@ -37,7 +41,7 @@ proc clearThreadMemoryAccount*() {.inline.} =
   tlMemUsed = nil
   tlMemLimit = 0
 
-proc `=destroy`(b: var BufferObj) =
+proc `=destroy`[T](b: var StorageObj[T]) =
   if b.base != nil:
     if b.allocBytes > 0 and b.memAccount != nil:
       discard b.memAccount[].fetchSub(b.allocBytes)
@@ -47,14 +51,15 @@ proc `=destroy`(b: var BufferObj) =
     b.allocBytes = 0
     b.memAccount = nil
 
-proc newBuffer*(n: int, alignment: int = DefaultAlign, zeroed: bool = true): Buffer =
-  if n < 0 or alignment < sizeof(Scalar) or (alignment and (alignment - 1)) != 0:
+proc newStorage*[T](n: int, alignment: int = DefaultAlign,
+                    zeroed: bool = true): Storage[T] =
+  if n < 0 or alignment < sizeof(T) or (alignment and (alignment - 1)) != 0:
     raise newException(ValueError, "taille ou alignement invalide")
-  if n > (high(int) - alignment - sizeof(pointer)) div sizeof(Scalar):
+  if n > (high(int) - alignment - sizeof(pointer)) div sizeof(T):
     raise newException(ValueError, "allocation excessive")
   if n == 0:
-    return Buffer(base: nil, data: nil, len: 0, allocBytes: 0, memAccount: nil)
-  let bytes = n * sizeof(Scalar)
+    return Storage[T](base: nil, data: nil, len: 0, allocBytes: 0, memAccount: nil)
+  let bytes = n * sizeof(T)
   let total = bytes + alignment + sizeof(pointer)
   var account: ptr Atomic[int] = nil
   if tlMemLimit > 0 and tlMemUsed != nil:
@@ -68,11 +73,16 @@ proc newBuffer*(n: int, alignment: int = DefaultAlign, zeroed: bool = true): Buf
   if raw == nil:
     if account != nil:
       discard account[].fetchSub(total)
-    raise newException(OutOfMemDefect, "newBuffer: allocation impossible")
+    raise newException(OutOfMemDefect, "newStorage: allocation impossible")
   # THP désactivé ici : allocShared ne garantit pas une région mmap dédiée
   # ni une adresse alignée sur une page. Backend mmap optionnel à qualifier.
   let rawAddr = cast[uint](raw)
   let aligned = (rawAddr + uint(alignment)) and not uint(alignment - 1)
-  inc gBufferAllocCount
-  Buffer(base: raw, data: cast[ptr UncheckedArray[Scalar]](aligned), len: n,
-         allocBytes: total, memAccount: account)
+  when T is float32:
+    inc gBufferAllocCount
+  Storage[T](base: raw, data: cast[ptr UncheckedArray[T]](aligned), len: n,
+             allocBytes: total, memAccount: account)
+
+proc newBuffer*(n: int, alignment: int = DefaultAlign, zeroed: bool = true): Buffer =
+  ## Compat F32 : délègue à `newStorage[float32]`.
+  newStorage[float32](n, alignment, zeroed)
