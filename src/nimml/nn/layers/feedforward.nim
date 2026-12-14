@@ -80,3 +80,8 @@ method backward*(l: FeedForwardLayer,gy: Tensor): Tensor =
   l.savedUp = nil
   l.savedGate = nil
 
+proc clearFeedForwardTrainState*(l: FeedForwardLayer) =
+  if l == nil: return
+  l.savedUp = nil
+  l.savedGate = nil
+
