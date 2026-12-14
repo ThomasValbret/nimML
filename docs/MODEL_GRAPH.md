@@ -1,12 +1,11 @@
 # Functional model graph
 
 Compose networks beyond a linear `Sequential` chain: a validated DAG of
-named nodes with ports. **G1–G2** cover `input` → `node(layer)` /
-`add` / `mul` / `concat` → `output`, mono-tensor `Model.forward` /
-`Model.backward`, and construction checks (cycles, missing ports,
-duplicate names, reachability, merge arity).
+named nodes with ports. **G1–G3** cover `input` → `node(layer)` /
+`add` / `mul` / `concat` → `output`, mono or **named multi I/O**,
+shared layer instances, and construction checks.
 
-Multi-input tables and checkpoint descriptors land in follow-up lots.
+Checkpoint `architectureDesc` / rebuild land in G4.
 
 ## Quick start
 
@@ -39,6 +38,23 @@ discard g.output(y)
 ```
 
 `concat(g, [a, b], axis = 1)` joins along an axis; non-concat dims must match.
+
+Siamese / multi-input (same `Layer` instance ⇒ shared weights):
+
+```nim
+let enc = dense(32, 16, "enc")
+let g = graph("siam")
+let a = g.input("a")
+let b = g.input("b")
+let za = g.node(enc, a, name = "enc_a")
+let zb = g.node(enc, b, name = "enc_b")
+discard g.output(g.add(za, zb), "output")
+let m = build(g)
+var ins = {"a": xa, "b": xb}.toTable
+let outs = forward(m, ins)   # Table[string, Tensor]
+```
+
+Multi-head: call `output` several times; `forward(m, inputs)` returns every head.
 
 ## Sequential compatibility
 

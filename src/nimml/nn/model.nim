@@ -1,8 +1,8 @@
 ## Sequential container + optional functional graph + parameter aggregation.
 ## Autograd bridge: bindAutograd + forward (applyLayer) + Tensor.backward.
 ## `setup` is filled by `train/configure.configure` (typed as RootRef to avoid nn→train cycle).
-## `graph != nil` ⇒ topo execution via `nn/graph` (mono I/O for Model.forward/backward).
-import std/strutils
+## `graph != nil` ⇒ topo execution via `nn/graph` (mono or named multi I/O).
+import std/[strutils, tables]
 import ../core/tensor
 import ../ops/nn_layers
 import ./graph
@@ -86,6 +86,13 @@ proc forward*(m: Model, x: Tensor): Tensor =
     else:
       result = forward(l, result)
 
+proc forward*(m: Model, inputs: Table[string, Tensor]): Table[string, Tensor] =
+  ## Named multi-input / multi-output forward (graph models only).
+  if m.graph.isNil:
+    raise newException(ValueError,
+      "named forward requires a graph model; use forward(model, x) for Sequential")
+  forward(m.graph, inputs, useAutograd = m.hasAutogradBound)
+
 proc backward*(m: Model, gy: Tensor): Tensor =
   ## Manual model backward. Raises if any layer is autograd-bound.
   if m.graph != nil:
@@ -93,6 +100,13 @@ proc backward*(m: Model, gy: Tensor): Tensor =
   result = gy
   for i in countdown(m.layers.len - 1, 0):
     result = manualBackward(m.layers[i], result)
+
+proc backward*(m: Model, gys: Table[string, Tensor]): Table[string, Tensor] =
+  ## Named multi-output manual backward (graph models only).
+  if m.graph.isNil:
+    raise newException(ValueError,
+      "named backward requires a graph model")
+  backward(m.graph, gys)
 
 # ------------------------------------------------- paramètres
 proc params*(m: Model): seq[Tensor] =
