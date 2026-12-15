@@ -1,6 +1,6 @@
 # GPT-2 adapter (qualified subset)
 
-Status: weight import (PR1). Tokenizer / logits / greedy parity land in follow-up PRs.
+Status: weight import (PR1) + tokenizer (PR2). Logits / greedy parity land in follow-up PRs.
 
 ## Supported architecture
 
@@ -59,7 +59,26 @@ let c = loadGpt2ConfigJson("config.json")
 let m = buildGpt2LanguageModel(c)
 loadGpt2FromPath(m, "model.safetensors")   # or dir / index
 # or: let m = loadGpt2LanguageModel("config.json", "model.safetensors")
+
+let tok = loadGpt2TokenizerDir("path/with/vocab.json+merges.txt")
+let ids = encode(tok, "Hello world")   # add_special_tokens=False
+let text = decode(tok, ids)
 ```
+
+## Tokenizer (PR2)
+
+Qualified against Hugging Face `GPT2Tokenizer` / `sshleifer/tiny-gpt2` files:
+
+| Piece | Behaviour |
+|-------|-----------|
+| Pre-tok | GPT-2 regex (`'s|…| ?\p{L}+| ?\p{N}+|…`) via stdlib + `\p{N}` range table |
+| Bytes | OpenAI `bytes_to_unicode` |
+| BPE | `merges.txt` ranks, left-to-right pair merge |
+| Vocab | `vocab.json` (50257 incl. `<|endoftext|>` = 50256) |
+
+Fixtures: `tests/fixtures/gpt2/` (`encode_fixtures.json`, `pretok_fixtures.json`, `vocab.json`, `merges.txt`). Regenerated with `transformers` (see design notes).
+
+**Restrictions:** not a general HF tokenizer port (no `add_prefix_space` variants beyond GPT-2 defaults, no slow/fast parity claims beyond tested fixtures). `\p{L}` uses Nim `isAlpha` (Unicode Alphabetic); fixtures cover accented Latin / CJK / emoji paths used in tests.
 
 ## Explicit non-goals / restrictions
 
@@ -71,4 +90,4 @@ loadGpt2FromPath(m, "model.safetensors")   # or dir / index
 
 ## Provenance
 
-Engine: existing `LanguageModelLayer` / `TransformerBlockLayer`. Adapter: `src/nimml/io/gpt2.nim`. Tests: `tests/test_gpt2_import.nim`.
+Engine: existing `LanguageModelLayer` / `TransformerBlockLayer`. Adapters: `src/nimml/io/gpt2.nim`, `src/nimml/nlp/gpt2_tokenizer.nim`. Tests: `tests/test_gpt2_import.nim`, `tests/test_gpt2_tokenizer.nim`.

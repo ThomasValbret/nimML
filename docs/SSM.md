@@ -2,7 +2,7 @@
 
 CPU-first S4D / selective SSM family under `nn/architectures/ssm/`.
 
-## Status (lots S1–S2)
+## Status (lots S1–S3)
 
 Shipped:
 
@@ -13,8 +13,12 @@ Shipped:
   forward parity vs sequential (`maxAbsDiff < 1e-5`); backward reuses sequential
   on stored `hSeq`
 - Selective helpers: `softplusDelta`, `initALog`, `packBuX`
+- Depthwise causal conv 1D (`CausalConv1dLayer`)
+- `SsmBlock` Layer (proj → conv → SiLU → selective scan → gate → proj) with
+  `LayerCtx`, Sequential + graph composition, `ssmStep` + external
+  `SsmRecurrentState` (decode; not stored on the layer)
 
-Next lots: `SsmBlock` Layer + causal conv, language model, benches vs attention.
+Next lots: SSM language model + trainer/generation, benches vs attention.
 
 ## Layouts
 

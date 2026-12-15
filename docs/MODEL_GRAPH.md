@@ -70,6 +70,19 @@ Multi-head: call `output` several times; `forward(m, inputs)` returns every head
 A graph model with **one** input and **one** output uses the same
 `forward(m, x)` entry point, so a linear graph can train like a Sequential.
 
+## Benchmark
+
+Compare a Dense→ReLU→Dense→ReLU→Dense chain as Sequential vs the same
+topology as a graph:
+
+```
+nimble benchModelGraph
+```
+
+Reports median ms and buffer allocs for `forward`+`backward` and
+`trainStep`. On a linear chain the graph path should stay within a few
+percent of Sequential.
+
 ## Validation errors
 
 Construction raises `ValueError` with a `model graph:` prefix for:
@@ -93,5 +106,6 @@ Reuse the same `Layer` instance in several `node` calls to share weights
 
 ## Checkpoint note
 
-Architecture kind `graph` and `stableKey` assignment are coordinated with
-the checkpoint v2 lot; G1 does not yet emit `architectureDesc`.
+Architecture kind `graph` (`graphSchema: 1`) is emitted by
+`architectureDesc`. Use `assignGraphStableKeys` before saving so layer
+`name`s match checkpoint layerPaths.

@@ -69,11 +69,21 @@ correct.
 
 ## Transformer block
 
-A later lot wires `ff: Layer` polymorphism on `TransformerBlock` (dense FFN
-default, MoE optional) without breaking existing checkpoints or benches.
+`TransformerBlockLayer.ff` keeps its public dense `FeedForwardLayer` type (nil on MoE); `activeFfn` exposes the active polymorphic layer. Opt into MoE without changing dense checkpoints:
+
+```nim
+var cfg = transformerConfig(64, 4, 128)
+enableMoe(cfg, nExperts = 4, topK = 2)
+let block = transformerBlock(cfg)
+```
+
+Helpers: `denseFfn(block)`, `asMoeFfn(block)`, `requireDenseFfn(block)`
+(HF map / quant / compact stay dense-only and raise on MoE).
 
 ## Tests
 
 - `tests/test_moe_router.nim` — config, top-k, RNG noise
 - `tests/test_moe.nim` — grads, top-k=1 parity vs dense FFN, Autograd
 - `tests/test_moe_balance.nim` — capacity dropping, load fractions, aux
+
+Dense code can still access `block.ff.up` etc. MoE uses the separate `asMoeFfn` view and `activeFfn` for polymorphic execution. Quantization/compact and architecture serialization reject MoE explicitly; no state is mutated by quantization before that rejection.

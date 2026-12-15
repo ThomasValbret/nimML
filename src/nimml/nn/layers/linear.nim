@@ -1,7 +1,6 @@
 import ../../core/tensor
 import ../../ops/[gemm,linalg,simd]
 import ../layer
-import ./initialization
 
 type
   DenseCtx* = ref object of LayerCtx
@@ -9,14 +8,20 @@ type
 
   DenseLayer* = ref object of Layer
     W*, b*: Tensor
+    pW*, pB*: Parameter
 
 # ============================================================ Dense
 proc dense*(inF, outF: int, name = ""): DenseLayer =
   result = DenseLayer(name: name, training: true)
-  result.W = paramInit([inF, outF], "he")
-  result.b = zeros([outF])
-  result.params = @[result.W, result.b]
-  result.grads = @[zeros([inF, outF]), zeros([outF])]
+  result.pW = makeParameter([inF, outF], "he")
+  result.pB = makeParameterZeros([outF])
+  result.W = result.pW.value
+  result.b = result.pB.value
+  installParameterSlots(result, [result.pW, result.pB])
+  # Provisional unique keys; `assignModelStableKeys` rewrites to architecture paths.
+  let prefix = "anon." & $uint64(result.pW.id)
+  setStableKey(result.pW, paramStableKey(prefix, "W"))
+  setStableKey(result.pB, paramStableKey(prefix, "b"))
 
 proc forwardDenseCtx(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   let ctx = DenseCtx(cacheX: x)
@@ -57,6 +62,9 @@ proc clearDenseTrainState*(l: DenseLayer) =
   if l == nil: return
   l.W = nil
   l.b = nil
+  l.pW = nil
+  l.pB = nil
+  l.parameters = @[]
   l.params = @[]
   l.grads = @[]
 

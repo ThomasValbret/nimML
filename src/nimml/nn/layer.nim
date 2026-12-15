@@ -7,11 +7,11 @@
 ##    per forward. `Tensor.backward` runs `Layer.backwardCtx` once per node into
 ##    a contribution scratch, then **accumulates** into durable param / Layer
 ##    grads (`addGrad` / `axpy`) — never zeroes those buffers per contribution
-##    (shared weights and a future unified Parameter.grad registry).
+##    (shared weights and unified `Parameter.grad`).
 ## Mixing `bindAutograd` with a direct `manualBackward` outside the bridge raises.
 ##
 ## Execution context (shared weights / deferred backward):
-## - Parameters and accumulated grads live on the shared `Layer`.
+## - Parameters and accumulated grads live on the shared `Layer` / `Parameter`.
 ## - Per-forward caches (inputs, masks, activations) live in a `LayerCtx`
 ##   produced by `forwardCtx` and consumed by `backwardCtx`.
 ## - `applyLayer` captures that ctx in the Autograd closure so two forwards of
@@ -22,6 +22,9 @@
 ##   sync path and must not be captured by a deferred backward.
 import ../core/[alloc, tensor, autograd]
 import ../ops/elementwise
+import ./parameter
+
+export parameter
 
 type
   LayerCtx* = ref object of RootObj
@@ -32,6 +35,9 @@ type
     training*: bool
     params*: seq[Tensor]
     grads*: seq[Tensor]
+    ## Canonical Parameter objects when the layer is migrated (Dense, …).
+    ## Empty ⇒ legacy parallel params/grads only.
+    parameters*: seq[Parameter]
     cacheY*: Tensor ## legacy activation cache; prefer LayerCtx when migrated
     runCtx*: LayerCtx ## ephemeral ctx for simple forward/backward API
     autogradBound*: bool ## bridge owns backward; use applyLayer + Tensor.backward
@@ -60,12 +66,32 @@ proc takeRunCtx*(l: Layer): LayerCtx {.inline.} =
   result = l.runCtx
   l.runCtx = nil
 
+proc hasCanonicalParameters*(l: Layer): bool {.inline.} =
+  l.parameters.len > 0
+
+proc installParameterSlots*(l: Layer, ps: openArray[Parameter]) =
+  ## Wire `parameters` / `params` / `grads` to the same canonical buffers.
+  l.parameters = @ps
+  l.params = newSeq[Tensor](ps.len)
+  l.grads = newSeq[Tensor](ps.len)
+  for i, p in ps:
+    doAssert p != nil and p.value != nil and p.grad != nil
+    l.params[i] = p.value
+    l.grads[i] = p.grad
+
 proc zeroLayerGrads*(l: Layer) =
+  ## Clear accumulated grads in place. Canonical aliases stay allocated.
   for g in l.grads:
     if g != nil: g.fill(0.0)
+  for p in l.parameters:
+    if p != nil: zeroGrad(p)
   if l.autogradBound:
-    for p in l.params:
-      zeroGrad(p)
+    for i, p in l.params:
+      if p == nil: continue
+      if i < l.grads.len and l.grads[i] != nil and p.grad == l.grads[i]:
+        discard ## already filled via Layer.grads / Parameter.grad
+      else:
+        zeroGrad(p)
 
 proc sgdStep*(l: Layer, lr: Scalar) =
   for i in 0..<l.params.len:
@@ -74,8 +100,14 @@ proc sgdStep*(l: Layer, lr: Scalar) =
 proc bindAutograd*(l: Layer) =
   ## Mark layer parameters as Autograd leaves and claim the bridge contract.
   l.autogradBound = true
-  for p in l.params:
-    if p != nil: p.requiresGrad = true
+  if hasCanonicalParameters(l):
+    for p in l.parameters:
+      if p == nil or p.value == nil: continue
+      p.value.requiresGrad = p.trainable
+      if p.trainable: syncValueGradAlias(p)
+  else:
+    for p in l.params:
+      if p != nil: p.requiresGrad = true
 
 proc unbindAutograd*(l: Layer) =
   l.autogradBound = false
@@ -120,8 +152,8 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
   makeOp(result, parents, proc(g: Tensor) {.gcsafe.} =
     inc gBridgeDepth
     try:
-      # Contribution scratch: never zero durable Layer.grads / param.grad
-      # (they may be the same buffer under a unified Parameter registry).
+      # Contribution scratch: never zero durable Layer.grads / Parameter.grad
+      # (they may be the same buffer under the unified Parameter registry).
       var contrib = newSeq[Tensor](ll.grads.len)
       for i, gr in ll.grads:
         if gr != nil: contrib[i] = zeros(gr.shape)
@@ -142,7 +174,9 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
         var wrotePrev = false
         if p != nil and p.requiresGrad:
           addGrad(p, contrib[i])
-          # If Layer.grads aliases param.grad, addGrad already accumulated there.
+          # If Layer.grads aliases param.grad (Parameter), addGrad already
+          # accumulated into the durable buffer. Alias via sameBuffer+offset
+          # (public API; Tensor.buf is private since #47).
           if p.grad != nil and prevGrads[i] != nil and
              (p.grad == prevGrads[i] or
               (sameBuffer(p.grad, prevGrads[i]) and
@@ -155,8 +189,10 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
 
 proc pullAutogradGrads*(l: Layer) =
   ## Copy current Layer.grads into param.grad via addGrad (unbound workflows).
+  ## No-op when buffers are already aliased (canonical Parameters).
   for i, p in l.params:
     if p != nil and p.requiresGrad and i < l.grads.len and l.grads[i] != nil:
+      if p.grad == l.grads[i]: continue
       addGrad(p, l.grads[i])
 
 method afterTrainStep*(l: Layer) {.base.} =

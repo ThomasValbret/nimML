@@ -12,9 +12,12 @@ saw the wrong inputs.
 
 | Role | Object | Lifetime |
 |------|--------|----------|
-| Parameters + accumulated grads | `Layer` | Shared, durable |
+| Parameters + accumulated grads | `Layer` / `Parameter` | Shared, durable (`Parameter.grad`) |
 | Inputs / activations / masks | `LayerCtx` (per layer subtype) | One per forward |
 | Scratch / arena reuse | Layer fields (optional) | Sync path only; never captured by deferred backward |
+
+Migrated layers (Dense) expose `Layer.parameters`; `Layer.grads[i]` aliases
+`Parameter.grad`. Autograd and manual paths both accumulate there.
 
 API:
 

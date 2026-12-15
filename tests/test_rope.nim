@@ -41,6 +41,24 @@ block classic_matches_legacy_formula:
           doAssert close(float64(x.basePtr[k]), u * c - v * s)
           doAssert close(float64(x.basePtr[k + 1]), u * s + v * c)
 
+block rotate_half_neox_layout:
+  ## Llama HF: q' = q*cos + rotate_half(q)*sin with duplicated half-angles.
+  let dh = 4
+  let half = dh div 2
+  let x = fillSin([1, 2, dh])
+  let y = trCopy(x)
+  applyRotary(x, 1, dh, 0, ropeConfig(10000.0, layout = rlRotateHalf))
+  for i in 0..<2:
+    for j in 0..<half:
+      let angle = float64(i) / pow(10000.0, float64(2 * j) / float64(dh))
+      let c = cos(angle)
+      let s = sin(angle)
+      let u = float64(y.basePtr[i * dh + j])
+      let v = float64(y.basePtr[i * dh + half + j])
+      doAssert close(float64(x.basePtr[i * dh + j]), u * c - v * s)
+      doAssert close(float64(x.basePtr[i * dh + half + j]), v * c + u * s)
+  doAssert ropeConfig(10000.0).layout == rlAdjacent
+
 block inverse_is_orthogonal:
   let x = fillSin([2, 4, 8])
   let orig = trCopy(x)

@@ -4,7 +4,8 @@
 ## - `dmManual` (défaut): `forward` → `computeGrad` → `Model.backward` →
 ##   `Layer.grads` → `optimizer.step`. Aucune couche ne doit être `autogradBound`.
 ## - `dmAutograd`: `bindAutograd` + `forward` (`applyLayer`) → `computeLossTensor`
-##   → `Tensor.backward` → grads sur `Layer.grads` / `param.grad` → `optimizer.step`.
+##   → `Tensor.backward` → accumulation dans `Parameter.grad` (= `Layer.grads` pour
+##   couches migrées) → `optimizer.step`. Legacy non migré : scratch + `param.grad`.
 ## Un seul mode par run; couches mixtes → `assertUniformDiffMode` / `configure` lèvent.
 import std/[math, times, monotimes, strformat, strutils]
 import ../core/[alloc, tensor, autograd]

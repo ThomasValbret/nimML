@@ -40,6 +40,7 @@ type
     dims*: seq[int64]
     dataType*: int32
     floatData*: seq[float32]
+    int64Data*: seq[int64]
     rawData*: seq[byte]
     name*: string
 
@@ -231,6 +232,14 @@ proc parseTensorProto*(data: openArray[byte]): TensorProto =
           result.floatData.add(x)
       else:
         onnxError("TensorProto.float_data wire")
+    of 7:
+      if wire == WireVarint:
+        result.int64Data.add(cast[int64](readVarint(data, pos)))
+      elif wire == WireLen:
+        for x in parsePackedInt64s(readLenBytes(data, pos)):
+          result.int64Data.add(x)
+      else:
+        onnxError("TensorProto.int64_data wire")
     of 8:
       if wire != WireLen: onnxError("TensorProto.name wire")
       result.name = readString(data, pos)
@@ -248,6 +257,9 @@ proc writeTensorProto*(t: TensorProto): seq[byte] =
   if t.floatData.len > 0:
     writeVarint(result, uint64((4 shl 3) or WireLen))
     writePackedFloats(result, t.floatData)
+  if t.int64Data.len > 0:
+    writeVarint(result, uint64((7 shl 3) or WireLen))
+    writePackedInt64s(result, t.int64Data)
   writeStringField(result, 8, t.name)
   if t.rawData.len > 0:
     writeBytesField(result, 9, t.rawData)
@@ -266,6 +278,28 @@ proc tensorToFloats*(t: TensorProto): seq[float32] =
   if t.rawData.len > 0:
     return parsePackedFloats(t.rawData)
   result = t.floatData
+
+proc tensorToInt64s*(t: TensorProto): seq[int64] =
+  ## Extrait INT64 (shape tensors Reshape, etc.).
+  if t.dataType != 0 and t.dataType != OnnxInt64:
+    onnxError("TensorProto: expected INT64 (7), got data_type=" & $t.dataType)
+  if t.int64Data.len > 0:
+    return t.int64Data
+  if t.rawData.len > 0:
+    if t.rawData.len mod 8 != 0:
+      onnxError("TensorProto.raw_data length not multiple of 8 for INT64")
+    var pos = 0
+    while pos < t.rawData.len:
+      result.add(cast[int64](readFixed64(t.rawData, pos)))
+    return
+  onnxError("TensorProto: empty INT64 payload")
+
+proc makeInt64Tensor*(name: string; shape: openArray[int64];
+                      data: openArray[int64]): TensorProto =
+  result.name = name
+  result.dataType = OnnxInt64
+  result.dims = @shape
+  result.int64Data = @data
 
 # ---- Attribute ----
 

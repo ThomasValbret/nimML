@@ -5,6 +5,8 @@
 import std/[strutils, tables]
 import ../core/tensor
 import ../ops/nn_layers
+import ./parameter
+import ./layers/linear
 import ./graph
 export graph
 
@@ -148,6 +150,53 @@ proc grads*(m: Model): seq[Tensor] =
   for l in m.layers:
     for g in l.grads:
       result.add(g)
+
+proc parameters*(m: Model): seq[Parameter] =
+  ## Flat Parameter list in layer order (may contain duplicates if tied later).
+  for l in m.layers:
+    for p in l.parameters:
+      result.add(p)
+
+proc uniqueParameters*(m: Model): seq[Parameter] =
+  ## Deduplicate by runtime identity, not a possibly identical architecture name.
+  collectUniqueParameters(m.parameters)
+
+proc layerStablePath*(m: Model, layerIndex: int): string =
+  ## Sequential path segment for checkpoints: prefer unique `name`, else index.
+  doAssert layerIndex >= 0 and layerIndex < m.layers.len
+  let l = m.layers[layerIndex]
+  if m.graph != nil: return graphLayerStablePath(m, l)
+  if l.name.len > 0 and not l.name.contains(' '):
+    var count = 0
+    for x in m.layers:
+      if x.name == l.name: inc count
+    if count == 1: return l.name
+  "layers." & $layerIndex
+
+proc assignModelStableKeys*(m: Model) =
+  ## A shared parameter takes its first canonical owner path.
+  var seen = initTable[ParameterId, bool]()
+  var keys = initTable[string, bool]()
+  for li, l in m.layers:
+    if not hasCanonicalParameters(l): continue
+    let base = layerStablePath(m, li)
+    for pi, p in l.parameters:
+      if p == nil or seen.hasKey(p.id): continue
+      let slot = if l of DenseLayer and pi == 0: "W"
+                 elif l of DenseLayer and pi == 1: "b"
+                 else: "p" & $pi
+      let key = paramStableKey(base, slot)
+      if keys.hasKey(key):
+        raise newException(ValueError, "duplicate parameter key: " & key)
+      setStableKey(p, key)
+      seen[p.id] = true
+      keys[key] = true
+
+proc parameterRegistry*(m: Model): ParameterRegistry =
+  ## Registry snapshot explicitly owned by its caller, scoped to this model.
+  assignModelStableKeys(m)
+  result = newParameterRegistry()
+  for p in m.uniqueParameters: discard register(result, p)
 
 proc numParams*(m: Model): int =
   for l in m.layers:

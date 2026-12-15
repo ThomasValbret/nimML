@@ -70,6 +70,14 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_vae_latent tests/test_vae_latent.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_vae_train tests/test_vae_train.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_vae_conv tests/test_vae_conv.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_dtype_tensorof tests/test_dtype_tensorof.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_checkpoint_resume tests/test_checkpoint_resume.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_parameter_accum tests/test_parameter_accum.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_ssm_block tests/test_ssm_block.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_gpt2_tokenizer tests/test_gpt2_tokenizer.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_llama_import tests/test_llama_import.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_onnx_import tests/test_onnx_import.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_moe_block tests/test_moe_block.nim"
 
 # M9: même compilation portable ; AVX2/FMA via TU isolée + dispatch runtime.
 # Exige un CPU AVX2/FMA (le job CI avx2 vérifie /proc/cpuinfo).
@@ -138,6 +146,14 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_vae_latent tests/test_vae_latent.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_vae_train tests/test_vae_train.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_vae_conv tests/test_vae_conv.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_dtype_tensorof tests/test_dtype_tensorof.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_checkpoint_resume tests/test_checkpoint_resume.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_parameter_accum tests/test_parameter_accum.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_ssm_block tests/test_ssm_block.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_gpt2_tokenizer tests/test_gpt2_tokenizer.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_llama_import tests/test_llama_import.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_onnx_import tests/test_onnx_import.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_moe_block tests/test_moe_block.nim"
 
 # M8r: ASan/UBSan sur un sous-ensemble (pool, prefetch, safetensors, hygiène, ISA).
 # gcc (pas clang) : les TU AVX2/AVX-512 s'appuient sur #pragma GCC target.
@@ -178,6 +194,14 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
        " -o:build/test_int8_kernels_asan tests/test_int8_kernels.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_os_linux_asan tests/test_os_linux.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_parameter_accum_asan tests/test_parameter_accum.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_gpt2_tokenizer_asan tests/test_gpt2_tokenizer.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_llama_import_asan tests/test_llama_import.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_dtype_tensorof_asan tests/test_dtype_tensorof.nim"
 
 # M8r: bornes runtime (pas de -d:release ni -d:danger).
 task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
@@ -215,6 +239,14 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_int8_kernels_bounds tests/test_int8_kernels.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_os_linux_bounds tests/test_os_linux.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_parameter_accum_bounds tests/test_parameter_accum.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_gpt2_tokenizer_bounds tests/test_gpt2_tokenizer.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_llama_import_bounds tests/test_llama_import.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_dtype_tensorof_bounds tests/test_dtype_tensorof.nim"
 
 task testPoolStress, "Stress répété du pool de threads (M8r, alternative TSan)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm " &
@@ -249,6 +281,9 @@ task benchTrain, "Banc entraînement MLP / récurrent (ms/pas, échantillons/s, 
 
 task benchTrainSimd, "Banc entraînement (dispatch AVX2 runtime)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -d:avx2 -o:build/bench_train_avx2 tools/bench_train.nim"
+
+task benchModelGraph, "Banc Sequential vs graphe linéaire (ms/pas, allocs)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_model_graph tools/bench_model_graph.nim"
 
 task nimmlTest, "Compatibility alias for original nimblue task":
   testTask()

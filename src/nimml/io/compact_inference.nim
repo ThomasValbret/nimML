@@ -13,6 +13,7 @@ import std/[json, os, strutils, tables]
 import ../core/[alloc, tensor]
 import ../nn/layer
 import ../nn/transformer_models
+import ../nn/architectures/transformer/blocks
 import ../backend/quantization
 import ./safetensors
 import ./hash_sha256
@@ -59,10 +60,11 @@ proc collectQuantProjections(m: LanguageModelLayer): seq[(string, QuantLinearLay
     addProj(result, p & ".attn.k", b.attn.kQuant)
     addProj(result, p & ".attn.v", b.attn.vQuant)
     addProj(result, p & ".attn.o", b.attn.oQuant)
-    addProj(result, p & ".ff.up", b.ff.upQuant)
-    if b.ff.gateQuant != nil:
-      addProj(result, p & ".ff.gate", b.ff.gateQuant)
-    addProj(result, p & ".ff.down", b.ff.downQuant)
+    let ff = requireDenseFfn(b)
+    addProj(result, p & ".ff.up", ff.upQuant)
+    if ff.gateQuant != nil:
+      addProj(result, p & ".ff.gate", ff.gateQuant)
+    addProj(result, p & ".ff.down", ff.downQuant)
   addProj(result, "head", m.headQuant)
 
 proc collectResidualF32(m: LanguageModelLayer): Table[string, Tensor] =
@@ -229,9 +231,9 @@ proc installProjection(m: LanguageModelLayer; key: string; q: QuantLinearLayer) 
   of "attn.k": b.attn.kQuant = q
   of "attn.v": b.attn.vQuant = q
   of "attn.o": b.attn.oQuant = q
-  of "ff.up": b.ff.upQuant = q
-  of "ff.gate": b.ff.gateQuant = q
-  of "ff.down": b.ff.downQuant = q
+  of "ff.up": requireDenseFfn(b).upQuant = q
+  of "ff.gate": requireDenseFfn(b).gateQuant = q
+  of "ff.down": requireDenseFfn(b).downQuant = q
   else:
     raise newException(ValueError, "unknown projection key: " & key)
 

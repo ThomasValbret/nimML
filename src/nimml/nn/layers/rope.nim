@@ -11,6 +11,10 @@ type
     rsNtk    ## Base NTK-aware : base' = base · scale^(d/(d−2)).
     rsYarn   ## YaRN : mélange extrapolation / interpolation par bande.
 
+  RopeLayout* = enum
+    rlAdjacent   ## Paires (0,1), (2,3), … (GPT-J / défaut historique nimML).
+    rlRotateHalf ## Première/seconde moitié (Llama / GPT-NeoX HF).
+
   RopeConfig* = object
     base*: float64              ## Base θ ; 0 = RoPE désactivé.
     scaling*: RopeScalingKind
@@ -18,14 +22,15 @@ type
     originalLen*: int           ## Longueur d'entraînement (YaRN) ; 0 → dérivé.
     yarnBetaFast*: float64      ## Rotations « rapides » (défaut 32).
     yarnBetaSlow*: float64      ## Rotations « lentes » (défaut 1).
+    layout*: RopeLayout         ## Appariement des dimensions dans la tête.
 
 proc ropeDisabled*(): RopeConfig =
   RopeConfig(base: 0.0, scaling: rsNone, scale: 1.0, originalLen: 0,
-             yarnBetaFast: 32.0, yarnBetaSlow: 1.0)
+             yarnBetaFast: 32.0, yarnBetaSlow: 1.0, layout: rlAdjacent)
 
 proc ropeConfig*(base: float64; scaling = rsNone; scale = 1.0;
                  originalLen = 0; yarnBetaFast = 32.0;
-                 yarnBetaSlow = 1.0): RopeConfig =
+                 yarnBetaSlow = 1.0; layout = rlAdjacent): RopeConfig =
   ## Construit une config RoPE validée (base 0 = désactivé).
   if base == 0.0:
     trCheck(scaling == rsNone and scale == 1.0, "RoPE désactivé sans scaling")
@@ -41,7 +46,7 @@ proc ropeConfig*(base: float64; scaling = rsNone; scale = 1.0;
     discard
   result = RopeConfig(base: base, scaling: scaling, scale: scale,
                       originalLen: originalLen, yarnBetaFast: yarnBetaFast,
-                      yarnBetaSlow: yarnBetaSlow)
+                      yarnBetaSlow: yarnBetaSlow, layout: layout)
 
 proc validateRopeHeadDim*(cfg: RopeConfig; dh: int) =
   if cfg.base == 0.0: return
@@ -118,12 +123,14 @@ proc applyRotary*(x: Tensor; heads, dh, offset: int; cfg: RopeConfig;
                   inverse = false; attnFactor = 1.0) =
   ## Applique le RoPE (éventuellement inversé) sur un tenseur [B,T,heads·dh].
   ## `attnFactor` (YaRN) multiplie les amplitudes après rotation (typiquement Q).
+  ## `rlAdjacent` : paires (j, j+1). `rlRotateHalf` : moitiés HF Llama / NeoX.
   if cfg.base == 0.0: return
   validateRopeHeadDim(cfg, dh)
   trCheck(x.shape.len == 3 and x.shape[2] == heads * dh, "forme RoPE")
   trCheck(attnFactor > 0.0 and attnFactor < Inf, "attnFactor RoPE")
   let t = x.shape[1]
   let width = heads * dh
+  let half = dh div 2
   let xc = x.contiguous
   if xc.basePtr != x.basePtr:
     ## Exiger un buffer contigu mutable (contrat attention).
@@ -131,20 +138,38 @@ proc applyRotary*(x: Tensor; heads, dh, offset: int; cfg: RopeConfig;
   for b in 0..<x.shape[0]:
     for i in 0..<t:
       for h in 0..<heads:
-        for j in countup(0, dh - 2, 2):
-          let angle = ropeAngle(cfg, offset + i, j, dh)
-          let c = cos(angle)
-          let s = if inverse: -sin(angle) else: sin(angle)
-          let k = (b * t + i) * width + h * dh + j
-          let u = float64(x.basePtr[k])
-          let v = float64(x.basePtr[k + 1])
-          var ru = u * c - v * s
-          var rv = u * s + v * c
-          if attnFactor != 1.0:
-            ru *= attnFactor
-            rv *= attnFactor
-          x.basePtr[k] = Scalar(ru)
-          x.basePtr[k + 1] = Scalar(rv)
+        let base = (b * t + i) * width + h * dh
+        case cfg.layout
+        of rlAdjacent:
+          for j in countup(0, dh - 2, 2):
+            let angle = ropeAngle(cfg, offset + i, j, dh)
+            let c = cos(angle)
+            let s = if inverse: -sin(angle) else: sin(angle)
+            let k = base + j
+            let u = float64(x.basePtr[k])
+            let v = float64(x.basePtr[k + 1])
+            var ru = u * c - v * s
+            var rv = u * s + v * c
+            if attnFactor != 1.0:
+              ru *= attnFactor
+              rv *= attnFactor
+            x.basePtr[k] = Scalar(ru)
+            x.basePtr[k + 1] = Scalar(rv)
+        of rlRotateHalf:
+          ## HF: cos/sin dupliqués sur les deux moitiés ; rotate_half = cat(-x2, x1).
+          for j in 0..<half:
+            let angle = ropeAngle(cfg, offset + i, 2 * j, dh)
+            let c = cos(angle)
+            let s = if inverse: -sin(angle) else: sin(angle)
+            let u = float64(x.basePtr[base + j])
+            let v = float64(x.basePtr[base + half + j])
+            var ru = u * c - v * s
+            var rv = v * c + u * s
+            if attnFactor != 1.0:
+              ru *= attnFactor
+              rv *= attnFactor
+            x.basePtr[base + j] = Scalar(ru)
+            x.basePtr[base + half + j] = Scalar(rv)
 
 proc applyRotary*(x: Tensor; heads, dh, offset: int; base: float64;
                   inverse = false) =

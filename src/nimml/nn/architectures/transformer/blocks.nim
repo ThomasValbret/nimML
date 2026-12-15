@@ -4,8 +4,14 @@ import ../../transformer_ops
 import ../../attention
 import ../../layers/feedforward
 import ../../layers/rope
+import ../moe/moe
 import ./kv_paged
-export feedforward, kv_paged, rope
+export feedforward, kv_paged, rope, moe
+
+type
+  FfnBackend* = enum
+    fbDense ## classic FeedForwardLayer (default; checkpoint/HF/quant paths)
+    fbMoe   ## MoeFfnLayer sparse FFN
 
 type TransformerConfig* = object
   d*, heads*, kvHeads*, hidden*: int
@@ -17,12 +23,29 @@ type TransformerConfig* = object
   window*: int
   slopes*: seq[float64]
   gradientCheckpoint*: bool      ## Recalcule le forward en backward (P7).
+  ffnBackend*: FfnBackend        ## default fbDense — MoE opt-in
+  moe*: MoeConfig                ## used when ffnBackend == fbMoe
 
 proc transformerConfig*(d,heads,hidden: int, causal = false): TransformerConfig =
   TransformerConfig(d: d,heads: heads,kvHeads: heads,hidden: hidden,
     causal: causal,preNorm: true,norm: snLayer,ffn: ffGelu,
     dropout: 0.0,eps: 1e-5,ropeBase: 0.0,rope: ropeDisabled(),window: 0,
-    gradientCheckpoint: false)
+    gradientCheckpoint: false, ffnBackend: fbDense)
+
+proc enableMoe*(cfg: var TransformerConfig; nExperts: int; topK = 1) =
+  ## Opt into MoE-FFN; keeps d/hidden/ffn from the transformer config.
+  cfg.ffnBackend = fbMoe
+  cfg.moe = moeConfig(cfg.d, cfg.hidden, nExperts, topK, cfg.ffn)
+
+proc resolveBlockMoe(cfg: TransformerConfig): MoeConfig =
+  trCheck(cfg.ffnBackend == fbMoe, "resolveBlockMoe: ffnBackend is not MoE")
+  result = cfg.moe
+  result.d = cfg.d
+  result.hidden = cfg.hidden
+  result.ffn = cfg.ffn
+  if result.nExperts <= 0: result.nExperts = 4
+  if result.topK <= 0: result.topK = 1
+  validateMoeConfig(result)
 
 proc effectiveRope(cfg: TransformerConfig): RopeConfig =
   if cfg.rope.base != 0.0: return cfg.rope
@@ -33,12 +56,29 @@ type TransformerBlockLayer* = ref object of Layer
   cfg*: TransformerConfig
   attn*: AttentionLayer
   norm1*,norm2*: SeqNormLayer
-  ff*: FeedForwardLayer
+  ff*: FeedForwardLayer       ## Public dense FFN (nil for opt-in MoE)
+  moeFfnLayer: MoeFfnLayer     ## Alternative, allocated only for MoE
   drop1*,drop2*: SeqDropLayer
   live: bool
   checkpointed: bool
   ckptX: Tensor
   ckptLens: seq[int]
+
+proc denseFfn*(b: TransformerBlockLayer): FeedForwardLayer =
+  ## Dense FFN view; nil when the block uses MoE.
+  b.ff
+
+proc asMoeFfn*(b: TransformerBlockLayer): MoeFfnLayer =
+  ## MoE FFN view; nil when the block uses dense FFN.
+  b.moeFfnLayer
+
+proc activeFfn*(b: TransformerBlockLayer): Layer {.inline.} =
+  if b.moeFfnLayer != nil: Layer(b.moeFfnLayer) else: Layer(b.ff)
+
+proc requireDenseFfn*(b: TransformerBlockLayer): FeedForwardLayer =
+  ## Dense-only helpers (HF map, quant, compact). Raises on MoE blocks.
+  result = denseFfn(b)
+  trCheck(result != nil, "block FFN is MoE; dense FeedForward required")
 
 proc transformerBlock*(cfg: TransformerConfig): TransformerBlockLayer =
   result = TransformerBlockLayer(name: "transformerBlock",training: true,cfg: cfg)
@@ -46,16 +86,18 @@ proc transformerBlock*(cfg: TransformerConfig): TransformerBlockLayer =
     cfg.window,cfg.ropeBase,cfg.slopes, rope = effectiveRope(cfg))
   result.norm1 = seqNorm(cfg.d,cfg.norm,cfg.eps)
   result.norm2 = seqNorm(cfg.d,cfg.norm,cfg.eps)
-  result.ff = feedForward(cfg.d,cfg.hidden,cfg.ffn)
+  case cfg.ffnBackend
+  of fbDense: result.ff = feedForward(cfg.d, cfg.hidden, cfg.ffn)
+  of fbMoe: result.moeFfnLayer = moeFfn(resolveBlockMoe(cfg), "moeFfn")
   result.drop1 = seqDropout(cfg.dropout)
   result.drop2 = seqDropout(cfg.dropout)
   for ch in [Layer(result.attn),Layer(result.norm1),Layer(result.norm2),
-             Layer(result.ff),Layer(result.drop1),Layer(result.drop2)]:
+             activeFfn(result),Layer(result.drop1),Layer(result.drop2)]:
     attach(result,ch)
 
 proc sync(l: TransformerBlockLayer) =
   for ch in [Layer(l.attn),Layer(l.norm1),Layer(l.norm2),
-             Layer(l.ff),Layer(l.drop1),Layer(l.drop2)]:
+             activeFfn(l),Layer(l.drop1),Layer(l.drop2)]:
     ch.training = l.training
 
 proc blockForwardBody(l: TransformerBlockLayer; x: Tensor;
@@ -66,11 +108,11 @@ proc blockForwardBody(l: TransformerBlockLayer; x: Tensor;
     let a = forward(l.norm1, x)
     let z = trAdd(x, forward(l.drop1, l.attn.forwardMasked(a, lengths)))
     let h = forward(l.norm2, z)
-    result = trAdd(z, forward(l.drop2, forward(l.ff, h)))
+    result = trAdd(z, forward(l.drop2, forward(activeFfn(l), h)))
   else:
     let z = forward(l.norm1, trAdd(x, forward(l.drop1,
                     l.attn.forwardMasked(x, lengths))))
-    result = forward(l.norm2, trAdd(z, forward(l.drop2, forward(l.ff, z))))
+    result = forward(l.norm2, trAdd(z, forward(l.drop2, forward(activeFfn(l), z))))
 
 proc transformerBlockRetainedBytes*(bsz, t, d, kvHeads, dh: int): int =
   ## Estimation des activations attention Q/K/V retenues sans checkpoint.
@@ -110,11 +152,11 @@ method backward*(l: TransformerBlockLayer,gy: Tensor): Tensor =
     l.ckptX = nil
     l.ckptLens = @[]
   if l.cfg.preNorm:
-    let dz = trAdd(gy,backward(l.norm2,backward(l.ff,backward(l.drop2,gy))))
+    let dz = trAdd(gy,backward(l.norm2,backward(activeFfn(l),backward(l.drop2,gy))))
     result = trAdd(dz,backward(l.norm1,backward(l.attn,backward(l.drop1,dz))))
   else:
     let g2 = backward(l.norm2,gy)
-    let gz = trAdd(g2,backward(l.ff,backward(l.drop2,g2)))
+    let gz = trAdd(g2,backward(activeFfn(l),backward(l.drop2,g2)))
     let g1 = backward(l.norm1,gz)
     result = trAdd(g1,backward(l.attn,backward(l.drop1,g1)))
   l.live = false
@@ -125,10 +167,10 @@ proc cachedStep*(l: TransformerBlockLayer,x: Tensor,c: KVCache,revision: uint64)
   if l.cfg.preNorm:
     let a = forward(l.norm1,x)
     let z = trAdd(x,l.attn.cachedStep(a,c,revision))
-    result = trAdd(z,forward(l.ff,forward(l.norm2,z)))
+    result = trAdd(z,forward(activeFfn(l),forward(l.norm2,z)))
   else:
     let z = forward(l.norm1,trAdd(x,l.attn.cachedStep(x,c,revision)))
-    result = forward(l.norm2,trAdd(z,forward(l.ff,z)))
+    result = forward(l.norm2,trAdd(z,forward(activeFfn(l),z)))
   l.live = false
 
 proc cachedPrefill*(l: TransformerBlockLayer, x: Tensor, c: KVCache,
@@ -138,10 +180,10 @@ proc cachedPrefill*(l: TransformerBlockLayer, x: Tensor, c: KVCache,
   if l.cfg.preNorm:
     let a = forward(l.norm1, x)
     let z = trAdd(x, l.attn.cachedPrefill(a, c, revision))
-    result = trAdd(z, forward(l.ff, forward(l.norm2, z)))
+    result = trAdd(z, forward(activeFfn(l), forward(l.norm2, z)))
   else:
     let z = forward(l.norm1, trAdd(x, l.attn.cachedPrefill(x, c, revision)))
-    result = forward(l.norm2, trAdd(z, forward(l.ff, z)))
+    result = forward(l.norm2, trAdd(z, forward(activeFfn(l), z)))
   l.live = false
 
 proc cachedStep*(l: TransformerBlockLayer, x: Tensor, c: PagedKVCache,
@@ -151,10 +193,10 @@ proc cachedStep*(l: TransformerBlockLayer, x: Tensor, c: PagedKVCache,
   if l.cfg.preNorm:
     let a = forward(l.norm1, x)
     let z = trAdd(x, l.attn.cachedStep(a, c, revision))
-    result = trAdd(z, forward(l.ff, forward(l.norm2, z)))
+    result = trAdd(z, forward(activeFfn(l), forward(l.norm2, z)))
   else:
     let z = forward(l.norm1, trAdd(x, l.attn.cachedStep(x, c, revision)))
-    result = forward(l.norm2, trAdd(z, forward(l.ff, z)))
+    result = forward(l.norm2, trAdd(z, forward(activeFfn(l), z)))
   l.live = false
 
 proc cachedPrefill*(l: TransformerBlockLayer, x: Tensor, c: PagedKVCache,
@@ -164,10 +206,10 @@ proc cachedPrefill*(l: TransformerBlockLayer, x: Tensor, c: PagedKVCache,
   if l.cfg.preNorm:
     let a = forward(l.norm1, x)
     let z = trAdd(x, l.attn.cachedPrefill(a, c, revision))
-    result = trAdd(z, forward(l.ff, forward(l.norm2, z)))
+    result = trAdd(z, forward(activeFfn(l), forward(l.norm2, z)))
   else:
     let z = forward(l.norm1, trAdd(x, l.attn.cachedPrefill(x, c, revision)))
-    result = forward(l.norm2, trAdd(z, forward(l.ff, z)))
+    result = forward(l.norm2, trAdd(z, forward(activeFfn(l), z)))
   l.live = false
 
 type DecoderBlockLayer* = ref object of Layer

@@ -6,11 +6,23 @@ import ../layer
 type
   ActivationCtx* = ref object of LayerCtx
     cacheY*: Tensor
+    cacheX: Tensor
 
   ActivationLayer* = ref object of Layer
-    actName*: string ## "relu" | "sigmoid" | "tanh" — sérialisable (checkpoints)
+    actName*: string ## "relu" | "sigmoid" | "tanh" | "gelu" — sérialisable
     act: proc(x: Tensor): Tensor {.gcsafe.}
     bwdMask: proc(y, g: Tensor): Tensor {.gcsafe.}
+
+proc geluApprox*(x: Tensor): Tensor =
+  ## Approximation tanh (même formule que `saGelu` / ONNX Gelu approximatif).
+  result = empty(x.shape)
+  let xc = x.contiguous
+  let px = xc.basePtr
+  let pr = result.basePtr
+  let c = sqrt(2.0 / PI)
+  for i in 0..<x.numel:
+    let v = float64(px[i])
+    pr[i] = Scalar(0.5 * v * (1.0 + tanh(c * (v + 0.044715 * v * v * v))))
 
 # ============================================================ Activations
 proc activationLayer*(act: string, name = ""): ActivationLayer =
@@ -36,6 +48,17 @@ proc activationLayer*(act: string, name = ""): ActivationLayer =
       for i in 0..<g.numel:
         let v = y.basePtr[i]
         result.basePtr[i] = g.basePtr[i] * (1.0 - v * v)
+  of "gelu", "gelu_tanh":
+    # ONNX Gelu defaults to the exact erf form; tanh is opt-in.
+    if act == "gelu_tanh":
+      result.act = proc(x: Tensor): Tensor {.gcsafe.} = geluApprox(x)
+    else:
+      result.act = proc(x: Tensor): Tensor {.gcsafe.} =
+        result = empty(x.shape)
+        let xc = x.contiguous
+        for i in 0..<x.numel:
+          let v = float64(xc.basePtr[i])
+          result.basePtr[i] = Scalar(0.5 * v * (1.0 + erf(v / sqrt(2.0))))
   else:
     raise newException(ValueError, "activation inconnue: " & act)
 
@@ -43,11 +66,25 @@ proc forwardActCtx(l: ActivationLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCt
   var y: Tensor
   noGrad:
     y = l.act(x)
-  (y, LayerCtx(ActivationCtx(cacheY: y)))
+  (y, LayerCtx(ActivationCtx(cacheY: y, cacheX: (if l.actName in ["gelu", "gelu_tanh"]: x else: nil))))
 
 proc backwardActCtx(l: ActivationLayer, ctx: LayerCtx, gy: Tensor): Tensor =
   let c = ActivationCtx(ctx)
-  l.bwdMask(c.cacheY, gy)
+  if l.actName in ["gelu", "gelu_tanh"]:
+    result = empty(gy.shape)
+    let xc = c.cacheX.contiguous
+    let gc = gy.contiguous
+    for i in 0..<gy.numel:
+      let v = float64(xc.basePtr[i])
+      let d = if l.actName == "gelu":
+                0.5 * (1.0 + erf(v / sqrt(2.0))) + v * exp(-v*v/2.0) / sqrt(2.0*PI)
+              else:
+                let k = sqrt(2.0/PI)
+                let h = tanh(k*(v+0.044715*v*v*v))
+                0.5*(1.0+h) + 0.5*v*(1.0-h*h)*k*(1.0+3.0*0.044715*v*v)
+      result.basePtr[i] = Scalar(d) * gc.basePtr[i]
+  else:
+    result = l.bwdMask(c.cacheY, gy)
 
 method forwardCtx*(l: ActivationLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   forwardActCtx(l, x)

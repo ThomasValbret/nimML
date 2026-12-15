@@ -10,7 +10,7 @@ import ../nn/architectures/mlp
 import ../nn/architectures/rnn
 import ../nn/architectures/cnn
 import ../nn/architectures/transformer/[blocks, models]
-import ../nn/layers/[position, feedforward, sequence_norm]
+import ../nn/layers/[position, feedforward, sequence_norm, rope]
 
 proc checkArch(ok: bool, msg: string) =
   if not ok: raise newException(ValueError, msg)
@@ -83,6 +83,8 @@ proc parseFfnKind(s: string): FfnKind =
   else: raise newException(ValueError, "FfnKind inconnu: " & s)
 
 proc cfgToJson(cfg: TransformerConfig): JsonNode =
+  if cfg.ffnBackend != fbDense:
+    raise newException(ValueError, "MoE architecture serialization is not supported yet")
   %*{
     "d": cfg.d,
     "heads": cfg.heads,
@@ -95,6 +97,10 @@ proc cfgToJson(cfg: TransformerConfig): JsonNode =
     "dropout": cfg.dropout,
     "eps": cfg.eps,
     "ropeBase": cfg.ropeBase,
+    "rope": {"base": cfg.rope.base, "layout": $cfg.rope.layout,
+              "scaling": $cfg.rope.scaling, "scale": cfg.rope.scale,
+              "originalLen": cfg.rope.originalLen,
+              "yarnBetaFast": cfg.rope.yarnBetaFast, "yarnBetaSlow": cfg.rope.yarnBetaSlow},
     "window": cfg.window
   }
 
@@ -110,6 +116,15 @@ proc cfgFromJson(n: JsonNode): TransformerConfig =
   if n.hasKey("eps"): result.eps = n["eps"].getFloat()
   if n.hasKey("ropeBase"): result.ropeBase = n["ropeBase"].getFloat()
   if n.hasKey("window"): result.window = n["window"].getInt()
+  if n.hasKey("rope"):
+    let r = n["rope"]
+    let base = r["base"].getFloat()
+    if base != 0.0:
+      result.rope = ropeConfig(base,
+        scaling = parseEnum[RopeScalingKind](r["scaling"].getStr()),
+        scale = r["scale"].getFloat(), originalLen = r["originalLen"].getInt(),
+        yarnBetaFast = r["yarnBetaFast"].getFloat(), yarnBetaSlow = r["yarnBetaSlow"].getFloat(),
+        layout = parseEnum[RopeLayout](r["layout"].getStr()))
 
 proc describeLayer*(l: Layer): JsonNode =
   ## Sérialise une couche connue ; lève si type non supporté.
