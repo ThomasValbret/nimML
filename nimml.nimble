@@ -6,6 +6,7 @@ srcDir = "src"
 requires "nim >= 2.4.0"
 
 task test, "Run all NimML tests (portable baseline)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_multicore tests/test_multicore.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t2 tests/test_t2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t3 tests/test_t3.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_tensor_safety tests/test_tensor_safety.nim"
@@ -65,7 +66,6 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_recurrent tests/test_recurrent.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_ssm_scan tests/test_ssm_scan.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_ssm_parallel tests/test_ssm_parallel.nim"
-  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_multicore tests/test_multicore.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_mlp_fused tests/test_mlp_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_train_fused tests/test_train_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_vae_latent tests/test_vae_latent.nim"
@@ -83,6 +83,7 @@ task test, "Run all NimML tests (portable baseline)":
 # M9: même compilation portable ; AVX2/FMA via TU isolée + dispatch runtime.
 # Exige un CPU AVX2/FMA (le job CI avx2 vérifie /proc/cpuinfo).
 task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_multicore tests/test_multicore.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_t2 tests/test_t2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_t3 tests/test_t3.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_tensor_safety tests/test_tensor_safety.nim"
@@ -142,7 +143,6 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_recurrent tests/test_recurrent.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_ssm_scan tests/test_ssm_scan.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_ssm_parallel tests/test_ssm_parallel.nim"
-  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_multicore tests/test_multicore.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_mlp_fused tests/test_mlp_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_train_fused tests/test_train_fused.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_vae_latent tests/test_vae_latent.nim"

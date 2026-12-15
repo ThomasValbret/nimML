@@ -1,9 +1,10 @@
 ## CPU multicore: worker execution, backend propagation and numerical parity.
-import std/[atomics, math]
+import std/[atomics, math, tables]
 import nimml
 import nimml/nn/layers/attention/dense
 import nimml/nn/layers/attention/online
 import nimml/nn/architectures/ssm
+import nimml/nn/architectures/transformer/kv_paged
 
 proc values(shape: openArray[int], scale = 0.125): Tensor =
   result = empty(shape)
@@ -129,6 +130,63 @@ proc testSsm(serial,multi: ExecutionContext) =
     ssmScanSequential(y1,a,b,c,skip,x,h0,h1)
   same(y1,y2)
   same(h1,h2)
+  let gy = values(x.shape)
+  let ga1 = full(a.shape,0.01); let ga2 = full(a.shape,0.01)
+  let gb1 = full(a.shape,0.01); let gb2 = full(a.shape,0.01)
+  let gc1 = full(c.shape,0.01); let gc2 = full(c.shape,0.01)
+  let gd1 = full(skip.shape,0.01); let gd2 = full(skip.shape,0.01)
+  let gx1 = full(x.shape,0.01); let gx2 = full(x.shape,0.01)
+  let gh1 = full(h0.shape,0.01); let gh2 = full(h0.shape,0.01)
+  withContext(serial):
+    ssmScanSequentialBwd(gy,a,b,c,skip,x,h0,h1,ga1,gb1,gc1,gd1,gx1,gh1)
+  withContext(multi):
+    ssmScanSequentialBwd(gy,a,b,c,skip,x,h0,h1,ga2,gb2,gc2,gd2,gx2,gh2)
+  for (p,q) in [(ga1,ga2),(gb1,gb2),(gc1,gc2),(gd1,gd2),(gx1,gx2),(gh1,gh2)]:
+    same(p,q)
+
+proc testPaged(serial,multi: ExecutionContext) =
+  let l = attention(32,4,2,causal=true,window=17)
+  l.training = false
+  for ring in [false,true]:
+    let c1 = newPagedKVCache(l,2,67,pageSize=7,ring=ring)
+    let c2 = newPagedKVCache(l,2,67,pageSize=7,ring=ring)
+    let x = values([2,65,32])
+    var a,b: Tensor
+    withContext(serial): a = cachedPrefill(l,x,c1,0)
+    withContext(multi): b = cachedPrefill(l,x,c2,0)
+    same(a,b)
+    for _ in 0..<(if ring: 9 else: 2):
+      let token = values([2,1,32])
+      withContext(serial): a = cachedStep(l,token,c1,0)
+      withContext(multi): b = cachedStep(l,token,c2,0)
+      same(a,b)
+    doAssert c1.materializeCalls == 0 and c2.materializeCalls == 0
+
+proc testOptim(serial,multi: ExecutionContext) =
+  for kind in [oSGD,oRMSProp,oAdam,oAdamW]:
+    proc build(): Optimizer =
+      case kind
+      of oSGD: sgd(lr=0.01,momentum=0.9,wd=0.01)
+      of oRMSProp: rmsprop(lr=0.01,wd=0.01)
+      of oAdam: adam(lr=0.01,wd=0.01)
+      of oAdamW: adamw(lr=0.01,wd=0.01)
+    let o1 = build()
+    let o2 = build()
+    let p1 = values([65539])
+    let p2 = values([65539])
+    for i in 0..<3:
+      let g1 = values(p1.shape,0.07)
+      let g2 = values(p2.shape,0.07)
+      withContext(serial):
+        if i == 0: step(o1,[p1],[g1])
+        else: fusedStep(o1,[p1],[g1])
+      withContext(multi):
+        if i == 0: step(o2,[p2],[g2])
+        else: fusedStep(o2,[p2],[g2])
+      same(p1,p2)
+      same(g1,g2)
+      for k,t in o1.stateM: same(t,o2.stateM[k])
+      for k,t in o1.stateV: same(t,o2.stateV[k])
 
 for backend in [backendScalar,backendAuto]:
   let serial = newExecutionContext(threads=1,backend=backend,deterministic=true)
@@ -140,6 +198,8 @@ for backend in [backendScalar,backendAuto]:
       testQuant(serial,multi)
       testAttention(serial,multi)
       testSsm(serial,multi)
+      testPaged(serial,multi)
+      testOptim(serial,multi)
     finally:
       shutdown(multi)
   shutdown(serial)
