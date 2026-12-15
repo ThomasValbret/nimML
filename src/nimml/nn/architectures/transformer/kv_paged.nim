@@ -3,6 +3,7 @@
 ## dense du contexte. `materialize` reste disponible comme oracle de tests.
 import std/math
 import ../../../core/[alloc, tensor]
+import ../../../parallel/pool
 import ../../transformer_ops
 import ../../attention
 
@@ -141,52 +142,60 @@ proc coreFromPages*(l: AttentionLayer; q: Tensor; c: PagedKVCache;
   let absOldest = c.absPos - keyCount
   result.y = zeros([bsz, tq, d])
   result.active = newSeq[bool](bsz * tq)
-  var outAcc = newSeq[float64](dh)
-  # Tuile ≈ pageSize pour localité ; le ring peut fragmenter physiquement.
+  if bsz == 0 or tq == 0: return
+  let yOut = result.y
+  let activePtr = cast[ptr UncheckedArray[bool]](addr result.active[0])
   let tile = max(1, c.pageSize)
-  for b in 0..<bsz:
-    for i in 0..<tq:
-      for h in 0..<l.heads:
-        let kh = h div (l.heads div l.kvHeads)
-        let qi = (b * tq + i) * d + h * dh
-        let qp = offsetPtr(q.basePtr, qi)
-        var m = -Inf
-        var ell = 0.0
-        for z in 0..<dh: outAcc[z] = 0.0
-        var saw = false
-        var j0 = 0
-        while j0 < keyCount:
-          let j1 = min(keyCount, j0 + tile)
-          var mTile = -Inf
-          for j in j0..<j1:
-            if not allowed(l, i, j, qo, ko): continue
-            let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
-            let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
-            trCheck(s > -Inf and s < Inf, "non-finite paged attention score")
-            mTile = max(mTile, s)
-          if mTile == -Inf:
-            j0 = j1
-            continue
-          let mNew = max(m, mTile)
-          let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
-          ell *= alpha
-          for z in 0..<dh: outAcc[z] *= alpha
-          for j in j0..<j1:
-            if not allowed(l, i, j, qo, ko): continue
-            let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
-            let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
-            let p = exp(s - mNew)
-            ell += p
-            for z in 0..<dh:
-              outAcc[z] += p * float64(kv.v[z])
-          m = mNew
-          saw = true
+  # Cache pages are read-only during this synchronous job. Each head writes
+  # its own output slice; only head zero writes the head-independent mask.
+  parallelForWork(bsz*tq*l.heads, float64(bsz)*float64(tq)*float64(l.heads)*
+                  float64(keyCount)*float64(dh), proc(t0, t1: int) {.gcsafe.} =
+    var outAcc = newSeq[float64](dh)
+    for task in t0..<t1:
+      let h = task mod l.heads
+      let i = (task div l.heads) mod tq
+      let b = task div l.heads div tq
+      let kh = h div (l.heads div l.kvHeads)
+      let qi = (b * tq + i) * d + h * dh
+      let qp = offsetPtr(q.basePtr, qi)
+      var m = -Inf
+      var ell = 0.0
+      for z in 0..<dh: outAcc[z] = 0.0
+      var saw = false
+      var j0 = 0
+      while j0 < keyCount:
+        let j1 = min(keyCount, j0 + tile)
+        var mTile = -Inf
+        for j in j0..<j1:
+          if not allowed(l, i, j, qo, ko): continue
+          let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
+          let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
+          trCheck(s > -Inf and s < Inf, "non-finite paged attention score")
+          mTile = max(mTile, s)
+        if mTile == -Inf:
           j0 = j1
-        if not saw or ell == 0.0: continue
-        result.active[b * tq + i] = true
-        let inv = 1.0 / ell
-        for z in 0..<dh:
-          result.y.basePtr[qi + z] = Scalar(outAcc[z] * inv)
+          continue
+        let mNew = max(m, mTile)
+        let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
+        ell *= alpha
+        for z in 0..<dh: outAcc[z] *= alpha
+        for j in j0..<j1:
+          if not allowed(l, i, j, qo, ko): continue
+          let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
+          let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
+          let p = exp(s - mNew)
+          ell += p
+          for z in 0..<dh:
+            outAcc[z] += p * float64(kv.v[z])
+        m = mNew
+        saw = true
+        j0 = j1
+      if not saw or ell == 0.0: continue
+      if h == 0: activePtr[b * tq + i] = true
+      let inv = 1.0 / ell
+      for z in 0..<dh:
+        yOut.basePtr[qi + z] = Scalar(outAcc[z] * inv)
+  )
 
 proc cachedStep*(l: AttentionLayer, x: Tensor, c: PagedKVCache,
                  revision: uint64): Tensor =

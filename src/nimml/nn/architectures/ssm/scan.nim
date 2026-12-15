@@ -13,6 +13,7 @@
 ##
 ## Pas d'allocation dans la boucle temps : buffers préalloués par l'appelant.
 import ../../../core/[alloc, tensor]
+import ../../../parallel/pool
 
 proc ssmScanSequential*(
     y: Tensor;
@@ -46,14 +47,19 @@ proc ssmScanSequential*(
   let pD = if useSkip: dSkip.basePtr else: nil
   let pX = if useSkip: x.basePtr else: nil
 
-  # hPrev scratch on stack for small N, else use first row pattern via locals
-  var hPrev = newSeq[Scalar](N)
-
-  for bi in 0..<B:
-    for d in 0..<D:
+  let pH0 = if h0 != nil: h0.basePtr else: nil
+  var independent = not sameBuffer(y, hSeq)
+  for input in [aBar, buX, c, dSkip, x, h0]:
+    if sameBuffer(y, input) or sameBuffer(hSeq, input): independent = false
+  let work = if independent: float64(B)*float64(T)*float64(D)*float64(N) else: 0.0
+  # Serial recurrence in time, parallel across independent (batch, channel).
+  parallelForWork(B*D, work, proc(t0, t1: int) {.gcsafe.} =
+    var hPrev = newSeq[Scalar](N)
+    for task in t0..<t1:
+      let bi = task div D
+      let d = task mod D
       # load h0
-      if h0 != nil:
-        let pH0 = h0.basePtr
+      if pH0 != nil:
         let off0 = (bi * D + d) * N
         for n in 0..<N: hPrev[n] = pH0[off0 + n]
       else:
@@ -71,6 +77,7 @@ proc ssmScanSequential*(
         if useSkip:
           acc += pD[d] * pX[(bi * T + t) * D + d]
         pY[(bi * T + t) * D + d] = acc
+  )
 
 proc ssmScanSequentialFinalState*(hOut, hSeq: Tensor) =
   ## Copie h_T depuis hSeq [B,T,D,N] vers hOut [B,D,N].
@@ -121,7 +128,8 @@ proc ssmScanSequentialBwd*(
   if h0 != nil:
     doAssert gH0 != nil and gH0.shape == @[B, D, N]
 
-  let pGy = gy.contiguous.basePtr
+  let gyContig = gy.contiguous
+  let pGy = gyContig.basePtr
   let pA = aBar.basePtr
   let pH = hSeq.basePtr
   let pC = c.basePtr
@@ -135,51 +143,92 @@ proc ssmScanSequentialBwd*(
   let pH0 = if h0 != nil: h0.basePtr else: nil
   let pGH0 = if gH0 != nil: gH0.basePtr else: nil
 
-  var gh = newSeq[Scalar](N)      # adjoint courant
-  var hPrev = newSeq[Scalar](N)
+  # Shared reductions (gC across channels and gD across batch/time)
+  # are performed in separate ownership-preserving passes. Alias cases
+  # keep the original serial interleaving and arithmetic order.
+  let outputs = [gaBar,gBuX,gC,gDSkip,gX,gH0]
+  let inputs = [gyContig,aBar,buX,c,dSkip,x,h0,hSeq]
+  var independent = true
+  for i, outTensor in outputs:
+    if outTensor == nil: continue
+    if not outTensor.isContiguous: independent = false
+    for input in inputs:
+      if sameBuffer(outTensor,input): independent = false
+    for j in 0..<i:
+      if sameBuffer(outTensor,outputs[j]): independent = false
+  let work = float64(B)*float64(T)*float64(D)*float64(N)
+  let separateReductions = independent and B*D > 1 and work >= 65536.0
+  parallelForWork(B*D, (if separateReductions: work else: 0.0),
+    proc(t0,t1: int) {.gcsafe.} =
+      var gh = newSeq[Scalar](N)
+      var hPrev = newSeq[Scalar](N)
+      for task in t0..<t1:
+        let bi = task div D
+        let d = task mod D
+        for n in 0..<N: gh[n] = Scalar(0)
 
-  for bi in 0..<B:
-    for d in 0..<D:
-      for n in 0..<N: gh[n] = Scalar(0)
+        for t in countdown(T - 1, 0):
+          let base = ((bi * T + t) * D + d) * N
+          let cBase = (bi * T + t) * N
+          let gyd = pGy[(bi * T + t) * D + d]
 
-      for t in countdown(T - 1, 0):
-        let base = ((bi * T + t) * D + d) * N
-        let cBase = (bi * T + t) * N
-        let gyd = pGy[(bi * T + t) * D + d]
+          # y = ⟨C, h⟩ + D x  →  gC += gy * h ; gh += gy * C ; gD/gX
+          for n in 0..<N:
+            let ht = pH[base + n]
+            if not separateReductions: pGC[cBase + n] += gyd * ht
+            gh[n] += gyd * pC[cBase + n]
 
-        # y = ⟨C, h⟩ + D x  →  gC += gy * h ; gh += gy * C ; gD/gX
-        for n in 0..<N:
-          let ht = pH[base + n]
-          pGC[cBase + n] += gyd * ht
-          gh[n] += gyd * pC[cBase + n]
+          if useSkip:
+            let xv = pX[(bi * T + t) * D + d]
+            if not separateReductions: pGD[d] += gyd * xv
+            pGX[(bi * T + t) * D + d] += gyd * pD[d]
 
-        if useSkip:
-          let xv = pX[(bi * T + t) * D + d]
-          pGD[d] += gyd * xv
-          pGX[(bi * T + t) * D + d] += gyd * pD[d]
+          # h_t = ABar ⊙ h_{t-1} + BuX
+          # resolve h_{t-1}
+          if t > 0:
+            let prevBase = ((bi * T + (t - 1)) * D + d) * N
+            for n in 0..<N: hPrev[n] = pH[prevBase + n]
+          elif pH0 != nil:
+            let off0 = (bi * D + d) * N
+            for n in 0..<N: hPrev[n] = pH0[off0 + n]
+          else:
+            for n in 0..<N: hPrev[n] = Scalar(0)
 
-        # h_t = ABar ⊙ h_{t-1} + BuX
-        # resolve h_{t-1}
-        if t > 0:
-          let prevBase = ((bi * T + (t - 1)) * D + d) * N
-          for n in 0..<N: hPrev[n] = pH[prevBase + n]
-        elif pH0 != nil:
+          for n in 0..<N:
+            let ght = gh[n]
+            pGA[base + n] += ght * hPrev[n]
+            pGBu[base + n] += ght
+            # gh for previous step: ABar * gh
+            gh[n] = ght * pA[base + n]
+
+        if pGH0 != nil:
           let off0 = (bi * D + d) * N
-          for n in 0..<N: hPrev[n] = pH0[off0 + n]
-        else:
-          for n in 0..<N: hPrev[n] = Scalar(0)
-
-        for n in 0..<N:
-          let ght = gh[n]
-          pGA[base + n] += ght * hPrev[n]
-          pGBu[base + n] += ght
-          # gh for previous step: ABar * gh
-          gh[n] = ght * pA[base + n]
-
-      if pGH0 != nil:
-        let off0 = (bi * D + d) * N
-        for n in 0..<N:
-          pGH0[off0 + n] += gh[n]
+          for n in 0..<N:
+            pGH0[off0 + n] += gh[n]
+  )
+  if separateReductions:
+    # Each (batch,time) owns its entire gC row; sum channels in original order.
+    parallelForWork(B*T, work, proc(t0,t1: int) {.gcsafe.} =
+      for task in t0..<t1:
+        let bi = task div T
+        let t = task mod T
+        let cBase = task * N
+        for d in 0..<D:
+          let base = ((bi*T+t)*D+d)*N
+          let gyd = pGy[(bi*T+t)*D+d]
+          for n in 0..<N:
+            pGC[cBase+n] += gyd*pH[base+n]
+    )
+    if useSkip:
+      # Each channel owns its gD scalar; batch then descending time as before.
+      parallelForWork(D, float64(B)*float64(T)*float64(D),
+        proc(t0,t1: int) {.gcsafe.} =
+          for d in t0..<t1:
+            for bi in 0..<B:
+              for t in countdown(T-1,0):
+                let off = (bi*T+t)*D+d
+                pGD[d] += pGy[off]*pX[off]
+      )
 
 proc ssmScanParallel*(
     y: Tensor;
@@ -217,15 +266,26 @@ proc ssmScanParallel*(
   let pX = if useSkip: x.basePtr else: nil
   let pH0 = if h0 != nil: h0.basePtr else: nil
 
-  # Double buffers [T, N] — une alloc hors boucle temps / canaux.
-  var bufA0 = newSeq[Scalar](T * N)
-  var bufB0 = newSeq[Scalar](T * N)
-  var bufA1 = newSeq[Scalar](T * N)
-  var bufB1 = newSeq[Scalar](T * N)
-  var h0v = newSeq[Scalar](N)
-
-  for bi in 0..<B:
-    for d in 0..<D:
+  if T == 0 or N == 0:
+    ssmScanSequential(y, aBar, buX, c, dSkip, x, h0, hSeq)
+    return
+  var independent = not sameBuffer(y, hSeq)
+  for input in [aBar, buX, c, dSkip, x, h0]:
+    if sameBuffer(y, input) or sameBuffer(hSeq, input): independent = false
+  # Bound private scratch to 1 MiB per active chunk. Long contexts keep
+  # the previous serial associative implementation, without multiplying RAM.
+  let work = if independent and T*N <= 65536:
+    float64(B)*float64(T)*float64(D)*float64(N)
+  else: 0.0
+  parallelForWork(B*D, work, proc(t0, t1: int) {.gcsafe.} =
+    var bufA0 = newSeq[Scalar](T * N)
+    var bufB0 = newSeq[Scalar](T * N)
+    var bufA1 = newSeq[Scalar](T * N)
+    var bufB1 = newSeq[Scalar](T * N)
+    var h0v = newSeq[Scalar](N)
+    for task in t0..<t1:
+      let bi = task div D
+      let d = task mod D
       if pH0 != nil:
         let off0 = (bi * D + d) * N
         for n in 0..<N: h0v[n] = pH0[off0 + n]
@@ -278,6 +338,7 @@ proc ssmScanParallel*(
         if useSkip:
           acc += pD[d] * pX[(bi * T + t) * D + d]
         pY[(bi * T + t) * D + d] = acc
+  )
 
 proc ssmScanStep*(
     y: Tensor;

@@ -9,6 +9,7 @@
 ## POSIX n'exigent pas de deinit strict ; on évite surtout des threads orphelins).
 ## Nested `parallelFor*` depuis un worker s'exécute toujours en série.
 import std/[locks, cpuinfo, exitprocs]
+import ../backend/dispatch
 
 const
   MaxWorkers* = 63
@@ -27,6 +28,7 @@ type
     initialized, stopping, workerFailed: bool
     workerMsg: string
     job: JobFn
+    jobIsa: CpuIsa
     ranges: array[MaxWorkers, tuple[a, b: int]]
     workers: array[MaxWorkers, Thread[WorkerArg]]
   WorkerArg = object
@@ -88,12 +90,18 @@ proc workerMain(arg: WorkerArg) {.thread.} =
         break
       seen = p.generation
       let fn = p.job
+      let isa = p.jobIsa
       let (a, b) = p.ranges[arg.id]
       release(p.jobLock)
       var failed = false
       var localMsg = ""
       try:
-        if fn != nil and a < b: fn(a, b)
+        if fn != nil and a < b:
+          setThreadIsaOverride(isa)
+          try:
+            fn(a, b)
+          finally:
+            clearThreadIsaOverride()
       except CatchableError as e:
         # Copy the message before leaving this thread; do not move the exception.
         failed = true
@@ -171,6 +179,7 @@ proc parallelForChunks*(p: ThreadPool, nTasks: int, fn: JobFn) {.gcsafe.} =
       p.workerFailed = false
       p.workerMsg = ""
       p.job = fn
+      p.jobIsa = activeIsa()
       inc p.generation
       broadcast(p.workReady)
       release(p.jobLock)
@@ -233,6 +242,15 @@ proc parallelForChunks*(nTasks: int, fn: JobFn) {.gcsafe.} =
 
 proc parallelFor*(n: int, fn: JobFn) {.gcsafe.} =
   parallelFor(resolvePool(), n, fn)
+
+proc parallelForWork*(nTasks: int, estimatedWork: float64, fn: JobFn) {.gcsafe.} =
+  ## Independent tasks with an estimate of scalar work, not just task count.
+  ## Small jobs and nested jobs retain the serial path; no new pool is created.
+  if nTasks <= 0 or fn == nil: return
+  if inWorker or nTasks == 1 or estimatedWork < 65536.0:
+    fn(0, nTasks)
+  else:
+    parallelForChunks(nTasks, fn)
 
 proc shutdownPool*() {.gcsafe.} =
   ## Arrête le pool défaut process (recréé paresseusement au prochain usage).

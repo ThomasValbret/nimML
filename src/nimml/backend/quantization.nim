@@ -12,6 +12,8 @@
 ## INT8 : packing row-major [out][in] + noyaux VNNI/NEON (dispatch matériel).
 import std/math
 import ../core/[alloc, tensor]
+import ../parallel/pool
+import ./dispatch
 import ../ops/nn_layers
 import ../nn/transformer_ops
 import ../nn/[attention, transformer, transformer_models, model]
@@ -100,49 +102,72 @@ proc weightCode(l: QuantLinearLayer, i: int): int =
   elif i mod 2 == 0: int(l.codes[i div 2] and 0x0F'u8)-7
   else: int(l.codes[i div 2] shr 4)-7
 
-proc forwardInt8Fast(l: QuantLinearLayer; xRow, yRow: ptr UncheckedArray[Scalar]) =
-  ## GEMV INT8 vectorisé (x86 AVX-512 / ARM NEON) ou repli scalaire.
+proc forwardInt8Range(xRow, yRow: ptr UncheckedArray[Scalar];
+                      packed: ptr UncheckedArray[int8];
+                      scales, bias: ptr UncheckedArray[Scalar];
+                      inF, first, last: int; useSimd: bool) =
+  ## Every output channel is independent; keep SIMD on each contiguous range.
   when defined(amd64) or defined(i386):
-    if hardwareAvx512Fma() and l.packedI8.len == l.inF * l.outF:
-      nml_int8_gemv_f32(yRow, xRow,
-        cast[ptr UncheckedArray[int8]](addr l.packedI8[0]),
-        cast[ptr UncheckedArray[Scalar]](addr l.scales[0]),
-        l.bias.basePtr, l.inF.int64, l.outF.int64)
+    if useSimd:
+      nml_int8_gemv_f32(offsetPtr(yRow, first), xRow,
+        offsetPtr(packed, first * inF), offsetPtr(scales, first),
+        offsetPtr(bias, first), inF.int64, (last-first).int64)
       return
   when defined(arm64) or defined(aarch64):
-    if hardwareNeon() and l.packedI8.len == l.inF * l.outF:
-      nml_neon_int8_gemv_f32(yRow, xRow,
-        cast[ptr UncheckedArray[int8]](addr l.packedI8[0]),
-        cast[ptr UncheckedArray[Scalar]](addr l.scales[0]),
-        l.bias.basePtr, l.inF.int64, l.outF.int64)
+    if useSimd:
+      nml_neon_int8_gemv_f32(offsetPtr(yRow, first), xRow,
+        offsetPtr(packed, first * inF), offsetPtr(scales, first),
+        offsetPtr(bias, first), inF.int64, (last-first).int64)
       return
-  for j in 0..<l.outF:
+  for j in first..<last:
     var sum = 0.0
-    let base = j * l.inF
-    for i in 0..<l.inF:
-      sum += float64(xRow[i]) * float64(l.packedI8[base + i])
-    yRow[j] = Scalar(sum * float64(l.scales[j]) + float64(l.bias.basePtr[j]))
+    let base = j * inF
+    for i in 0..<inF:
+      sum += float64(xRow[i]) * float64(packed[base + i])
+    yRow[j] = Scalar(sum * float64(scales[j]) + float64(bias[j]))
 
 method forward*(l: QuantLinearLayer, x: Tensor): Tensor =
   trCheck(not l.training and x.shape.len in {2, 3} and x.shape[^1] == l.inF,
           "quantized linear is eval only")
   let xc = x.contiguous
-  let rows = x.numel div l.inF
+  let inF = l.inF
+  let outF = l.outF
+  let rows = x.numel div inF
   var sh = x.shape
-  sh[^1] = l.outF
+  sh[^1] = outF
   result = empty(sh)
-  if l.bits == 8 and l.packedI8.len == l.inF * l.outF:
-    for r in 0..<rows:
-      forwardInt8Fast(l,
-        cast[ptr UncheckedArray[Scalar]](addr xc.basePtr[r * l.inF]),
-        cast[ptr UncheckedArray[Scalar]](addr result.basePtr[r * l.outF]))
-    return
-  for r in 0..<rows:
-    for j in 0..<l.outF:
-      var sum = 0.0
-      for i in 0..<l.inF:
-        sum += float64(xc.basePtr[r*l.inF+i])*float64(weightCode(l, i*l.outF+j))
-      result.basePtr[r*l.outF+j] = Scalar(sum*float64(l.scales[j])+float64(l.bias.basePtr[j]))
+  if rows == 0 or outF == 0: return
+  let px = xc.basePtr
+  let py = result.basePtr
+  let ps = cast[ptr UncheckedArray[Scalar]](unsafeAddr l.scales[0])
+  let pb = l.bias.basePtr
+  let hasPacked = l.bits == 8 and l.packedI8.len == inF * outF
+  let pw = if hasPacked:
+    cast[ptr UncheckedArray[int8]](unsafeAddr l.packedI8[0])
+  else: nil
+  # The same selected backend is used for every worker and for the serial path.
+  let isa = activeIsa()
+  let useSimd = (isa == isaAvx512Fma and hardwareAvx512Fma()) or
+                (isa == isaNeon and hardwareNeon())
+  const channelsPerTask = 32
+  let tiles = (outF - 1) div channelsPerTask + 1
+  parallelForWork(rows * tiles, float64(rows)*float64(inF)*float64(outF),
+    proc(t0, t1: int) {.gcsafe.} =
+      for task in t0..<t1:
+        let r = task div tiles
+        let first = (task mod tiles) * channelsPerTask
+        let last = min(outF, first + channelsPerTask)
+        let xRow = offsetPtr(px, r * inF)
+        let yRow = offsetPtr(py, r * outF)
+        if hasPacked:
+          forwardInt8Range(xRow, yRow, pw, ps, pb, inF, first, last, useSimd)
+        else:
+          for j in first..<last:
+            var sum = 0.0
+            for i in 0..<inF:
+              sum += float64(xRow[i])*float64(weightCode(l, i*outF+j))
+            yRow[j] = Scalar(sum*float64(ps[j])+float64(pb[j]))
+  )
 
 method backward*(l: QuantLinearLayer, gy: Tensor): Tensor =
   raise newException(ValueError, "quantized projection is inference-only")

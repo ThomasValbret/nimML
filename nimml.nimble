@@ -6,6 +6,7 @@ srcDir = "src"
 requires "nim >= 2.4.0"
 
 task test, "Run all NimML tests (portable baseline)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_multicore tests/test_multicore.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t2 tests/test_t2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t3 tests/test_t3.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_tensor_safety tests/test_tensor_safety.nim"
@@ -82,6 +83,7 @@ task test, "Run all NimML tests (portable baseline)":
 # M9: même compilation portable ; AVX2/FMA via TU isolée + dispatch runtime.
 # Exige un CPU AVX2/FMA (le job CI avx2 vérifie /proc/cpuinfo).
 task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_multicore tests/test_multicore.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_t2 tests/test_t2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_t3 tests/test_t3.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_tensor_safety tests/test_tensor_safety.nim"
@@ -202,6 +204,8 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
        " -o:build/test_llama_import_asan tests/test_llama_import.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_dtype_tensorof_asan tests/test_dtype_tensorof.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_multicore_asan tests/test_multicore.nim"
 
 # M8r: bornes runtime (pas de -d:release ni -d:danger).
 task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
@@ -247,6 +251,8 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_llama_import_bounds tests/test_llama_import.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_dtype_tensorof_bounds tests/test_dtype_tensorof.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_multicore_bounds tests/test_multicore.nim"
 
 task testPoolStress, "Stress répété du pool de threads (M8r, alternative TSan)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm " &
@@ -287,3 +293,7 @@ task benchModelGraph, "Banc Sequential vs graphe linéaire (ms/pas, allocs)":
 
 task nimmlTest, "Compatibility alias for original nimblue task":
   testTask()
+
+
+task benchMulticore, "Measure multicore decode latency across thread budgets":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_multicore tools/bench_multicore.nim"

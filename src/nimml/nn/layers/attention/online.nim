@@ -8,6 +8,7 @@
 ## - tuile par défaut calibrée pour tenir K/V d'une tête dans L1 (~48 Kio).
 import std/math
 import ../../../core/[alloc, tensor]
+import ../../../parallel/pool
 import ../../transformer_ops
 import ./dense
 
@@ -53,63 +54,70 @@ proc coreOnline*(l: AttentionLayer; q, k, v: Tensor; keyCount: int;
   result.y = zeros([bsz, tq, d])
   result.active = newSeq[bool](bsz * tq)
   let scale = 1.0 / sqrt(float64(dh))
-  var outAcc = newSeq[float64](dh)
-  # Tampon de scores de la tuile courante (évite la double passe scoreDot).
-  var tileScores = newSeq[float64](tile)
-  for b in 0..<bsz:
-    let keyLimit = min(keyCount, kl[b])
-    for i in 0..<ql[b]:
-      for h in 0..<l.heads:
-        let kh = h div (l.heads div l.kvHeads)
-        let qi = (b * tq + i) * d + h * dh
-        var m = -Inf
-        var ell = 0.0
-        for z in 0..<dh: outAcc[z] = 0.0
-        var saw = false
-        var j0 = 0
-        while j0 < keyCount:
-          let j1 = min(keyCount, j0 + tile)
-          if tileFullyMasked(l, i, j0, j1, qo, ko, keyLimit):
-            j0 = j1
-            continue
-          # Une passe : scores + max local (tampon tileScores).
-          var mTile = -Inf
-          let n = j1 - j0
-          for t in 0..<n:
-            let j = j0 + t
-            tileScores[t] = -Inf
-            if j >= keyLimit or not allowed(l, i, j, qo, ko): continue
-            let ki = (b * tk + j) * kw + kh * dh
-            let s = scoreDot(q, k, qi, ki, dh, scale, bias(l, h, i, j, qo, ko))
-            trCheck(s > -Inf and s < Inf, "non-finite attention score")
-            tileScores[t] = s
-            mTile = max(mTile, s)
-          if mTile == -Inf:
-            j0 = j1
-            continue
-          let mNew = max(m, mTile)
-          let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
-          # Rescale accumulateurs précédents.
-          ell *= alpha
-          for z in 0..<dh: outAcc[z] *= alpha
-          # Contribution exp / V à partir des scores tamponnés.
-          for t in 0..<n:
-            let s = tileScores[t]
-            if s == -Inf: continue
-            let j = j0 + t
-            let ki = (b * tk + j) * kw + kh * dh
-            let p = exp(s - mNew)
-            ell += p
-            for z in 0..<dh:
-              outAcc[z] += p * float64(v.basePtr[ki + z])
-          m = mNew
-          saw = true
+  if bsz == 0 or tq == 0: return
+  let yOut = result.y
+  let activePtr = cast[ptr UncheckedArray[bool]](addr result.active[0])
+  parallelForWork(bsz*tq*l.heads, float64(bsz)*float64(tq)*float64(l.heads)*
+                  float64(keyCount)*float64(dh), proc(t0, t1: int) {.gcsafe.} =
+    var outAcc = newSeq[float64](dh)
+    var tileScores = newSeq[float64](tile)
+    for task in t0..<t1:
+      let h = task mod l.heads
+      let i = (task div l.heads) mod tq
+      let b = task div l.heads div tq
+      if i >= ql[b]: continue
+      let keyLimit = min(keyCount, kl[b])
+      let kh = h div (l.heads div l.kvHeads)
+      let qi = (b * tq + i) * d + h * dh
+      var m = -Inf
+      var ell = 0.0
+      for z in 0..<dh: outAcc[z] = 0.0
+      var saw = false
+      var j0 = 0
+      while j0 < keyCount:
+        let j1 = min(keyCount, j0 + tile)
+        if tileFullyMasked(l, i, j0, j1, qo, ko, keyLimit):
           j0 = j1
-        if not saw or ell == 0.0: continue
-        result.active[b * tq + i] = true
-        let inv = 1.0 / ell
-        for z in 0..<dh:
-          result.y.basePtr[qi + z] = Scalar(outAcc[z] * inv)
+          continue
+        # Une passe : scores + max local (tampon tileScores).
+        var mTile = -Inf
+        let n = j1 - j0
+        for t in 0..<n:
+          let j = j0 + t
+          tileScores[t] = -Inf
+          if j >= keyLimit or not allowed(l, i, j, qo, ko): continue
+          let ki = (b * tk + j) * kw + kh * dh
+          let s = scoreDot(q, k, qi, ki, dh, scale, bias(l, h, i, j, qo, ko))
+          trCheck(s > -Inf and s < Inf, "non-finite attention score")
+          tileScores[t] = s
+          mTile = max(mTile, s)
+        if mTile == -Inf:
+          j0 = j1
+          continue
+        let mNew = max(m, mTile)
+        let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
+        # Rescale accumulateurs précédents.
+        ell *= alpha
+        for z in 0..<dh: outAcc[z] *= alpha
+        # Contribution exp / V à partir des scores tamponnés.
+        for t in 0..<n:
+          let s = tileScores[t]
+          if s == -Inf: continue
+          let j = j0 + t
+          let ki = (b * tk + j) * kw + kh * dh
+          let p = exp(s - mNew)
+          ell += p
+          for z in 0..<dh:
+            outAcc[z] += p * float64(v.basePtr[ki + z])
+        m = mNew
+        saw = true
+        j0 = j1
+      if not saw or ell == 0.0: continue
+      if h == 0: activePtr[b * tq + i] = true
+      let inv = 1.0 / ell
+      for z in 0..<dh:
+        yOut.basePtr[qi + z] = Scalar(outAcc[z] * inv)
+  )
 
 proc registerOnlineAttention*() =
   ## Enregistre le noyau online auprès de la couche dense (évite import circulaire).

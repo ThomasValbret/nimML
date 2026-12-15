@@ -5,6 +5,7 @@
 ## laisse des entrées orphelines ou mal alignées.
 import std/[tables, math]
 import ../core/[alloc, tensor]
+import ../parallel/pool
 import ../ops/[simd, elementwise, reduce]
 
 type
@@ -85,6 +86,47 @@ proc warmState*(o: Optimizer, params: openArray[Tensor]) =
         o.stateM[k] = zeros(p.shape)
         o.stateV[k] = zeros(p.shape)
 
+proc momentStep(o: Optimizer; p,g,m,v: Tensor; bc1,bc2: Scalar) =
+  ## Keep parameter order (including legacy shared/tied weights). Only split
+  ## one tensor's independent elementwise state updates into aligned ranges.
+  let n = p.numel
+  if n == 0: return
+  let pp = p.basePtr
+  let pg = g.basePtr
+  let pm = if m != nil: m.basePtr else: nil
+  let pv = if v != nil: v.basePtr else: nil
+  let lr = o.lr
+  let momentum = o.momentum
+  let b1 = o.beta1
+  let b2 = o.beta2
+  let eps = o.eps
+  let wd = o.wd
+  let kind = o.kind
+  var independent = not sameBuffer(p,g)
+  for state in [m,v]:
+    if state != nil and (not state.isContiguous or state.numel != n or
+                         sameBuffer(p,state) or sameBuffer(g,state)):
+      independent = false
+  if sameBuffer(m,v): independent = false
+  const grain = 16384
+  let tiles = if independent: (n-1) div grain + 1 else: 1
+  let chunkSize = if independent: grain else: n
+  parallelForWork(tiles, float64(n), proc(t0,t1: int) {.gcsafe.} =
+    let first = t0*chunkSize
+    let count = min(n-first, (t1-t0)*chunkSize)
+    if count <= 0: return
+    let p0 = offsetPtr(pp,first)
+    let g0 = offsetPtr(pg,first)
+    case kind
+    of oSGD:
+      sgdMomPS(p0,g0,offsetPtr(pm,first),count,lr,momentum,wd)
+    of oRMSProp:
+      rmspropPS(p0,g0,offsetPtr(pv,first),count,lr,b2,eps,wd)
+    of oAdam,oAdamW:
+      adamPS(p0,g0,offsetPtr(pm,first),offsetPtr(pv,first),count,
+             lr,b1,b2,eps,bc1,bc2,wd,kind == oAdamW)
+  )
+
 proc step*(o: Optimizer, params, grads: openArray[Tensor]) =
   doAssert params.len == grads.len, "step: params/grads de tailles différentes"
   inc o.t
@@ -108,19 +150,15 @@ proc step*(o: Optimizer, params, grads: openArray[Tensor]) =
         axpy(p, g, -o.lr)
       else:
         if not o.stateM.hasKey(key): o.stateM[key] = zeros(p.shape)
-        sgdMomPS(p.basePtr, g.basePtr, o.stateM[key].basePtr, n,
-                 o.lr, o.momentum, o.wd)
+        momentStep(o,p,g,o.stateM[key],nil,bc1,bc2)
     of oRMSProp:
       if not o.stateV.hasKey(key): o.stateV[key] = zeros(p.shape)
-      rmspropPS(p.basePtr, g.basePtr, o.stateV[key].basePtr, n,
-                o.lr, o.beta2, o.eps, o.wd)
+      momentStep(o,p,g,nil,o.stateV[key],bc1,bc2)
     of oAdam, oAdamW:
       if not o.stateM.hasKey(key):
         o.stateM[key] = zeros(p.shape)
         o.stateV[key] = zeros(p.shape)
-      adamPS(p.basePtr, g.basePtr, o.stateM[key].basePtr, o.stateV[key].basePtr,
-             n, o.lr, o.beta1, o.beta2, o.eps, bc1, bc2, o.wd,
-             o.kind == oAdamW)
+      momentStep(o,p,g,o.stateM[key],o.stateV[key],bc1,bc2)
 
 proc gradNorm*(params, grads: openArray[Tensor]): Scalar =
   var total: float64 = 0
@@ -178,19 +216,15 @@ proc fusedStep*(o: Optimizer, params, grads: openArray[Tensor],
         axpy(p, g, -o.lr)
       else:
         if not o.stateM.hasKey(key): o.stateM[key] = zeros(p.shape)
-        sgdMomPS(p.basePtr, g.basePtr, o.stateM[key].basePtr, n,
-                 o.lr, o.momentum, o.wd)
+        momentStep(o,p,g,o.stateM[key],nil,bc1,bc2)
     of oRMSProp:
       if not o.stateV.hasKey(key): o.stateV[key] = zeros(p.shape)
-      rmspropPS(p.basePtr, g.basePtr, o.stateV[key].basePtr, n,
-                o.lr, o.beta2, o.eps, o.wd)
+      momentStep(o,p,g,nil,o.stateV[key],bc1,bc2)
     of oAdam, oAdamW:
       if not o.stateM.hasKey(key):
         o.stateM[key] = zeros(p.shape)
         o.stateV[key] = zeros(p.shape)
-      adamPS(p.basePtr, g.basePtr, o.stateM[key].basePtr, o.stateV[key].basePtr,
-             n, o.lr, o.beta1, o.beta2, o.eps, bc1, bc2, o.wd,
-             o.kind == oAdamW)
+      momentStep(o,p,g,o.stateM[key],o.stateV[key],bc1,bc2)
     if zeroAfter:
       g.fill(0.0)
 
