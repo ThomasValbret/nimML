@@ -6,11 +6,18 @@ import std/[atomics, posix]
 
 type
   Scalar* = float32
+  MemoryAccount* = ref object
+    used*: Atomic[int]
+  ThreadMemoryState* = object
+    owner*: MemoryAccount
+    used*: ptr Atomic[int]
+    limit*: int
   StorageObj*[T] = object
     base*: pointer                         ## pointeur brut (à libérer)
     data*: ptr UncheckedArray[T]           ## pointeur aligné
     len*: int
     allocBytes: int                        ## octets bruts (suivi limite ctx)
+    memOwner: MemoryAccount
     memAccount: ptr Atomic[int]            ## compteur ctx (nil si hors limite)
   Storage*[T] = ref StorageObj[T]
   MemoryLimitError* = object of CatchableError
@@ -21,8 +28,7 @@ const
 ## Compteur thread-local pour mesurer les allocations (tests prepareOptimizations).
 var gBufferAllocCount {.threadvar.}: int
 ## Compteur / plafond du contexte d'exécution courant (nil / 0 = désactivé).
-var tlMemUsed {.threadvar.}: ptr Atomic[int]
-var tlMemLimit {.threadvar.}: int
+var tlMemory {.threadvar.}: ThreadMemoryState
 
 proc resetBufferAllocCount*() =
   gBufferAllocCount = 0
@@ -30,13 +36,20 @@ proc resetBufferAllocCount*() =
 proc bufferAllocCount*(): int =
   gBufferAllocCount
 
+proc threadMemoryState*(): ThreadMemoryState {.inline.} = tlMemory
+
+proc installThreadMemoryState*(state: ThreadMemoryState) {.inline.} =
+  tlMemory = state
+
 proc setThreadMemoryAccount*(used: ptr Atomic[int], limit: int) {.inline.} =
-  tlMemUsed = used
-  tlMemLimit = limit
+  ## Legacy borrowed account: caller must keep the counter alive.
+  tlMemory = ThreadMemoryState(used: used, limit: limit)
+
+proc setThreadMemoryAccount*(owner: MemoryAccount, limit: int) {.inline.} =
+  tlMemory = ThreadMemoryState(owner: owner, used: addr owner.used, limit: limit)
 
 proc clearThreadMemoryAccount*() {.inline.} =
-  tlMemUsed = nil
-  tlMemLimit = 0
+  tlMemory = ThreadMemoryState()
 
 proc `=destroy`[T](b: var StorageObj[T]) =
   if b.base != nil:
@@ -47,6 +60,7 @@ proc `=destroy`[T](b: var StorageObj[T]) =
     b.data = nil
     b.allocBytes = 0
     b.memAccount = nil
+  b.memOwner = nil
 
 # Nim 2.4 binds a specialization's destructor when the type is first used.
 # Declare the concrete aliases *after* the generic destructor, otherwise the
@@ -56,7 +70,7 @@ type
   BufferObj* = StorageObj[float32]
 
 proc newStorage*[T](n: int, alignment: int = DefaultAlign,
-                    zeroed: bool = true): Storage[T] =
+                    zeroed: bool = true; countAllocation = true): Storage[T] =
   when not (T is float32 or T is float64 or T is int64 or T is int32 or T is int8 or T is bool):
     {.error: "unsupported Storage element type".}
   if n < 0 or alignment < sizeof(T) or (alignment and (alignment - 1)) != 0:
@@ -68,13 +82,14 @@ proc newStorage*[T](n: int, alignment: int = DefaultAlign,
   let bytes = n * sizeof(T)
   let total = bytes + alignment + sizeof(pointer)
   var account: ptr Atomic[int] = nil
-  if tlMemLimit > 0 and tlMemUsed != nil:
-    account = tlMemUsed
-    let prev = account[].fetchAdd(total)
-    if prev + total > tlMemLimit:
-      discard account[].fetchSub(total)
-      raise newException(MemoryLimitError,
-        "limite mémoire du ExecutionContext dépassée (" & $tlMemLimit & " octets)")
+  if tlMemory.limit > 0 and tlMemory.used != nil:
+    account = tlMemory.used
+    var prev = account[].load()
+    while true:
+      if prev > tlMemory.limit - total:
+        raise newException(MemoryLimitError,
+          "limite mémoire du ExecutionContext dépassée (" & $tlMemory.limit & " octets)")
+      if account[].compareExchange(prev, prev + total): break
   let raw = if zeroed: allocShared0(total) else: allocShared(total)
   if raw == nil:
     if account != nil:
@@ -85,10 +100,17 @@ proc newStorage*[T](n: int, alignment: int = DefaultAlign,
   let rawAddr = cast[uint](raw)
   let aligned = (rawAddr + uint(alignment)) and not uint(alignment - 1)
   when T is float32:
-    inc gBufferAllocCount
+    if countAllocation: inc gBufferAllocCount
   Storage[T](base: raw, data: cast[ptr UncheckedArray[T]](aligned), len: n,
-             allocBytes: total, memAccount: account)
+             allocBytes: total, memAccount: account,
+             memOwner: (if account != nil: tlMemory.owner else: nil))
 
 proc newBuffer*(n: int, alignment: int = DefaultAlign, zeroed: bool = true): Buffer =
   ## Compat F32 : délègue à `newStorage[float32]`.
   newStorage[float32](n, alignment, zeroed)
+
+
+proc newScratchBuffer*(n: int): Buffer =
+  ## Scoped kernel workspace. Included in memory budget, excluded from the
+  ## historical count of tensor-buffer allocations.
+  newStorage[float32](n, zeroed = false, countAllocation = false)

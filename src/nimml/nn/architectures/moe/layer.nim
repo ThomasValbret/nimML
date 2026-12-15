@@ -1,5 +1,7 @@
 ## MoeFfnLayer — Mixture-of-Experts FFN with LayerCtx (no runtime state on the layer).
-import ../../../core/tensor
+import ../../../core/[tensor, alloc]
+import ../../../parallel/pool
+import ../../../runtime/execution_context
 import ../../layer
 import ../../transformer_ops
 import ../../layers/feedforward
@@ -66,6 +68,35 @@ proc syncChildren(l: MoeFfnLayer) =
   if l.shared != nil:
     l.shared.training = l.training
 
+proc expertJobs(l: MoeFfnLayer; disp: MoeDispatch): seq[int] =
+  for e in 0..<disp.nExperts:
+    if disp.expertCount[e]>0: result.add(e)
+
+proc expertWork(l: MoeFfnLayer; disp: MoeDispatch; jobs: seq[int]): float64 =
+  ## The public child fields can be tied or replaced. Never run experts
+  ## concurrently when child layers or parameter/gradient storage overlap,
+  ## when arbitrary quant overlays are installed, or under a tight budget.
+  if jobs.len < 2 or parallelCapacity() <= 1 or currentExecutionContext().memoryLimit>0:
+    return 0
+  var seenLayers: seq[Layer]
+  var seenBuffers: seq[Tensor]
+  for e in jobs:
+    let ex=l.experts[e]
+    if ex==nil or feedForwardUsesQuant(ex): return 0
+    var childLayers: seq[Layer] = @[Layer(ex), Layer(ex.up), Layer(ex.down)]
+    if ex.gate!=nil: childLayers.add(Layer(ex.gate))
+    var own: seq[Tensor]
+    for child in childLayers:
+      if child==nil or child in seenLayers: return 0
+      seenLayers.add(child)
+      for tensor in child.params & child.grads:
+        if tensor==nil: continue
+        for other in seenBuffers:
+          if sameBuffer(tensor,other): return 0
+        own.add(tensor)
+    seenBuffers.add(own)
+    result+=float64(disp.expertCount[e])*float64(l.cfg.d)*float64(l.cfg.hidden)*2.0
+
 proc lastAuxLoss*(ctx: MoeCtx): float64 {.inline.} =
   ## Scalar for logging: aux + z (already scaled by coefficients).
   ctx.auxLoss + ctx.zLoss
@@ -85,16 +116,28 @@ proc forwardMoeCtx(l: MoeFfnLayer; x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   ctx.disp = buildDispatch(ctx.route, l.cfg.nExperts, l.cfg.capacityFactor)
   ctx.expertOut = newSeq[Tensor](l.cfg.nExperts)
   var yFlat = zeros([xFlat.shape[0], l.cfg.d])
-  for e in 0..<l.cfg.nExperts:
-    let xin = gatherExpertInput(xFlat, ctx.disp, e)
-    if xin == nil:
-      ctx.expertOut[e] = nil
-      continue
-    l.experts[e].training = l.training
-    let y3 = forward(l.experts[e], tokensAsSeq(xin))
-    let y2 = seqAsTokens(y3)
-    ctx.expertOut[e] = y2
-    combineExpertOutput(yFlat, y2, ctx.disp, e)
+  let jobs=expertJobs(l,ctx.disp)
+  let work=expertWork(l,ctx.disp,jobs)
+  if work<65536.0:
+    for e in jobs:
+      let xin=gatherExpertInput(xFlat,ctx.disp,e)
+      l.experts[e].training=l.training
+      ctx.expertOut[e]=seqAsTokens(forward(l.experts[e],tokensAsSeq(xin)))
+      combineExpertOutput(yFlat,ctx.expertOut[e],ctx.disp,e)
+  else:
+    parallelForWork(jobs.len,work,
+      proc(lo,hi:int) {.gcsafe.} =
+        # FFN projections are deterministic, each job owns its child caches.
+        {.cast(gcsafe).}:
+          for i in lo..<hi:
+            let e=jobs[i]
+            let xin=gatherExpertInput(xFlat,ctx.disp,e)
+            l.experts[e].training=l.training
+            ctx.expertOut[e]=seqAsTokens(forward(l.experts[e],tokensAsSeq(xin)))
+    )
+    # A token can route to several experts. Combine in original expert order.
+    for e in jobs:
+      combineExpertOutput(yFlat,ctx.expertOut[e],ctx.disp,e)
   if l.shared != nil:
     l.shared.training = l.training
     # Shared sees the full sequence layout when rank-3, else [N,1,D].
@@ -122,18 +165,25 @@ proc rebuildExpertCaches(l: MoeFfnLayer; c: MoeCtx) =
   let wantTrain = l.training
   l.training = true
   syncChildren(l)
-  discard forward(l.router, c.xFlat)
-  for e in 0..<l.cfg.nExperts:
-    if c.disp.expertCount[e] == 0: continue
-    let xin = gatherExpertInput(c.xFlat, c.disp, e)
-    discard forward(l.experts[e], tokensAsSeq(xin))
-  if l.shared != nil:
-    let sharedIn =
-      if c.inShape.len == 3: unflattenTokens(c.xFlat, c.inShape)
-      else: tokensAsSeq(c.xFlat)
-    discard forward(l.shared, sharedIn)
-  l.training = wantTrain
-  syncChildren(l)
+  try:
+    discard forward(l.router, c.xFlat)
+    let jobs=expertJobs(l,c.disp)
+    parallelForWork(jobs.len,expertWork(l,c.disp,jobs),
+      proc(lo,hi:int) {.gcsafe.} =
+        {.cast(gcsafe).}:
+          for i in lo..<hi:
+            let e=jobs[i]
+            let xin=gatherExpertInput(c.xFlat,c.disp,e)
+            discard forward(l.experts[e],tokensAsSeq(xin))
+    )
+    if l.shared != nil:
+      let sharedIn =
+        if c.inShape.len == 3: unflattenTokens(c.xFlat, c.inShape)
+        else: tokensAsSeq(c.xFlat)
+      discard forward(l.shared, sharedIn)
+  finally:
+    l.training=wantTrain
+    syncChildren(l)
 
 proc backwardMoeCtx(l: MoeFfnLayer; ctx: LayerCtx; gy: Tensor): Tensor =
   let c = MoeCtx(ctx)
@@ -154,13 +204,28 @@ proc backwardMoeCtx(l: MoeFfnLayer; ctx: LayerCtx; gy: Tensor): Tensor =
       xp[i] = xp[i] + dp[i]
   let topK = l.cfg.topK
   let gW = zeros([c.disp.nTokens, topK])
-  for e in 0..<l.cfg.nExperts:
-    if c.disp.expertCount[e] == 0: continue
-    weightGrads(gyFlat, c.expertOut[e], c.disp, e, gW)
-    let gYe = scatterExpertGrad(gyFlat, c.disp, e)
-    let gY3 = tokensAsSeq(gYe)
-    let dx3 = backward(l.experts[e], gY3)
-    scatterAddTokens(gxFlat, seqAsTokens(dx3), c.disp, e)
+  let jobs=expertJobs(l,c.disp)
+  let work=expertWork(l,c.disp,jobs)
+  if work < 65536.0:
+    # Preserve serial fallback for shared storage and small workloads.
+    for e in jobs:
+      weightGrads(gyFlat,c.expertOut[e],c.disp,e,gW)
+      let gYe=scatterExpertGrad(gyFlat,c.disp,e)
+      let dx3=backward(l.experts[e],tokensAsSeq(gYe))
+      scatterAddTokens(gxFlat,seqAsTokens(dx3),c.disp,e)
+  else:
+    var dxs=newSeq[Tensor](jobs.len)
+    parallelForWork(jobs.len,work,proc(lo,hi:int) {.gcsafe.} =
+      {.cast(gcsafe).}:
+        for i in lo..<hi:
+          let e=jobs[i]
+          # Each (token,slot) belongs to one expert.
+          weightGrads(gyFlat,c.expertOut[e],c.disp,e,gW)
+          let gYe=scatterExpertGrad(gyFlat,c.disp,e)
+          dxs[i]=seqAsTokens(backward(l.experts[e],tokensAsSeq(gYe)))
+    )
+    for i,e in jobs:
+      scatterAddTokens(gxFlat,dxs[i],c.disp,e)
   # Router: combine-weight grads + aux/z-loss grads → logits → dx
   let gProbs = zeros(c.route.probs.shape)
   topKWeightToProbGrad(gW, c.route, l.cfg.normalizeTopK, gProbs)

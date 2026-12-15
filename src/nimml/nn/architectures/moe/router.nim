@@ -2,6 +2,7 @@
 ## Uses ExecutionContext RNG streams for reproducible noisy routing.
 import ../../../core/[alloc, tensor]
 import ../../../ops/losses
+import ../../../parallel/pool
 import ../../../data/rng
 import ../../../runtime/execution_context
 import ./config
@@ -45,32 +46,35 @@ proc selectTopK*(probs: Tensor; topK: int; normalize = true):
   moeCheck(topK >= 1 and topK <= E, "topK out of range")
   var idx = newSeq[int32](N * topK)
   let w = empty([N, topK])
-  let pp = probs.contiguous.basePtr
+  let pc = probs.contiguous
+  let pp = pc.basePtr
   let wp = w.basePtr
-  for n in 0..<N:
-    # Partial selection: repeatedly pick max among unused (E small in V1).
+  parallelForWork(N,float64(N)*float64(E)*float64(topK),proc(lo,hi:int) {.gcsafe.} =
     var used = newSeq[bool](E)
-    var rowSum: Scalar = 0
-    for slot in 0..<topK:
-      var best = -1
-      var bestV = NegBigRouter
-      for e in 0..<E:
-        if used[e]: continue
-        let v = pp[n * E + e]
-        if best < 0 or v > bestV or (v == bestV and e < best):
-          best = e
-          bestV = v
-      moeCheck(best >= 0, "topK: empty expert set")
-      used[best] = true
-      idx[n * topK + slot] = int32(best)
-      wp[n * topK + slot] = bestV
-      rowSum += bestV
-    if normalize:
-      let inv =
-        if rowSum > 0: 1.0'f32 / rowSum
-        else: 0.0'f32
+    for n in lo..<hi:
+      for e in 0..<E: used[e]=false
+      var rowSum: Scalar = 0
       for slot in 0..<topK:
-        wp[n * topK + slot] = wp[n * topK + slot] * inv
+        var best = -1
+        var bestV = NegBigRouter
+        for e in 0..<E:
+          if used[e]: continue
+          let v = pp[n * E + e]
+          if best < 0 or v > bestV or (v == bestV and e < best):
+            best = e
+            bestV = v
+        moeCheck(best >= 0, "topK: empty expert set")
+        used[best] = true
+        idx[n * topK + slot] = int32(best)
+        wp[n * topK + slot] = bestV
+        rowSum += bestV
+      if normalize:
+        let inv =
+          if rowSum > 0: 1.0'f32 / rowSum
+          else: 0.0'f32
+        for slot in 0..<topK:
+          wp[n * topK + slot] = wp[n * topK + slot] * inv
+  )
   (idx, w)
 
 proc routeFromLogits*(logits: Tensor; topK: int; normalizeTopK = true):
@@ -112,7 +116,8 @@ proc meanExpertProbs*(probs: Tensor): seq[float64] =
   let E = probs.shape[1]
   result = newSeq[float64](E)
   if N == 0: return
-  let pp = probs.contiguous.basePtr
+  let pc = probs.contiguous
+  let pp = pc.basePtr
   let invN = 1.0 / float64(N)
   for n in 0..<N:
     for e in 0..<E:

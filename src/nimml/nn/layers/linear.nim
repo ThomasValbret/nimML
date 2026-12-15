@@ -43,6 +43,9 @@ proc backwardDenseCtx(l: DenseLayer, ctx: LayerCtx, gy: Tensor): Tensor =
   matmulBA(gx, gy, l.W)
   gx
 
+method parallelGraphSafe*(l: DenseLayer):bool =
+  l.params.len==2 and l.W==l.params[0] and l.b==l.params[1]
+
 method forwardCtx*(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   forwardDenseCtx(l, x)
 

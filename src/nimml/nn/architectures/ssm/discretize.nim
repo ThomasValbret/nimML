@@ -13,6 +13,7 @@
 import std/math
 import ../../../core/[alloc, tensor]
 import ../../../ops/simd
+import ../../../parallel/pool
 
 type
   ZohKind* = enum
@@ -64,22 +65,29 @@ proc discretizeZohDiag*(
   let pABar = aBar.basePtr
   let pBBar = bBar.basePtr
 
-  for bi in 0..<B:
-    for t in 0..<T:
-      for d in 0..<D:
-        let dt = pDt[(bi * T + t) * D + d]
-        for n in 0..<N:
-          let a = aFromLog(pA[d * N + n])
-          let ab = exp(dt * a)
-          let idx = ((bi * T + t) * D + d) * N + n
-          pABar[idx] = ab
-          let bv = pB[(bi * T + t) * N + n]
-          case kind
-          of zohMamba:
-            pBBar[idx] = dt * bv
-          of zohExact:
-            # (ABar - 1) / A * B ; A < 0 donc pas de division par 0
-            pBBar[idx] = ((ab - Scalar(1)) / a) * bv
+  var independent=not sameBuffer(aBar,bBar)
+  for input in [aLog,delta,b]:
+    if sameBuffer(aBar,input) or sameBuffer(bBar,input): independent=false
+  let work=if independent: float64(B)*float64(T)*float64(D)*float64(N) else: 0.0
+  parallelForWork(B*T*D,work,proc(lo,hi:int) {.gcsafe.} =
+    for task in lo..<hi:
+      let d=task mod D
+      let t=(task div D) mod T
+      let bi=task div D div T
+      let dt = pDt[(bi * T + t) * D + d]
+      for n in 0..<N:
+        let a = aFromLog(pA[d * N + n])
+        let ab = exp(dt * a)
+        let idx = ((bi * T + t) * D + d) * N + n
+        pABar[idx] = ab
+        let bv = pB[(bi * T + t) * N + n]
+        case kind
+        of zohMamba:
+          pBBar[idx] = dt * bv
+        of zohExact:
+          # (ABar - 1) / A * B ; A < 0 donc pas de division par 0
+          pBBar[idx] = ((ab - Scalar(1)) / a) * bv
+  )
 
 proc packBuX*(bBar, x, buX: Tensor) =
   ## buX[b,t,d,n] = bBar[b,t,d,n] * x[b,t,d]  (broadcast sur N).
@@ -95,13 +103,18 @@ proc packBuX*(bBar, x, buX: Tensor) =
   let pBb = bBar.basePtr
   let pX = x.basePtr
   let pBu = buX.basePtr
-  for bi in 0..<B:
-    for t in 0..<T:
-      for d in 0..<D:
-        let xv = pX[(bi * T + t) * D + d]
-        let base = ((bi * T + t) * D + d) * N
-        if N >= 8:
-          scalePS(offsetPtr(pBu, base), offsetPtr(pBb, base), xv, N)
-        else:
-          for n in 0..<N:
-            pBu[base + n] = pBb[base + n] * xv
+  let work=if sameBuffer(buX,bBar) or sameBuffer(buX,x): 0.0
+           else: float64(B)*float64(T)*float64(D)*float64(N)
+  parallelForWork(B*T*D,work,proc(lo,hi:int) {.gcsafe.} =
+    for task in lo..<hi:
+      let d=task mod D
+      let t=(task div D) mod T
+      let bi=task div D div T
+      let xv = pX[(bi * T + t) * D + d]
+      let base = ((bi * T + t) * D + d) * N
+      if N >= 8:
+        scalePS(offsetPtr(pBu, base), offsetPtr(pBb, base), xv, N)
+      else:
+        for n in 0..<N:
+          pBu[base + n] = pBb[base + n] * xv
+  )

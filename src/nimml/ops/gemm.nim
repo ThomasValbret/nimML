@@ -1,5 +1,5 @@
 ## GEMM bloqué BLIS-like + micro-noyau 8×8 via dispatch ISA (M9 + AVX-512).
-## Packing thread-local réutilisé, prefetch dans les micro-noyaux C,
+## Packing scoped et comptabilisé, prefetch dans les micro-noyaux C,
 ## NC élargi, matmulAccum sans tenseur temporaire.
 ## MR/NR=8 restent le contrat packing (API stable pour les autres workers).
 import ../core/[alloc, tensor]
@@ -12,31 +12,6 @@ const
   KC* = 256
   NC* = 384
   MC* = 128
-
-var tlAPack {.threadvar.}: pointer
-var tlAPackCap {.threadvar.}: int
-var tlBPack {.threadvar.}: pointer
-var tlBPackCap {.threadvar.}: int
-
-proc ensureAPack(need: int): ptr UncheckedArray[Scalar] {.inline.} =
-  if need <= 0: return nil
-  if tlAPackCap < need:
-    if tlAPack != nil: deallocShared(tlAPack)
-    tlAPack = allocShared0(need * sizeof(Scalar))
-    if tlAPack == nil:
-      raise newException(OutOfMemDefect, "gemm packA: allocation impossible")
-    tlAPackCap = need
-  cast[ptr UncheckedArray[Scalar]](tlAPack)
-
-proc ensureBPack(need: int): ptr UncheckedArray[Scalar] {.inline.} =
-  if need <= 0: return nil
-  if tlBPackCap < need:
-    if tlBPack != nil: deallocShared(tlBPack)
-    tlBPack = allocShared0(need * sizeof(Scalar))
-    if tlBPack == nil:
-      raise newException(OutOfMemDefect, "gemm packB: allocation impossible")
-    tlBPackCap = need
-  cast[ptr UncheckedArray[Scalar]](tlBPack)
 
 proc micro8x8*(c: ptr UncheckedArray[Scalar], ldc: int,
                ap, b: ptr UncheckedArray[Scalar],
@@ -83,6 +58,24 @@ proc packB*(src: ptr UncheckedArray[Scalar], ldb: int,
         inc d
     j += NR
 
+proc runPackedTile(pc: ptr UncheckedArray[Scalar]; N, ic, jc, mc, nc, kcp: int;
+                   ap, bp: ptr UncheckedArray[Scalar]) =
+  var jr = 0
+  while jr < nc:
+    let nR = min(NR, nc-jr)
+    var ir = 0
+    while ir < mc:
+      let mR = min(MR, mc-ir)
+      let cOff = (ic+ir)*N+jc+jr
+      let aOff = (ir div MR)*MR*kcp
+      let bOff = (jr div NR)*NR*kcp
+      if mR == MR and nR == NR:
+        micro8x8(offsetPtr(pc,cOff), N, offsetPtr(ap,aOff), offsetPtr(bp,bOff), NR,kcp)
+      else:
+        microTail(offsetPtr(pc,cOff), N, offsetPtr(ap,aOff), offsetPtr(bp,bOff), NR,kcp,mR,nR)
+      ir += MR
+    jr += NR
+
 proc gemmKernel(c, a, b: Tensor, zeroC: bool) =
   doAssert a.shape.len == 2 and b.shape.len == 2 and c.shape.len == 2
   doAssert a.shape[1] == b.shape[0]
@@ -94,85 +87,84 @@ proc gemmKernel(c, a, b: Tensor, zeroC: bool) =
   let bc = b.contiguous
   if zeroC: c.fill(0.0)
   if M == 0 or N == 0 or K == 0: return
-
   let pa = ac.basePtr
   let pb = bc.basePtr
   let pc = c.basePtr
+  let capacity = parallelCapacity()
+  let work = float64(M)*float64(N)*float64(K)
 
-  let bpSize = NC * KC + NR * KC
-  let apSize = MC * KC + MR * KC
-  let bp = ensureBPack(bpSize)
+  # Decode: B is already row-major. Use contiguous vector AXPY slices
+  # directly instead of repacking the entire weight matrix at every token.
+  # Each tile accumulates the whole K dimension in the same order.
+  if M <= 4 and N >= 64 and work >= 262144.0:
+    # Larger chunks reduce false sharing; no synchronization per K panel.
+    let target = max(1, min(capacity, N div 128))
+    let width = max(128, ((N-1) div target div 16 + 1)*16)
+    let tiles = (N-1) div width+1
+    parallelForWork(M*tiles, work, proc(lo,hi: int) {.gcsafe.} =
+      for task in lo..<hi:
+        let row = task div tiles
+        let first = (task mod tiles)*width
+        let count = min(width, N-first)
+        let dst = offsetPtr(pc,row*N+first)
+        for k in 0..<K:
+          axpyPS(dst, offsetPtr(pb,k*N+first), pa[row*K+k],count)
+    )
+    return
 
+  let nBlocks = (M-1) div MC+1
+  let kMax = min(KC,K)
+  let apSize = ((min(MC,M)-1) div MR+1)*MR*kMax
+
+  # 2D ownership for wide/medium shapes with too few row blocks. Each
+  # worker owns complete (M,N) tiles and all their K panels. Packing scratch
+  # is reused within the job, not retained in TLS after shutdown.
+  if capacity > nBlocks and N >= 128 and work >= 524288.0:
+    let wantCols = max(1, (capacity+nBlocks-1) div nBlocks)
+    let colWidth = min(NC, max(64, ((N-1) div wantCols div NR+1)*NR))
+    let nCols = (N-1) div colWidth+1
+    if nCols > 1:
+      let bpSize = ((min(colWidth,N)-1) div NR+1)*NR*kMax
+      parallelForWork(nBlocks*nCols, work, proc(lo,hi: int) {.gcsafe.} =
+        let ab = newScratchBuffer(apSize)
+        let bb = newScratchBuffer(bpSize)
+        for task in lo..<hi:
+          let ic = (task div nCols)*MC
+          let jc = (task mod nCols)*colWidth
+          let mc = min(MC,M-ic)
+          let nc = min(colWidth,N-jc)
+          var k = 0
+          while k < K:
+            let kc = min(KC,K-k)
+            packA(pa,K,ic,mc,k,kc,ab.data)
+            packB(pb,N,k,kc,jc,nc,bb.data)
+            runPackedTile(pc,N,ic,jc,mc,nc,kc,ab.data,bb.data)
+            k += kc
+      )
+      return
+
+  # Large M: shared B packing, row tiles. Keep the existing locality policy,
+  # avoid pool submissions for small work and use bounded scoped buffers.
+  let bpSize = ((min(NC,N)-1) div NR+1)*NR*kMax
+  let bb = newScratchBuffer(bpSize)
   var jc = 0
   while jc < N:
-    let nc = min(NC, N - jc)
+    let nc = min(NC,N-jc)
     var kcb = 0
     while kcb < K:
-      let kcp = min(KC, K - kcb)
-      packB(pb, N, kcb, kcp, jc, nc, bp)
-
-      # A narrow M (e.g. one decoded token) cannot fill a row-only pool.
-      # Share the already packed A and B panels; each task owns complete
-      # NR-aligned output column tiles. The K-panel order is unchanged.
-      if M <= MC and nc >= 64 and float64(M)*float64(N)*float64(K) >= 262144.0:
-        let alp = ensureAPack(apSize)
-        packA(pa, K, 0, M, kcb, kcp, alp)
-        const colsPerTask = 32
-        let tiles = (nc + colsPerTask - 1) div colsPerTask
-        parallelForWork(tiles, float64(M)*float64(nc)*float64(kcp),
-          proc(t0, t1: int) {.gcsafe.} =
-            for tileId in t0..<t1:
-              var jr = tileId * colsPerTask
-              let stop = min(nc, jr + colsPerTask)
-              while jr < stop:
-                let nR = min(NR, nc - jr)
-                var ir = 0
-                while ir < M:
-                  let mR = min(MR, M - ir)
-                  let cOff = ir * N + jc + jr
-                  let aOff = (ir div MR) * MR * kcp
-                  let bOff = (jr div NR) * NR * kcp
-                  if mR == MR and nR == NR:
-                    micro8x8(offsetPtr(pc, cOff), N, offsetPtr(alp, aOff),
-                             offsetPtr(bp, bOff), NR, kcp)
-                  else:
-                    microTail(offsetPtr(pc, cOff), N, offsetPtr(alp, aOff),
-                              offsetPtr(bp, bOff), NR, kcp, mR, nR)
-                  ir += MR
-                jr += NR
-        )
-        kcb += KC
-        continue
-
-      let nBlocks = (M + MC - 1) div MC
-      parallelForChunks(nBlocks, proc(t0, t1: int) {.gcsafe.} =
-        let alp = ensureAPack(apSize)
-        for ib in t0..<t1:
-          let ic = ib * MC
-          let mc = min(MC, M - ic)
-          packA(pa, K, ic, mc, kcb, kcp, alp)
-          var jr = 0
-          while jr < nc:
-            let nR = min(NR, nc - jr)
-            var ir = 0
-            while ir < mc:
-              let mR = min(MR, mc - ir)
-              let cOff = (ic + ir) * N + (jc + jr)
-              let aOff = (ir div MR) * MR * kcp
-              let bOff = (jr div NR) * NR * kcp
-              if mR == MR and nR == NR:
-                micro8x8(offsetPtr(pc, cOff), N,
-                         offsetPtr(alp, aOff), offsetPtr(bp, bOff),
-                         NR, kcp)
-              else:
-                microTail(offsetPtr(pc, cOff), N,
-                          offsetPtr(alp, aOff), offsetPtr(bp, bOff),
-                          NR, kcp, mR, nR)
-              ir += MR
-            jr += NR
+      let kcp = min(KC,K-kcb)
+      packB(pb,N,kcb,kcp,jc,nc,bb.data)
+      parallelForWork(nBlocks,float64(M)*float64(nc)*float64(kcp),
+        proc(lo,hi: int) {.gcsafe.} =
+          let ab = newScratchBuffer(apSize)
+          for ib in lo..<hi:
+            let ic = ib*MC
+            let mc = min(MC,M-ic)
+            packA(pa,K,ic,mc,kcb,kcp,ab.data)
+            runPackedTile(pc,N,ic,jc,mc,nc,kcp,ab.data,bb.data)
       )
-      kcb += KC
-    jc += NC
+      kcb += kcp
+    jc += nc
 
 proc matmul*(c, a, b: Tensor) =
   ## C = A * B (réinitialise C à zéro puis accumule tous les blocs K).
@@ -186,7 +178,7 @@ proc matmulAccum*(c, a, b: Tensor) =
   let M = a.shape[0]; let K = a.shape[1]; let N = b.shape[1]
   if not c.isContiguous or sameBuffer(c, a) or sameBuffer(c, b):
     raise newException(ValueError, "matmulAccum: sortie contigue sans alias requise")
-  if M * N * K < 262144:
+  if float64(M)*float64(N)*float64(K) < 262144.0:
     let ac = a.contiguous; let bc = b.contiguous
     let pa = ac.basePtr; let pb = bc.basePtr; let pc = c.basePtr
     for i in 0..<M:
@@ -204,9 +196,12 @@ proc matmulBA*(c, a, bT: Tensor) =
   var b = empty(@[bT.shape[1], bT.shape[0]])
   let btc = bT.contiguous
   let pb = b.basePtr; let pbt = btc.basePtr
-  for i in 0..<bT.shape[0]:
-    for j in 0..<bT.shape[1]:
-      pb[j * bT.shape[0] + i] = pbt[i * bT.shape[1] + j]
+  let rows = bT.shape[0]
+  let cols = bT.shape[1]
+  parallelForWork(cols,float64(rows)*float64(cols), proc(lo,hi: int) {.gcsafe.} =
+    for j in lo..<hi:
+      for i in 0..<rows:
+        pb[j*rows+i] = pbt[i*cols+j])
   matmul(c, a, b)
 
 proc matvec*(y, a, x: Tensor) =
