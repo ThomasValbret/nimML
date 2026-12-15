@@ -164,14 +164,14 @@ proc testPaged(serial,multi: ExecutionContext) =
 
 proc testOptim(serial,multi: ExecutionContext) =
   for kind in [oSGD,oRMSProp,oAdam,oAdamW]:
-    proc build(): Optimizer =
+    proc build(kind: OptKind): Optimizer =
       case kind
       of oSGD: sgd(lr=0.01,momentum=0.9,wd=0.01)
       of oRMSProp: rmsprop(lr=0.01,wd=0.01)
       of oAdam: adam(lr=0.01,wd=0.01)
       of oAdamW: adamw(lr=0.01,wd=0.01)
-    let o1 = build()
-    let o2 = build()
+    let o1 = build(kind)
+    let o2 = build(kind)
     let p1 = values([65539])
     let p2 = values([65539])
     for i in 0..<3:
