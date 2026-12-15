@@ -34,7 +34,7 @@ Separate model architectures and hardware implementations structurally rather th
 ## P1 / 0.2: numerical and training foundations
 - General dtype strategy (F32/F64 first, integer indices, bool masks); keep contiguous fast path. Add safe strided iterator, batched matmul, axis reductions, gather/scatter-add, masks, stable softmax/logsumexp, reductions and loss weighting.
 - QR least squares, SVD, robust ridge regression/PCA, sparse CSR/COO with reference implementations; independent holdout validation for classic ML.
-- Unify parameter ownership, shared weights, gradients and optimizer state; checkpoint config, tokenizer, optimizer/RNG and epoch, atomic persistence. Gradient accumulation/clipping, reproducible resume, early-stop restore best, train/eval exception safety. Separate per-forward execution context (`LayerCtx` / `forwardCtx` / `backwardCtx`, see `docs/LAYER_CTX.md`) so shared weights with deferred Autograd stay correct.
+- Unify parameter ownership, shared weights, gradients and optimizer state (`docs/PARAMETER.md`); checkpoint config, tokenizer, optimizer/RNG and epoch, atomic persistence. Gradient accumulation/clipping, reproducible resume, early-stop restore best, train/eval exception safety. Separate per-forward execution context (`LayerCtx` / `forwardCtx` / `backwardCtx`, see `docs/LAYER_CTX.md`) so shared weights with deferred Autograd stay correct.
 - Split nn_layers and transformer_ops by concern using compatibility exports; retain one Layer/Model API. Add recurrent GRU/LSTM, convolution improvements, normalization and sequence tasks with gradient checks.
 
 ## P2 / 0.3: useful Transformer training and inference
