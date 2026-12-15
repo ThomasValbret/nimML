@@ -5,6 +5,7 @@
 ## RoPE / NTK / YaRN : voir `nn/layers/rope.nim`.
 import std/math
 import ../../../core/[alloc,tensor]
+import ../../../parallel/pool
 import ../../layer
 import ../../transformer_ops
 import ../rope
@@ -172,21 +173,31 @@ proc coreDense*(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
   let kl = lengthsOrFull(kLen,bsz,keyCount)
   result.y = zeros([bsz,tq,d])
   result.active = newSeq[bool](bsz * tq)
-  var scores = newSeq[float64](keyCount)
-  for b in 0..<bsz:
-    for i in 0..<ql[b]:
-      for h in 0..<l.heads:
-        let kh = h div (l.heads div l.kvHeads)
-        let qi = (b*tq+i)*d+h*dh
-        if not rowProbs(l,q,k,b,i,h,keyCount,tk,qo,ko,ql,kl,scores):
-          continue
-        result.active[b*tq+i] = true
-        for z in 0..<dh:
-          var s = 0.0
-          for j in 0..<keyCount:
-            if scores[j] == 0: continue
-            s += scores[j]*float64(v.basePtr[(b*tk+j)*kw+kh*dh+z])
-          result.y.basePtr[qi+z] = Scalar(s)
+  if bsz == 0 or tq == 0: return
+  let yOut = result.y
+  let activePtr = cast[ptr UncheckedArray[bool]](addr result.active[0])
+  # Independent (batch, query, head) output slices. Only head zero writes
+  # active: masking does not depend on the head.
+  parallelForWork(bsz*tq*l.heads, float64(bsz)*float64(tq)*float64(l.heads)*
+                  float64(keyCount)*float64(dh), proc(t0, t1: int) {.gcsafe.} =
+    var scores = newSeq[float64](keyCount)
+    for task in t0..<t1:
+      let h = task mod l.heads
+      let i = (task div l.heads) mod tq
+      let b = task div l.heads div tq
+      if i >= ql[b]: continue
+      let kh = h div (l.heads div l.kvHeads)
+      let qi = (b*tq+i)*d+h*dh
+      if not rowProbs(l,q,k,b,i,h,keyCount,tk,qo,ko,ql,kl,scores):
+        continue
+      if h == 0: activePtr[b*tq+i] = true
+      for z in 0..<dh:
+        var s = 0.0
+        for j in 0..<keyCount:
+          if scores[j] == 0: continue
+          s += scores[j]*float64(v.basePtr[(b*tk+j)*kw+kh*dh+z])
+        yOut.basePtr[qi+z] = Scalar(s)
+  )
 
 proc core*(l: AttentionLayer,q,k,v: Tensor, keyCount: int,
            qLen,kLen: openArray[int], qo,ko: int):
@@ -288,35 +299,42 @@ proc backwardCross*(l: AttentionLayer,gy: Tensor): tuple[dQuery,dMemory:Tensor] 
   let keyCount = l.keyCount
   let ql = l.qLens; let kl = l.kLens
   let dq = zeros(q.shape); let dk = zeros(k.shape); let dv = zeros(v.shape)
-  var scores = newSeq[float64](keyCount)
-  var dp = newSeq[float64](keyCount)
-  for b in 0..<bsz:
-    for h in 0..<l.heads:
-      let kh = h div (l.heads div l.kvHeads)
-      for i in 0..<tq:
-        if i >= ql[b] or not l.active[b*tq+i]: continue
-        if not rowProbs(l,q,k,b,i,h,keyCount,tk,l.qOffset,l.kOffset,ql,kl,scores):
-          continue
-        let qi = (b*tq+i)*d+h*dh
-        var weighted = 0.0
-        for j in 0..<keyCount:
-          let prob = scores[j]
-          dp[j] = 0
-          if prob == 0: continue
-          let ki = (b*tk+j)*kw+kh*dh
-          for z in 0..<dh:
-            let gg = float64(dy.basePtr[qi+z])
-            dp[j] += gg*float64(v.basePtr[ki+z])
-            dv.basePtr[ki+z] += Scalar(prob*gg)
-          weighted += prob*dp[j]
-        for j in 0..<keyCount:
-          let prob = scores[j]
-          if prob == 0: continue
-          let ds = prob*(dp[j]-weighted)*scale
-          let ki = (b*tk+j)*kw+kh*dh
-          for z in 0..<dh:
-            dq.basePtr[qi+z] += Scalar(ds*float64(k.basePtr[ki+z]))
-            dk.basePtr[ki+z] += Scalar(ds*float64(q.basePtr[qi+z]))
+  # All query heads sharing a KV head are processed by one task.
+  # This preserves their accumulation order and prevents races in dk/dv.
+  let headsPerKv = l.heads div l.kvHeads
+  parallelForWork(bsz*l.kvHeads, float64(bsz)*float64(tq)*float64(l.heads)*
+                  float64(keyCount)*float64(dh), proc(t0, t1: int) {.gcsafe.} =
+    var scores = newSeq[float64](keyCount)
+    var dp = newSeq[float64](keyCount)
+    for task in t0..<t1:
+      let b = task div l.kvHeads
+      let kh = task mod l.kvHeads
+      for h in kh*headsPerKv..<(kh+1)*headsPerKv:
+        for i in 0..<tq:
+          if i >= ql[b] or not l.active[b*tq+i]: continue
+          if not rowProbs(l,q,k,b,i,h,keyCount,tk,l.qOffset,l.kOffset,ql,kl,scores):
+            continue
+          let qi = (b*tq+i)*d+h*dh
+          var weighted = 0.0
+          for j in 0..<keyCount:
+            let prob = scores[j]
+            dp[j] = 0
+            if prob == 0: continue
+            let ki = (b*tk+j)*kw+kh*dh
+            for z in 0..<dh:
+              let gg = float64(dy.basePtr[qi+z])
+              dp[j] += gg*float64(v.basePtr[ki+z])
+              dv.basePtr[ki+z] += Scalar(prob*gg)
+            weighted += prob*dp[j]
+          for j in 0..<keyCount:
+            let prob = scores[j]
+            if prob == 0: continue
+            let ds = prob*(dp[j]-weighted)*scale
+            let ki = (b*tk+j)*kw+kh*dh
+            for z in 0..<dh:
+              dq.basePtr[qi+z] += Scalar(ds*float64(k.basePtr[ki+z]))
+              dk.basePtr[ki+z] += Scalar(ds*float64(q.basePtr[qi+z]))
+  )
   let yarnQ = yarnAttnFactor(l.rope)
   applyRotary(dq, l.heads, dh, l.qOffset, l.rope, true, yarnQ)
   applyRotary(dk, l.kvHeads, dh, l.kOffset, l.rope, true, 1.0)

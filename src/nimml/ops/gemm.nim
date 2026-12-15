@@ -111,6 +111,39 @@ proc gemmKernel(c, a, b: Tensor, zeroC: bool) =
       let kcp = min(KC, K - kcb)
       packB(pb, N, kcb, kcp, jc, nc, bp)
 
+      # A narrow M (e.g. one decoded token) cannot fill a row-only pool.
+      # Share the already packed A and B panels; each task owns complete
+      # NR-aligned output column tiles. The K-panel order is unchanged.
+      if M <= MC and nc >= 64 and float64(M)*float64(N)*float64(K) >= 262144.0:
+        let alp = ensureAPack(apSize)
+        packA(pa, K, 0, M, kcb, kcp, alp)
+        const colsPerTask = 32
+        let tiles = (nc + colsPerTask - 1) div colsPerTask
+        parallelForWork(tiles, float64(M)*float64(nc)*float64(kcp),
+          proc(t0, t1: int) {.gcsafe.} =
+            for tileId in t0..<t1:
+              var jr = tileId * colsPerTask
+              let stop = min(nc, jr + colsPerTask)
+              while jr < stop:
+                let nR = min(NR, nc - jr)
+                var ir = 0
+                while ir < M:
+                  let mR = min(MR, M - ir)
+                  let cOff = ir * N + jc + jr
+                  let aOff = (ir div MR) * MR * kcp
+                  let bOff = (jr div NR) * NR * kcp
+                  if mR == MR and nR == NR:
+                    micro8x8(offsetPtr(pc, cOff), N, offsetPtr(alp, aOff),
+                             offsetPtr(bp, bOff), NR, kcp)
+                  else:
+                    microTail(offsetPtr(pc, cOff), N, offsetPtr(alp, aOff),
+                              offsetPtr(bp, bOff), NR, kcp, mR, nR)
+                  ir += MR
+                jr += NR
+        )
+        kcb += KC
+        continue
+
       let nBlocks = (M + MC - 1) div MC
       parallelForChunks(nBlocks, proc(t0, t1: int) {.gcsafe.} =
         let alp = ensureAPack(apSize)

@@ -13,6 +13,7 @@
 ##
 ## Pas d'allocation dans la boucle temps : buffers préalloués par l'appelant.
 import ../../../core/[alloc, tensor]
+import ../../../parallel/pool
 
 proc ssmScanSequential*(
     y: Tensor;
@@ -46,14 +47,19 @@ proc ssmScanSequential*(
   let pD = if useSkip: dSkip.basePtr else: nil
   let pX = if useSkip: x.basePtr else: nil
 
-  # hPrev scratch on stack for small N, else use first row pattern via locals
-  var hPrev = newSeq[Scalar](N)
-
-  for bi in 0..<B:
-    for d in 0..<D:
+  let pH0 = if h0 != nil: h0.basePtr else: nil
+  var independent = not sameBuffer(y, hSeq)
+  for input in [aBar, buX, c, dSkip, x, h0]:
+    if sameBuffer(y, input) or sameBuffer(hSeq, input): independent = false
+  let work = if independent: float64(B)*float64(T)*float64(D)*float64(N) else: 0.0
+  # Serial recurrence in time, parallel across independent (batch, channel).
+  parallelForWork(B*D, work, proc(t0, t1: int) {.gcsafe.} =
+    var hPrev = newSeq[Scalar](N)
+    for task in t0..<t1:
+      let bi = task div D
+      let d = task mod D
       # load h0
-      if h0 != nil:
-        let pH0 = h0.basePtr
+      if pH0 != nil:
         let off0 = (bi * D + d) * N
         for n in 0..<N: hPrev[n] = pH0[off0 + n]
       else:
@@ -71,6 +77,7 @@ proc ssmScanSequential*(
         if useSkip:
           acc += pD[d] * pX[(bi * T + t) * D + d]
         pY[(bi * T + t) * D + d] = acc
+  )
 
 proc ssmScanSequentialFinalState*(hOut, hSeq: Tensor) =
   ## Copie h_T depuis hSeq [B,T,D,N] vers hOut [B,D,N].
@@ -217,15 +224,26 @@ proc ssmScanParallel*(
   let pX = if useSkip: x.basePtr else: nil
   let pH0 = if h0 != nil: h0.basePtr else: nil
 
-  # Double buffers [T, N] — une alloc hors boucle temps / canaux.
-  var bufA0 = newSeq[Scalar](T * N)
-  var bufB0 = newSeq[Scalar](T * N)
-  var bufA1 = newSeq[Scalar](T * N)
-  var bufB1 = newSeq[Scalar](T * N)
-  var h0v = newSeq[Scalar](N)
-
-  for bi in 0..<B:
-    for d in 0..<D:
+  if T == 0 or N == 0:
+    ssmScanSequential(y, aBar, buX, c, dSkip, x, h0, hSeq)
+    return
+  var independent = not sameBuffer(y, hSeq)
+  for input in [aBar, buX, c, dSkip, x, h0]:
+    if sameBuffer(y, input) or sameBuffer(hSeq, input): independent = false
+  # Bound private scratch to 1 MiB per active chunk. Long contexts keep
+  # the previous serial associative implementation, without multiplying RAM.
+  let work = if independent and T*N <= 65536:
+    float64(B)*float64(T)*float64(D)*float64(N)
+  else: 0.0
+  parallelForWork(B*D, work, proc(t0, t1: int) {.gcsafe.} =
+    var bufA0 = newSeq[Scalar](T * N)
+    var bufB0 = newSeq[Scalar](T * N)
+    var bufA1 = newSeq[Scalar](T * N)
+    var bufB1 = newSeq[Scalar](T * N)
+    var h0v = newSeq[Scalar](N)
+    for task in t0..<t1:
+      let bi = task div D
+      let d = task mod D
       if pH0 != nil:
         let off0 = (bi * D + d) * N
         for n in 0..<N: h0v[n] = pH0[off0 + n]
@@ -278,6 +296,7 @@ proc ssmScanParallel*(
         if useSkip:
           acc += pD[d] * pX[(bi * T + t) * D + d]
         pY[(bi * T + t) * D + d] = acc
+  )
 
 proc ssmScanStep*(
     y: Tensor;
