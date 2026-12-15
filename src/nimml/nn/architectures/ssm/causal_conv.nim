@@ -2,6 +2,7 @@
 ## Entrée / sortie : [B, T, C] ; poids : [C, K].
 ## y[b,t,c] = Σ_k W[c,k] · x[b, t−k, c]  (x hors bornes = 0).
 import ../../../core/[alloc, tensor]
+import ../../../parallel/pool
 import ../../layer
 import ../../layers/sequence_common
 import ../../layers/initialization
@@ -33,8 +34,10 @@ proc causalConv1dForward*(
   let pX = x.basePtr
   let pY = y.basePtr
   let pW = w.basePtr
-  for bi in 0..<B:
-    for t in 0..<T:
+  let work=if sameBuffer(y,x) or sameBuffer(y,w): 0.0 else: float64(B)*float64(T)*float64(C)*float64(kernel)
+  parallelForWork(B*T,work,proc(lo,hi:int) {.gcsafe.} =
+    for task in lo..<hi:
+      let bi=task div T; let t=task mod T
       for c in 0..<C:
         var acc = Scalar(0)
         for k in 0..<kernel:
@@ -42,6 +45,7 @@ proc causalConv1dForward*(
           if tp >= 0:
             acc += pW[c * kernel + k] * pX[(bi * T + tp) * C + c]
         pY[(bi * T + t) * C + c] = acc
+  )
 
 proc causalConv1dBackward*(
     gx, gw, gy, x, w: Tensor; channels, kernel: int) =
@@ -57,16 +61,35 @@ proc causalConv1dBackward*(
   let pGy = gy.basePtr
   let pGx = gx.basePtr
   let pGw = gw.basePtr
-  for bi in 0..<B:
-    for t in 0..<T:
-      for c in 0..<C:
-        let g = pGy[(bi * T + t) * C + c]
-        for k in 0..<kernel:
-          let tp = t - k
-          if tp >= 0:
-            let xi = (bi * T + tp) * C + c
-            pGw[c * kernel + k] += g * pX[xi]
-            pGx[xi] += g * pW[c * kernel + k]
+  var independent=not sameBuffer(gx,gw) and gx.isContiguous and gw.isContiguous
+  for input in [gy,x,w]:
+    if sameBuffer(gx,input) or sameBuffer(gw,input): independent=false
+  if not independent:
+    for bi in 0..<B:
+      for t in 0..<T:
+        for c in 0..<C:
+          let g = pGy[(bi * T + t) * C + c]
+          for k in 0..<kernel:
+            let tp = t - k
+            if tp >= 0:
+              let xi = (bi * T + tp) * C + c
+              pGw[c * kernel + k] += g * pX[xi]
+              pGx[xi] += g * pW[c * kernel + k]
+    return
+  parallelForWork(C,float64(B)*float64(T)*float64(C)*float64(kernel),
+    proc(lo,hi:int) {.gcsafe.} =
+      # A channel owns all gx and gw entries; each keeps batch/time order.
+      for c in lo..<hi:
+        for bi in 0..<B:
+          for t in 0..<T:
+            let g=pGy[(bi*T+t)*C+c]
+            for k in 0..<kernel:
+              let tp=t-k
+              if tp>=0:
+                let xi=(bi*T+tp)*C+c
+                pGw[c*kernel+k]+=g*pX[xi]
+                pGx[xi]+=g*pW[c*kernel+k]
+  )
 
 proc forwardCausalConvCtx(l: CausalConv1dLayer, x: Tensor):
     tuple[y: Tensor, ctx: LayerCtx] =

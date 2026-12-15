@@ -59,6 +59,12 @@ method backwardCtx*(l: Layer, ctx: LayerCtx, gy: Tensor): Tensor {.base.} =
   discard ctx
   backward(l, gy)
 
+method parallelGraphSafe*(l: Layer): bool {.base.} =
+  ## Opt-in: manual forwardCtx/backwardCtx are synchronous, deterministic,
+  ## don't mutate inputs or use shared/global scratch/RNG, and only write
+  ## this layer's own gradients. The graph also checks storage aliasing.
+  false
+
 proc stashRunCtx*(l: Layer, ctx: LayerCtx) {.inline.} =
   l.runCtx = ctx
 

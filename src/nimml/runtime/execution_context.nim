@@ -14,6 +14,7 @@ import ../core/alloc
 import ../backend/dispatch
 import ../data/rng
 import ../parallel/pool
+import ./thread_state
 
 export alloc.MemoryLimitError
 export rng.rngToJson, rng.rngFromJson
@@ -32,7 +33,7 @@ type
   ContextArena* = ref object
     work*: seq[Buffer]
 
-  ExecutionContext* = ref object
+  ExecutionContext* = ref object of RootObj
     threads*: int
     backend*: BackendKind
     deterministic*: bool
@@ -45,15 +46,14 @@ type
     ## Flux nommés persistants (reprise bit à bit / checkpoints).
     streams: Table[uint64, Rng]
     streamsLock: Lock
-    memUsed: Atomic[int]
+    memoryAccount: MemoryAccount
     shut: bool
 
 var
   defaultCtxLock: Lock
   defaultCtxInst: ExecutionContext
   defaultCtxReady: bool
-  tlCtx {.threadvar.}: ExecutionContext
-  tlDeterministic {.threadvar.}: bool
+
 
 initLock(defaultCtxLock)
 
@@ -97,29 +97,29 @@ proc newExecutionContext*(threads = 0, backend = backendAuto,
     rng: newRng(s),
     arena: ContextArena(work: @[]),
     streams: initTable[uint64, Rng](),
-    shut: false)
+    memoryAccount: MemoryAccount(), shut: false)
   initLock(result.streamsLock)
-  result.memUsed.store(0)
+  result.memoryAccount.used.store(0)
 
 proc streamSeed(ctx: ExecutionContext, streamId: uint64): uint64 {.inline.} =
   ctx.seed xor (streamId * 0x9E3779B97F4A7C15'u64)
 
 proc memoryUsed*(ctx: ExecutionContext): int =
-  ctx.memUsed.load()
+  ctx.memoryAccount.used.load()
 
 proc installThreadLocals(ctx: ExecutionContext) {.inline.} =
-  tlCtx = ctx
-  tlDeterministic = ctx.deterministic
+  runtimeThreadState.context = RootRef(ctx)
+  runtimeThreadState.deterministic = ctx.deterministic
   setThreadPoolOverride(ctx.pool)
   setThreadIsaOverride(ctx.isa)
   if ctx.memoryLimit > 0:
-    setThreadMemoryAccount(addr ctx.memUsed, ctx.memoryLimit)
+    setThreadMemoryAccount(ctx.memoryAccount, ctx.memoryLimit)
   else:
     clearThreadMemoryAccount()
 
 proc clearThreadLocals() {.inline.} =
-  tlCtx = nil
-  tlDeterministic = false
+  runtimeThreadState.context = nil
+  runtimeThreadState.deterministic = false
   clearThreadPoolOverride()
   clearThreadIsaOverride()
   clearThreadMemoryAccount()
@@ -140,16 +140,18 @@ proc getDefaultExecutionContext*(): ExecutionContext {.gcsafe.} =
 
 proc currentExecutionContext*(): ExecutionContext {.inline.} =
   ## Contexte TLS (`withContext`) ou défaut process.
-  if tlCtx != nil: tlCtx
+  if runtimeThreadState.context != nil:
+    ExecutionContext(runtimeThreadState.context)
   else: getDefaultExecutionContext()
 
 proc isDeterministicExecution*(): bool {.inline.} =
   ## Consulté par les réductions (chemin chaud : un bool TLS).
-  tlDeterministic
+  runtimeThreadState.deterministic
 
 proc enterContext*(ctx: ExecutionContext): ExecutionContext =
   ## Empile `ctx` ; retourne le précédent (nil = défaut process).
-  result = tlCtx
+  result = if runtimeThreadState.context != nil:
+    ExecutionContext(runtimeThreadState.context) else: nil
   installThreadLocals(ctx)
 
 proc leaveContext*(prev: ExecutionContext) =
@@ -187,6 +189,18 @@ proc rngStream*(ctx: ExecutionContext, streamId: uint64): Rng =
     ctx.streams[streamId] = result
   finally:
     release(ctx.streamsLock)
+
+proc rngForTask*(ctx: ExecutionContext; streamId, taskId: uint64;
+                 epoch=0'u64): Rng =
+  ## Independent deterministic stream for a logical task, not a worker ID.
+  ## Fresh instance; checkpoints keep persistent rngStream state separately.
+  proc mix(x:uint64):uint64 =
+    var z=x+0x9E3779B97F4A7C15'u64
+    z=(z xor (z shr 30))*0xBF58476D1CE4E5B9'u64
+    z=(z xor (z shr 27))*0x94D049BB133111EB'u64
+    z xor (z shr 31)
+  newRng(mix(ctx.seed xor mix(streamId) xor mix(taskId+0xD1B54A32D192ED03'u64) xor
+    mix(epoch+0x94D049BB133111EB'u64)))
 
 proc saveRngState*(ctx: ExecutionContext): JsonNode =
   ## Snapshot JSON `nimml-rng-v1` : `default` (`ctx.rng`) + `streams` cachés.

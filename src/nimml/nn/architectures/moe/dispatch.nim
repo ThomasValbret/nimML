@@ -42,7 +42,8 @@ proc buildDispatch*(route: MoeRouterResult; nExperts: int;
   result.expertCount = newSeq[int](E)
   result.dropped = newSeq[bool](N * topK)
   result.nDropped = 0
-  let wp = route.topW.contiguous.basePtr
+  let wc = route.topW.contiguous
+  let wp = wc.basePtr
   # First pass: decide acceptance in token order (deterministic).
   var accept = newSeq[bool](N * topK)
   for n in 0..<N:
@@ -83,7 +84,8 @@ proc gatherExpertInput*(xFlat: Tensor; disp: MoeDispatch; expert: int): Tensor =
   if nE == 0: return nil
   let D = xFlat.shape[1]
   result = empty([nE, D])
-  let xp = xFlat.contiguous.basePtr
+  let xc = xFlat.contiguous
+  let xp = xc.basePtr
   let rp = result.basePtr
   let base = disp.offsets[expert]
   for i in 0..<nE:
@@ -111,7 +113,8 @@ proc combineExpertOutput*(yFlat: Tensor; yExpert: Tensor; disp: MoeDispatch;
   let nE = disp.expertCount[expert]
   moeCheck(yExpert.shape[0] == nE, "combine nE")
   let yp = yFlat.basePtr
-  let ep = yExpert.contiguous.basePtr
+  let ec = yExpert.contiguous
+  let ep = ec.basePtr
   let base = disp.offsets[expert]
   for i in 0..<nE:
     let t = int(disp.tokenPerm[base + i])
@@ -125,7 +128,8 @@ proc scatterExpertGrad*(gyFlat: Tensor; disp: MoeDispatch; expert: int): Tensor 
   if nE == 0: return nil
   let D = gyFlat.shape[1]
   result = empty([nE, D])
-  let gp = gyFlat.contiguous.basePtr
+  let gc = gyFlat.contiguous
+  let gp = gc.basePtr
   let rp = result.basePtr
   let base = disp.offsets[expert]
   for i in 0..<nE:
@@ -141,7 +145,8 @@ proc scatterAddTokens*(gxFlat: Tensor; dxExpert: Tensor; disp: MoeDispatch;
   let D = gxFlat.shape[1]
   let nE = disp.expertCount[expert]
   let xp = gxFlat.basePtr
-  let dp = dxExpert.contiguous.basePtr
+  let dc = dxExpert.contiguous
+  let dp = dc.basePtr
   let base = disp.offsets[expert]
   for i in 0..<nE:
     let t = int(disp.tokenPerm[base + i])
@@ -154,8 +159,10 @@ proc weightGrads*(gyFlat: Tensor; yExpert: Tensor; disp: MoeDispatch;
   if yExpert == nil or disp.expertCount[expert] == 0: return
   let D = gyFlat.shape[1]
   let topK = disp.topK
-  let gp = gyFlat.contiguous.basePtr
-  let ep = yExpert.contiguous.basePtr
+  let gc = gyFlat.contiguous
+  let gp = gc.basePtr
+  let ec = yExpert.contiguous
+  let ep = ec.basePtr
   let wp = gW.basePtr
   let base = disp.offsets[expert]
   let nE = disp.expertCount[expert]

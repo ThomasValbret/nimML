@@ -9,6 +9,7 @@
 ##   7 BW [E,N]  8 CW [E,N]
 ##   9 outW [E,D]  10 outB [D]
 import std/math
+import ../../../parallel/pool
 import ../../../core/[alloc, tensor]
 import ../../../ops/[gemm, simd]
 import ../../layer
@@ -257,9 +258,12 @@ proc backwardSsmBlockCtx(l: SsmBlock; ctx: LayerCtx; gy: Tensor): Tensor =
   let pBb = c.bBar.basePtr
   let pGBb = gBBar.basePtr
   let pGAct = gAct.basePtr
-  for bi in 0..<B:
-    for t in 0..<T:
-      for d in 0..<E:
+  parallelForWork(rows*E,float64(rows)*float64(E)*float64(N),
+    proc(lo,hi:int) {.gcsafe.} =
+      for task in lo..<hi:
+        let bi=task div E div T
+        let t=(task div E) mod T
+        let d=task mod E
         let xv = pAct[(bi * T + t) * E + d]
         let base = ((bi * T + t) * E + d) * N
         var s = Scalar(0)
@@ -267,6 +271,7 @@ proc backwardSsmBlockCtx(l: SsmBlock; ctx: LayerCtx; gy: Tensor): Tensor =
           pGBb[base + n] = pGBu[base + n] * xv
           s += pGBu[base + n] * pBb[base + n]
         pGAct[(bi * T + t) * E + d] += s
+  )
 
   # Mamba ZOH: aBar = exp(delta * A) ; bBar = delta * B
   # A = -exp(ALog)
@@ -279,24 +284,56 @@ proc backwardSsmBlockCtx(l: SsmBlock; ctx: LayerCtx; gy: Tensor): Tensor =
   let pGradABar = gaBar.basePtr
   let pGradDelta = gDelta.basePtr
   let pGradBSel = gBSel.basePtr
-  for bi in 0..<B:
-    for t in 0..<T:
-      for d in 0..<E:
-        let dt = pDt[(bi * T + t) * E + d]
-        var gDt = Scalar(0)
-        for n in 0..<N:
-          let aLog = pALog[d * N + n]
-          let a = aFromLog(aLog)
-          let ab = c.aBar.basePtr[((bi * T + t) * E + d) * N + n]
-          let gab = pGradABar[((bi * T + t) * E + d) * N + n]
-          # daBar/dALog = ab * dt * A  (A = -exp(aLog); dA/dALog = A)
-          pGradALog[d * N + n] += gab * ab * dt * a
-          gDt += gab * ab * a
-          let gbb = pGBb[((bi * T + t) * E + d) * N + n]
-          # bBar = dt * B → gB += gbb * dt ; gDt += gbb * B
-          pGradBSel[(bi * T + t) * N + n] += gbb * dt
-          gDt += gbb * pBSel[(bi * T + t) * N + n]
-        pGradDelta[(bi * T + t) * E + d] += gDt
+  let pABar=c.aBar.basePtr
+  # Alias-sensitive public parameter slots retain the original serial body.
+  var separate=true
+  for input in l.params & @[c.delta,c.bSel,c.aBar,gaBar,gBBar]:
+    if sameBuffer(l.grads[3],input): separate=false
+  if not separate or parallelCapacity()<=1 or float64(rows)*float64(E)*float64(N)<65536.0:
+    for bi in 0..<B:
+      for t in 0..<T:
+        for d in 0..<E:
+          let dt = pDt[(bi * T + t) * E + d]
+          var gDt = Scalar(0)
+          for n in 0..<N:
+            let aLog = pALog[d * N + n]
+            let a = aFromLog(aLog)
+            let ab = c.aBar.basePtr[((bi * T + t) * E + d) * N + n]
+            let gab = pGradABar[((bi * T + t) * E + d) * N + n]
+            # daBar/dALog = ab * dt * A  (A = -exp(aLog); dA/dALog = A)
+            pGradALog[d * N + n] += gab * ab * dt * a
+            gDt += gab * ab * a
+            let gbb = pGBb[((bi * T + t) * E + d) * N + n]
+            # bBar = dt * B → gB += gbb * dt ; gDt += gbb * B
+            pGradBSel[(bi * T + t) * N + n] += gbb * dt
+            gDt += gbb * pBSel[(bi * T + t) * N + n]
+          pGradDelta[(bi * T + t) * E + d] += gDt
+  else:
+    # Each row owns gDelta/gBSel. Sum over d/n exactly as before.
+    parallelForWork(rows,float64(rows)*float64(E)*float64(N),
+      proc(lo,hi:int) {.gcsafe.} =
+        for row in lo..<hi:
+          for d in 0..<E:
+            let dt=pDt[row*E+d]
+            var gDt=Scalar(0)
+            for n in 0..<N:
+              let i=(row*E+d)*N+n
+              let a=aFromLog(pALog[d*N+n])
+              let ab=pABar[i]; let gab=pGradABar[i]; let gbb=pGBb[i]
+              gDt+=gab*ab*a
+              pGradBSel[row*N+n]+=gbb*dt
+              gDt+=gbb*pBSel[row*N+n]
+            pGradDelta[row*E+d]+=gDt)
+    # Each channel owns its ALog gradient, in original row order.
+    parallelForWork(E,float64(rows)*float64(E)*float64(N),
+      proc(lo,hi:int) {.gcsafe.} =
+        for d in lo..<hi:
+          for row in 0..<rows:
+            let dt=pDt[row*E+d]
+            for n in 0..<N:
+              let i=(row*E+d)*N+n
+              let a=aFromLog(pALog[d*N+n])
+              pGradALog[d*N+n]+=pGradABar[i]*pABar[i]*dt*a)
 
   # C proj: cSel = act @ CW
   let act2 = c.act.reshape([rows, E])
@@ -395,23 +432,27 @@ proc ssmStep*(l: SsmBlock; xTok: Tensor; state: SsmRecurrentState): Tensor =
   let pYc = yConv.basePtr
   let pRing = state.conv.basePtr
   let ringLen = max(K - 1, 0)
-  for bi in 0..<B:
-    for c in 0..<E:
-      # k=0 uses current x ; k>0 uses ring (oldest at index 0)
-      var acc = pW[c * K + 0] * pXb[bi * E + c]
-      for k in 1..<K:
-        let idx = ringLen - k
-        if idx >= 0:
-          acc += pW[c * K + k] * pRing[(bi * E + c) * ringLen + idx]
-      pYc[bi * E + c] = acc
-  # shift ring left and append current
-  if ringLen > 0:
-    for bi in 0..<B:
-      for c in 0..<E:
-        let base = (bi * E + c) * ringLen
-        for i in 0..<(ringLen - 1):
-          pRing[base + i] = pRing[base + i + 1]
-        pRing[base + ringLen - 1] = pXb[bi * E + c]
+  let aliasRing=sameBuffer(state.conv,l.params[2]) or sameBuffer(state.conv,xb)
+  parallelForWork(B*E,(if aliasRing: 0.0 else: float64(B)*float64(E)*float64(K)),
+    proc(lo,hi:int) {.gcsafe.} =
+      for task in lo..<hi:
+        let c=task mod E
+        var acc=pW[c*K]*pXb[task]
+        for k in 1..<K:
+          let idx=ringLen-k
+          if idx>=0: acc+=pW[c*K+k]*pRing[task*ringLen+idx]
+        pYc[task]=acc
+        if ringLen>0 and not aliasRing:
+          let base=task*ringLen
+          for i in 0..<(ringLen-1):
+            pRing[base+i]=pRing[base+i+1]
+          pRing[base+ringLen-1]=pXb[task])
+  if aliasRing and ringLen>0:
+    for task in 0..<B*E:
+      let base=task*ringLen
+      for i in 0..<(ringLen-1):
+        pRing[base+i]=pRing[base+i+1]
+      pRing[base+ringLen-1]=pXb[task]
 
   let actSeq = siluCopy(yConv.reshape([B, 1, E]))
   let (delta, bSel, cSel) = selectiveParams(l, actSeq)
@@ -420,16 +461,9 @@ proc ssmStep*(l: SsmBlock; xTok: Tensor; state: SsmRecurrentState): Tensor =
   let buX4 = zeros([B, 1, E, N])
   discretizeZohDiag(l.params[3], delta, bSel, aBar4, bBar4, zohMamba)
   packBuX(bBar4, actSeq, buX4)
-  let aBar = zeros([B, E, N])
-  let buX = zeros([B, E, N])
-  let act = actSeq.reshape([B, E])
-  for bi in 0..<B:
-    for d in 0..<E:
-      for n in 0..<N:
-        let src = ((bi * 1 + 0) * E + d) * N + n
-        let dst = (bi * E + d) * N + n
-        aBar.basePtr[dst] = aBar4.basePtr[src]
-        buX.basePtr[dst] = buX4.basePtr[src]
+  let aBar=aBar4.reshape([B,E,N])
+  let buX=buX4.reshape([B,E,N])
+  let act=actSeq.reshape([B,E])
   let yOne = zeros([B, E])
   let cOne = cSel.reshape([B, N])
   ssmScanStep(yOne, state.h, aBar, buX, cOne, l.params[6], act)

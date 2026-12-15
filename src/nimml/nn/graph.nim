@@ -4,6 +4,8 @@
 import std/[tables, strutils]
 import ../core/[tensor, autograd]
 import ../ops/elementwise
+import ../parallel/pool
+import ../runtime/execution_context
 import ./layer
 
 type
@@ -344,6 +346,42 @@ proc concatForward(xs: seq[Tensor]; axis: int; nodeName: string;
             addGrad(p, gSlice)
           off += n)
 
+proc graphSafe(node:GraphNode):bool =
+  case node.kind
+  of nkAdd,nkMul,nkConcat: true
+  of nkLayer:
+    node.layer.parallelGraphSafe() and not node.layer.autogradBound and
+      not layerHasTrackedParams(node.layer)
+  else: false
+
+proc independentNode(g:CompiledGraph; id:int; batch:seq[int]; reverse:bool):bool =
+  let node=g.nodes[id]
+  for otherId in batch:
+    let other=g.nodes[otherId]
+    if not reverse:
+      for p in node.preds:
+        if p.node==otherId: return false
+    else:
+      for p in other.preds:
+        if p.node==id: return false
+    if node.kind==nkLayer and other.kind==nkLayer:
+      if node.layer==other.layer: return false
+      for a in node.layer.params & node.layer.grads:
+        for b in other.layer.params & other.layer.grads:
+          if sameBuffer(a,b): return false
+  true
+
+proc nodeWork(g:CompiledGraph; run:GraphRun; id:int):float64 =
+  let node=g.nodes[id]
+  if node.preds.len==0: return 0
+  let x=run.values[node.preds[0].node]
+  if x==nil: return 0
+  result=float64(x.numel)
+  if node.kind==nkLayer:
+    let width=if x.shape.len>0: max(1,x.shape[^1]) else: 1
+    for p in node.layer.params:
+      if p!=nil: result+=float64(x.numel div width)*float64(p.numel)
+
 proc runForward(g: CompiledGraph; inputs: Table[string, Tensor];
                 useAutograd: bool): Table[string, Tensor] =
   ## Execute the DAG; keys are input / output node names.
@@ -369,7 +407,7 @@ proc runForward(g: CompiledGraph; inputs: Table[string, Tensor];
                  " != hint " & $node.shapeHint)
     run.values[id] = x
 
-  for id in g.order:
+  proc execute(id:int) =
     let node = g.nodes[id]
     case node.kind
     of nkInput:
@@ -415,6 +453,33 @@ proc runForward(g: CompiledGraph; inputs: Table[string, Tensor];
     of nkOutput:
       run.values[id] = readPred(run, g.nodes, node.preds[0])
 
+  var i=0
+  let capacity=parallelCapacity()
+  let allowParallel=not useAutograd and capacity>1 and currentExecutionContext().memoryLimit==0
+  while i<g.order.len:
+    let first=g.order[i]
+    if not allowParallel or not graphSafe(g.nodes[first]) or i+1>=g.order.len:
+      execute(first)
+      inc i
+      continue
+    var batch= @[first]
+    if allowParallel and graphSafe(g.nodes[first]):
+      while i+batch.len<g.order.len and batch.len<capacity:
+        let id=g.order[i+batch.len]
+        if not graphSafe(g.nodes[id]) or not independentNode(g,id,batch,false): break
+        batch.add(id)
+    var work=0.0
+    if batch.len>1:
+      for id in batch: work+=nodeWork(g,run,id)
+    if batch.len>1 and work>=65536.0:
+      parallelForWork(batch.len,work,proc(lo,hi:int) {.gcsafe.} =
+        # Opted-in layers / pure tensor ops have no shared writes.
+        {.cast(gcsafe).}:
+          for k in lo..<hi: execute(batch[k]))
+    else:
+      for id in batch: execute(id)
+    i+=batch.len
+
   g.lastRun = run
   result = initTable[string, Tensor]()
   for id in g.outputs:
@@ -450,14 +515,17 @@ proc runBackward(g: CompiledGraph;
   for id in g.outputs:
     grads[id] = gys[g.nodes[id].name]
 
-  for ii in countdown(g.order.len - 1, 0):
-    let id = g.order[ii]
+  type Contribution=tuple[id:int,value:Tensor]
+  proc execute(id:int; deferred:bool):seq[Contribution] =
+    template emit(target:int; val:Tensor) =
+      if deferred: result.add((target,val))
+      else: accumGrad(grads,target,val)
     let node = g.nodes[id]
     let gout = grads[id]
-    if gout == nil: continue
+    if gout == nil: return
     case node.kind
     of nkOutput:
-      accumGrad(grads, node.preds[0].node, gout)
+      emit(node.preds[0].node,gout)
     of nkLayer:
       if node.layer.autogradBound:
         graphError("layer '" & node.name &
@@ -466,10 +534,10 @@ proc runBackward(g: CompiledGraph;
       if ctx == nil:
         graphError("node '" & node.name & "': missing LayerCtx for backward")
       let dx = backwardCtx(node.layer, ctx, gout)
-      accumGrad(grads, node.preds[0].node, dx)
+      emit(node.preds[0].node,dx)
     of nkAdd:
-      accumGrad(grads, node.preds[0].node, gout)
-      accumGrad(grads, node.preds[1].node, gout)
+      emit(node.preds[0].node,gout)
+      emit(node.preds[1].node,gout)
     of nkMul:
       let a = readPred(run, g.nodes, node.preds[0])
       let b = readPred(run, g.nodes, node.preds[1])
@@ -477,18 +545,62 @@ proc runBackward(g: CompiledGraph;
       var gb = empty(gout.shape)
       mulInto(ga, gout, b)
       mulInto(gb, gout, a)
-      accumGrad(grads, node.preds[0].node, ga)
-      accumGrad(grads, node.preds[1].node, gb)
+      emit(node.preds[0].node,ga)
+      emit(node.preds[1].node,gb)
     of nkConcat:
       var offset = 0
       for p in node.preds:
         let t = readPred(run, g.nodes, p)
         let n = t.shape[node.axis]
         let gSlice = gout.slice(node.axis, offset, offset + n).contiguous
-        accumGrad(grads, p.node, gSlice)
+        emit(p.node,gSlice)
         offset += n
     of nkInput:
       discard
+
+  proc safeBackward(id:int):bool =
+    let node=g.nodes[id]
+    if not graphSafe(node): return false
+    if node.kind==nkLayer:
+      # Reject externally tied gradient storage, even if tied to activations
+      # or incoming gradients rather than another layer parameter.
+      for grad in node.layer.grads:
+        for v in run.values:
+          if sameBuffer(grad,v): return false
+        for v in grads:
+          if sameBuffer(grad,v): return false
+    true
+
+  var i=g.order.len-1
+  let capacity=parallelCapacity()
+  let allowParallel=capacity>1 and currentExecutionContext().memoryLimit==0
+  while i>=0:
+    let first=g.order[i]
+    if not allowParallel or not safeBackward(first) or i==0:
+      discard execute(first,false)
+      dec i
+      continue
+    var batch= @[first]
+    if allowParallel and safeBackward(first):
+      while i-batch.len>=0 and batch.len<capacity:
+        let id=g.order[i-batch.len]
+        if not safeBackward(id) or not independentNode(g,id,batch,true): break
+        batch.add(id)
+    var work=0.0
+    if batch.len>1:
+      for id in batch: work+=nodeWork(g,run,id)
+    if batch.len>1 and work>=65536.0:
+      var contributions=newSeq[seq[Contribution]](batch.len)
+      parallelForWork(batch.len,work,proc(lo,hi:int) {.gcsafe.} =
+        {.cast(gcsafe).}:
+          for k in lo..<hi: contributions[k]=execute(batch[k],true))
+      # Preserve reverse topo accumulation order at shared predecessors.
+      for group in contributions:
+        for c in group: accumGrad(grads,c.id,c.value)
+    else:
+      for id in batch:
+        discard execute(id,false)
+    i-=batch.len
 
   result = initTable[string, Tensor]()
   for id in g.inputs:

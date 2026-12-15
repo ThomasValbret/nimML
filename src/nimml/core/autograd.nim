@@ -3,20 +3,21 @@ import std/sets
 import ./[tensor, broadcast]
 import ../data/rng
 import ../ops/simd
+import ../runtime/thread_state
 
 # Depth counter: 0 => grad on (default), >0 => noGrad
-var gNoGradDepth {.threadvar.}: int
+
 
 template noGrad*(body: untyped) =
   ## Désactive temporairement le tracé (inférence / mesure).
   block:
-    inc gNoGradDepth
+    inc runtimeThreadState.noGradDepth
     try:
       body
     finally:
-      dec gNoGradDepth
+      dec runtimeThreadState.noGradDepth
 
-proc isGradEnabled*(): bool {.inline.} = gNoGradDepth == 0
+proc isGradEnabled*(): bool {.inline.} = runtimeThreadState.noGradDepth == 0
 
 # Alias used throughout plan sources
 template gradEnabled*: bool = isGradEnabled()

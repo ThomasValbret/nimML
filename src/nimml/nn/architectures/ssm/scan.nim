@@ -54,7 +54,8 @@ proc ssmScanSequential*(
   let work = if independent: float64(B)*float64(T)*float64(D)*float64(N) else: 0.0
   # Serial recurrence in time, parallel across independent (batch, channel).
   parallelForWork(B*D, work, proc(t0, t1: int) {.gcsafe.} =
-    var hPrev = newSeq[Scalar](N)
+    let hScratch = newScratchBuffer(N)
+    let hPrev = hScratch.data
     for task in t0..<t1:
       let bi = task div D
       let d = task mod D
@@ -160,8 +161,10 @@ proc ssmScanSequentialBwd*(
   let separateReductions = independent and B*D > 1 and work >= 65536.0
   parallelForWork(B*D, (if separateReductions: work else: 0.0),
     proc(t0,t1: int) {.gcsafe.} =
-      var gh = newSeq[Scalar](N)
-      var hPrev = newSeq[Scalar](N)
+      let ghScratch = newScratchBuffer(N)
+      let hScratch = newScratchBuffer(N)
+      let gh = ghScratch.data
+      let hPrev = hScratch.data
       for task in t0..<t1:
         let bi = task div D
         let d = task mod D
@@ -230,6 +233,71 @@ proc ssmScanSequentialBwd*(
                 pGD[d] += pGy[off]*pX[off]
       )
 
+proc scanTimeBlocks(y,aBar,buX,c,dSkip,x,h0,hSeq: Tensor) =
+  ## Work-efficient associative scan: parallel summaries, ordered prefix of
+  ## block transforms, parallel replay from each incoming state.
+  ## Block size is fixed independently of the thread budget.
+  let B=aBar.shape[0]; let T=aBar.shape[1]; let D=aBar.shape[2]; let N=aBar.shape[3]
+  const blockLen = 128
+  let blocks = (T-1) div blockLen+1
+  let channels = B*D
+  let tasks = channels*blocks
+  let summaryA = newScratchBuffer(tasks*N)
+  let summaryB = newScratchBuffer(tasks*N)
+  let pSA = summaryA.data; let pSB = summaryB.data
+  let pA=aBar.basePtr; let pBu=buX.basePtr; let pC=c.basePtr
+  let pY=y.basePtr; let pH=hSeq.basePtr
+  let pH0=if h0!=nil: h0.basePtr else: nil
+  let useSkip=dSkip!=nil
+  let pD=if useSkip: dSkip.basePtr else: nil
+  let pX=if useSkip: x.basePtr else: nil
+  let work=float64(B)*float64(T)*float64(D)*float64(N)
+  parallelForWork(tasks,work,proc(lo,hi:int) {.gcsafe.} =
+    for task in lo..<hi:
+      let channel=task div blocks
+      let bi=channel div D; let d=channel mod D
+      let first=(task mod blocks)*blockLen
+      let stop=min(T,first+blockLen)
+      let off=task*N
+      for n in 0..<N:
+        pSA[off+n]=1
+        pSB[off+n]=0
+      for t in first..<stop:
+        let base=((bi*T+t)*D+d)*N
+        for n in 0..<N:
+          pSB[off+n]=pA[base+n]*pSB[off+n]+pBu[base+n]
+          pSA[off+n]=pA[base+n]*pSA[off+n]
+  )
+  # Each channel/state component has an independent, short block prefix.
+  parallelForWork(channels*N,float64(tasks)*float64(N),proc(lo,hi:int) {.gcsafe.} =
+    for item in lo..<hi:
+      let channel=item div N; let n=item mod N
+      var hv=if pH0!=nil: pH0[item] else: Scalar(0)
+      for blk in 0..<blocks:
+        let i=(channel*blocks+blk)*N+n
+        let incoming=hv
+        hv=pSA[i]*hv+pSB[i]
+        pSB[i]=incoming
+  )
+  parallelForWork(tasks,work,proc(lo,hi:int) {.gcsafe.} =
+    for task in lo..<hi:
+      let channel=task div blocks
+      let bi=channel div D; let d=channel mod D
+      let first=(task mod blocks)*blockLen
+      let stop=min(T,first+blockLen)
+      let off=task*N
+      for t in first..<stop:
+        let base=((bi*T+t)*D+d)*N
+        var acc=Scalar(0)
+        for n in 0..<N:
+          let hv=pA[base+n]*pSB[off+n]+pBu[base+n]
+          pSB[off+n]=hv
+          pH[base+n]=hv
+          acc+=pC[(bi*T+t)*N+n]*hv
+        if useSkip: acc+=pD[d]*pX[(bi*T+t)*D+d]
+        pY[(bi*T+t)*D+d]=acc
+  )
+
 proc ssmScanParallel*(
     y: Tensor;
     aBar, buX, c: Tensor;
@@ -272,17 +340,22 @@ proc ssmScanParallel*(
   var independent = not sameBuffer(y, hSeq)
   for input in [aBar, buX, c, dSkip, x, h0]:
     if sameBuffer(y, input) or sameBuffer(hSeq, input): independent = false
-  # Bound private scratch to 1 MiB per active chunk. Long contexts keep
-  # the previous serial associative implementation, without multiplying RAM.
+  # Long, thin recurrences expose time-block parallelism and avoid the
+  # O(T log T) Hillis–Steele work / large per-channel scratch.
+  if independent and T >= 256 and (B*D <= 8 or float64(T)*float64(N) > 65536.0):
+    scanTimeBlocks(y,aBar,buX,c,dSkip,x,h0,hSeq)
+    return
+  # Bound private scratch to 1 MiB per active chunk; preserve alias fallback.
   let work = if independent and T*N <= 65536:
     float64(B)*float64(T)*float64(D)*float64(N)
   else: 0.0
   parallelForWork(B*D, work, proc(t0, t1: int) {.gcsafe.} =
-    var bufA0 = newSeq[Scalar](T * N)
-    var bufB0 = newSeq[Scalar](T * N)
-    var bufA1 = newSeq[Scalar](T * N)
-    var bufB1 = newSeq[Scalar](T * N)
-    var h0v = newSeq[Scalar](N)
+    let bufA0 = newScratchBuffer(T*N)
+    let bufB0 = newScratchBuffer(T*N)
+    let bufA1 = newScratchBuffer(T*N)
+    let bufB1 = newScratchBuffer(T*N)
+    let hScratch = newScratchBuffer(N)
+    let h0v = hScratch.data
     for task in t0..<t1:
       let bi = task div D
       let d = task mod D
@@ -297,13 +370,13 @@ proc ssmScanParallel*(
         let base = ((bi * T + t) * D + d) * N
         let toff = t * N
         for n in 0..<N:
-          bufA0[toff + n] = pA[base + n]
-          bufB0[toff + n] = pBu[base + n]
+          bufA0.data[toff + n] = pA[base + n]
+          bufB0.data[toff + n] = pBu[base + n]
 
-      var srcA = cast[ptr UncheckedArray[Scalar]](addr bufA0[0])
-      var srcB = cast[ptr UncheckedArray[Scalar]](addr bufB0[0])
-      var dstA = cast[ptr UncheckedArray[Scalar]](addr bufA1[0])
-      var dstB = cast[ptr UncheckedArray[Scalar]](addr bufB1[0])
+      var srcA = bufA0.data
+      var srcB = bufB0.data
+      var dstA = bufA1.data
+      var dstB = bufB1.data
       var offset = 1
       while offset < T:
         for t in 0..<T:
@@ -368,8 +441,13 @@ proc ssmScanStep*(
   let pD = if useSkip: dSkip.basePtr else: nil
   let pX = if useSkip: x.basePtr else: nil
 
-  for bi in 0..<B:
-    for d in 0..<D:
+  var independent=not sameBuffer(y,h)
+  for input in [aBar,buX,c,dSkip,x]:
+    if sameBuffer(y,input) or sameBuffer(h,input): independent=false
+  let work=if independent: float64(B)*float64(D)*float64(N) else: 0.0
+  parallelForWork(B*D,work,proc(lo,hi:int) {.gcsafe.} =
+    for task in lo..<hi:
+      let bi=task div D; let d=task mod D
       let base = (bi * D + d) * N
       var acc = Scalar(0)
       for n in 0..<N:
@@ -379,3 +457,4 @@ proc ssmScanStep*(
       if useSkip:
         acc += pD[d] * pX[bi * D + d]
       pY[bi * D + d] = acc
+  )

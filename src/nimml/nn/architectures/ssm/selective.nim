@@ -2,6 +2,7 @@
 ## Les projections Linear sont des SeqLinear / Dense au niveau bloc (lot S3).
 import std/math
 import ../../../core/[alloc, tensor]
+import ../../../parallel/pool
 import ./discretize
 import ./config
 
@@ -21,10 +22,12 @@ proc softplusDelta*(raw, delta: Tensor; dtMin, dtMax: Scalar) =
   let n = raw.numel
   let pR = raw.basePtr
   let pD = delta.basePtr
-  for i in 0..<n:
-    var v = softplusScalar(pR[i])
-    clampDelta(v, dtMin, dtMax)
-    pD[i] = v
+  parallelForWork(n,(if sameBuffer(raw,delta): 0.0 else: float64(n)*8.0),
+    proc(lo,hi:int) {.gcsafe.} =
+      for i in lo..<hi:
+        var v = softplusScalar(pR[i])
+        clampDelta(v, dtMin, dtMax)
+        pD[i] = v)
 
 proc initALog*(aLog: Tensor; dtMin, dtMax: Scalar) =
   ## Init type S4D-Real : A_log tel que softplus-range couvre dt≈[dtMin,dtMax].

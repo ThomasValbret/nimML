@@ -50,6 +50,8 @@ proc backwardSeqLinearCtx(l: SeqLinearLayer, ctx: LayerCtx, gy: Tensor): Tensor 
   addBiasRowsGradPS(l.grads[1].basePtr, g2.basePtr, rows, l.outF)
   dx.reshape(c.saved.shape)
 
+method parallelGraphSafe*(l: SeqLinearLayer): bool = true
+
 method forwardCtx*(l: SeqLinearLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   forwardSeqLinearCtx(l, x)
 

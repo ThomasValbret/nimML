@@ -102,6 +102,9 @@ proc backwardFusedCtx(l: DenseFusedLayer, ctx: LayerCtx, gy: Tensor): Tensor =
   result = empty([B, inF])
   copyMem(result.basePtr, l.gxBuf.basePtr, B * inF * sizeof(Scalar))
 
+method parallelGraphSafe*(l: DenseFusedLayer):bool =
+  l.params.len==2 and l.W==l.params[0] and l.b==l.params[1]
+
 method forwardCtx*(l: DenseFusedLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   forwardFusedCtx(l, x)
 
