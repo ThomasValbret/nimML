@@ -13,9 +13,6 @@ type
     allocBytes: int                        ## octets bruts (suivi limite ctx)
     memAccount: ptr Atomic[int]            ## compteur ctx (nil si hors limite)
   Storage*[T] = ref StorageObj[T]
-  Buffer* = Storage[float32]
-  ## Alias historique : même représentation que `StorageObj[float32]`.
-  BufferObj* = StorageObj[float32]
   MemoryLimitError* = object of CatchableError
 
 const
@@ -50,6 +47,13 @@ proc `=destroy`[T](b: var StorageObj[T]) =
     b.data = nil
     b.allocBytes = 0
     b.memAccount = nil
+
+# Nim 2.4 binds a specialization's destructor when the type is first used.
+# Declare the concrete aliases *after* the generic destructor, otherwise the
+# implicit F32 destructor can be empty (leaked buffers and memory accounting).
+type
+  Buffer* = Storage[float32]
+  BufferObj* = StorageObj[float32]
 
 proc newStorage*[T](n: int, alignment: int = DefaultAlign,
                     zeroed: bool = true): Storage[T] =

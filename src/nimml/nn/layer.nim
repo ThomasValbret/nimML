@@ -83,8 +83,12 @@ proc zeroLayerGrads*(l: Layer) =
   ## Clear accumulated grads in place. Canonical aliases stay allocated.
   for g in l.grads:
     if g != nil: g.fill(0.0)
-  for p in l.parameters:
-    if p != nil: zeroGrad(p)
+  for i, p in l.parameters:
+    if p == nil: continue
+    if i < l.grads.len and p.grad == l.grads[i]:
+      syncValueGradAlias(p) ## already zeroed via the canonical Layer.grads alias
+    else:
+      zeroGrad(p)
   if l.autogradBound:
     for i, p in l.params:
       if p == nil: continue

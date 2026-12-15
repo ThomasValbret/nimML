@@ -1,5 +1,5 @@
 ## Fondations TensorOf — alias F32, factories Of, conversions.
-import std/typetraits
+import std/[typetraits, atomics]
 import nimml
 
 block aliases:
@@ -67,5 +67,29 @@ block storage_compat:
   let t = unsafeTensor(buf, [2, 2], [2, 1], 0)
   doAssert unsafeBuf(t) == buf
   doAssert sameBuffer(t, t)
+
+proc checkStorageLifetime[T]() =
+  var used: Atomic[int]
+  setThreadMemoryAccount(addr used, 1_000_000)
+  try:
+    block:
+      var tensor = zerosOf[T]([4, 4])
+      var view = tensor.reshape([16])
+      doAssert used.load > 0
+      tensor = nil
+      doAssert used.load > 0  # view still owns the storage
+      doAssert view.numel == 16
+      view = nil
+    doAssert used.load == 0, "storage allocation leaked for " & name(T)
+  finally:
+    clearThreadMemoryAccount()
+
+block memory_lifetime:
+  checkStorageLifetime[float32]()
+  checkStorageLifetime[float64]()
+  checkStorageLifetime[int32]()
+  checkStorageLifetime[int64]()
+  checkStorageLifetime[int8]()
+  checkStorageLifetime[bool]()
 
 echo "test_dtype_tensorof: OK"
