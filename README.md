@@ -24,6 +24,13 @@ let c = zeros([2, 4])
 matmul(c, a, b)
 ```
 
+## CPU profiling
+
+`nimble benchModels` measures full Transformer, MoE, SSM and VAE workloads.
+Use `profileCpuThreads` and `withProfiledThreads` to choose workload-specific
+thread budgets without changing the default behaviour or recreating a model's
+state. See [CPU profiling](docs/CPU_PROFILING.md) and [multicore](docs/MULTICORE.md).
+
 ## Scope
 
 Float32 tensors with a safe public view API and an explicit expert path (`docs/TENSOR_SAFETY.md`), strided views, GEMM and linear algebra, dynamic autograd, conventional neural layers (including BatchNorm1D and classic Embedding), optimizers, data loaders, metrics and classical ML. High-level training in the core (`configure`, `fit` / `evaluate` / `predict`, callbacks, interchangeable metrics, model save/load) with direct access to layers, gradients and kernels. Transformer sequence layers, MHA/GQA/MQA, RoPE/ALiBi, GPT-like, encoder classifier and encoder-decoder, KV caching, BPE/WordPiece, reference INT4/INT8 projections, local F32 SafeTensors subset.

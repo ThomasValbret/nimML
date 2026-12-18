@@ -131,6 +131,21 @@ proc globalRng*(): Rng =
     tlRng = newRng(base)
   tlRng
 
+template withIsolatedGlobalRng*(seed: uint64; body: untyped): untyped =
+  ## A temporary legacy thread-local RNG stream. Neither the old RNG object
+  ## nor its lazy-initialization policy is changed, even on exceptions.
+  block:
+    let savedRng = tlRng
+    let savedSeed = seedOverride
+    let savedHasSeed = haveSeedOverride
+    setGlobalSeed(seed)
+    try:
+      body
+    finally:
+      tlRng = savedRng
+      seedOverride = savedSeed
+      haveSeedOverride = savedHasSeed
+
 # -------------------------------------------------------------- tenseurs
 proc normalInto*(r: Rng, t: Tensor, mean = 0.0, std = 1.0) =
   let n = t.numel

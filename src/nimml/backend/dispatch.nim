@@ -49,6 +49,10 @@ proc setThreadIsaOverride*(isa: CpuIsa) {.inline.} =
 proc clearThreadIsaOverride*() {.inline.} =
   tlIsaOverrideSet = false
 
+proc threadIsaOverride*(): tuple[enabled: bool, isa: CpuIsa] {.inline.} =
+  ## Snapshot the TLS override (not the process-wide selected ISA).
+  (tlIsaOverrideSet, CpuIsa(tlIsaOverride))
+
 proc activeIsa*: CpuIsa =
   if tlIsaOverrideSet:
     return CpuIsa(tlIsaOverride)

@@ -206,3 +206,8 @@ four-GEMM and single-GEMM cases measured 0.87× and 0.80× respectively;
 the single-GEMM chain does not use the branch scheduler, so these short
 measurements are noisy and do not establish a universal speedup. The
 threshold is heuristic; performance on ARM64 has not been measured.
+
+## Whole-workload CPU calibration
+
+See [CPU_PROFILING.md](CPU_PROFILING.md) for the opt-in profile API, full model
+benchmark, and phase-dependent thread caps on a single context.
