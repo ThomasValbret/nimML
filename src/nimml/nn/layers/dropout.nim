@@ -38,6 +38,11 @@ proc backwardDropoutCtx(l: DropoutLayer, ctx: LayerCtx, gy: Tensor): Tensor =
     return
   result.mulInto(gy, c.cacheMask)
 
+method parallelAutogradSafe*(l: DropoutLayer): bool =
+  ## Backward reads the private saved mask, never the RNG. The stochastic
+  ## forward remains serial (parallelGraphSafe is deliberately false).
+  l.params.len == 0 and l.grads.len == 0
+
 method forwardCtx*(l: DropoutLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   forwardDropoutCtx(l, x)
 

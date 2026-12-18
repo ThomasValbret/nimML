@@ -6,6 +6,12 @@ import ./[alloc, dtype]
 
 type
   TensorError* = object of ValueError
+  BackwardCommit* = proc() {.gcsafe, closure.}
+  BackwardFootprint*[T] = object
+    safe*: bool
+    reads*, writes*: seq[TensorOf[T]]
+    owner*: pointer ## exclusive mutable compute state (nil for pure ops)
+    work*: float64
   TensorOf*[T] = ref object
     ## Champs non exportés : accès lecture via getters ; écriture Autograd
     ## via `attachOp` / setters ; géométrie brute via `tensor_unsafe`.
@@ -19,6 +25,8 @@ type
     grad: TensorOf[T]
     parents: seq[TensorOf[T]]
     backwardFn: proc(g: TensorOf[T]) {.gcsafe, closure.}
+    prepareFn: proc(g: TensorOf[T]): BackwardCommit {.gcsafe, closure.}
+    footprintFn: proc(): BackwardFootprint[T] {.gcsafe, closure.}
 
   Tensor* = TensorOf[float32]
   TensorF32* = TensorOf[float32]
@@ -72,7 +80,25 @@ proc attachOp*(d: Tensor; parents: seq[Tensor];
   ## Écriture centralisée parents/backwardFn/requiresGrad (ex-makeOp). F32 only.
   d.parents = parents
   d.backwardFn = bwd
+  d.prepareFn = nil
+  d.footprintFn = nil
   d.requiresGrad = true
+
+proc prepareBackwardFn*(t: Tensor): proc(g: Tensor): BackwardCommit {.gcsafe, closure.} {.inline.} =
+  t.prepareFn
+
+proc backwardFootprint*(t: Tensor): BackwardFootprint[Scalar] {.inline.} =
+  if t.footprintFn != nil: t.footprintFn() else: BackwardFootprint[Scalar]()
+
+proc attachPreparedOp*(d: Tensor; parents: seq[Tensor];
+                       bwd: proc(g: Tensor) {.gcsafe, closure.};
+                       prepare: proc(g: Tensor): BackwardCommit {.gcsafe, closure.};
+                       footprint: proc(): BackwardFootprint[Scalar] {.gcsafe, closure.}) =
+  ## The prepare callback must not write any durable gradient. It may return
+  ## a commit callback for the caller to execute in original reverse DFS order.
+  attachOp(d, parents, bwd)
+  d.prepareFn = prepare
+  d.footprintFn = footprint
 
 proc sameBuffer*[T](a, b: TensorOf[T]): bool {.inline.} =
   a != nil and b != nil and a.storage != nil and a.storage == b.storage

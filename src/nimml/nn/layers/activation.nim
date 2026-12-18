@@ -86,6 +86,11 @@ proc backwardActCtx(l: ActivationLayer, ctx: LayerCtx, gy: Tensor): Tensor =
   else:
     result = l.bwdMask(c.cacheY, gy)
 
+method parallelGraphSafe*(l: ActivationLayer): bool =
+  l.params.len == 0 and l.grads.len == 0
+
+method parallelAutogradSafe*(l: ActivationLayer): bool = l.parallelGraphSafe()
+
 method forwardCtx*(l: ActivationLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   forwardActCtx(l, x)
 

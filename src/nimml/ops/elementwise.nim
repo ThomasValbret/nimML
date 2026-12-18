@@ -105,9 +105,9 @@ proc add*(a, b: Tensor): Tensor =
   result.addInto(aa, bb)
   if isGradEnabled() and (a.requiresGrad or b.requiresGrad):
     let pa = a; let pb = b
-    makeOp(result, @[a, b], proc(g: Tensor) {.gcsafe.} =
-      if pa.requiresGrad: addGrad(pa, unbroadcast(g, pa.shape))
-      if pb.requiresGrad: addGrad(pb, unbroadcast(g, pb.shape)))
+    makeParallelOp(result, @[a, b], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
+      if pa.requiresGrad: emit(pa, unbroadcast(g, pa.shape))
+      if pb.requiresGrad: emit(pb, unbroadcast(g, pb.shape)))
 
 proc sub*(a, b: Tensor): Tensor =
   let outShape = broadcastShapes(a.shape, b.shape)
@@ -117,12 +117,12 @@ proc sub*(a, b: Tensor): Tensor =
   result.subInto(aa, bb)
   if isGradEnabled() and (a.requiresGrad or b.requiresGrad):
     let pa = a; let pb = b
-    makeOp(result, @[a, b], proc(g: Tensor) {.gcsafe.} =
-      if pa.requiresGrad: addGrad(pa, unbroadcast(g, pa.shape))
+    makeParallelOp(result, @[a, b], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
+      if pa.requiresGrad: emit(pa, unbroadcast(g, pa.shape))
       if pb.requiresGrad:
         var neg = empty(g.shape)
         neg.scaleInto(g, -1.0)
-        addGrad(pb, unbroadcast(neg, pb.shape)))
+        emit(pb, unbroadcast(neg, pb.shape)))
 
 proc mul*(a, b: Tensor): Tensor =
   let outShape = broadcastShapes(a.shape, b.shape)
@@ -132,21 +132,21 @@ proc mul*(a, b: Tensor): Tensor =
   result.mulInto(aa, bb)
   if isGradEnabled() and (a.requiresGrad or b.requiresGrad):
     let pa = a; let pb = b; let osh = outShape
-    makeOp(result, @[a, b], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[a, b], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       if pa.requiresGrad:
-        var ga = empty(osh); ga.mulInto(g, bb); addGrad(pa, unbroadcast(ga, pa.shape))
+        var ga = empty(osh); ga.mulInto(g, bb); emit(pa, unbroadcast(ga, pa.shape))
       if pb.requiresGrad:
-        var gb = empty(osh); gb.mulInto(g, aa); addGrad(pb, unbroadcast(gb, pb.shape)))
+        var gb = empty(osh); gb.mulInto(g, aa); emit(pb, unbroadcast(gb, pb.shape)))
 
 proc scale*(a: Tensor, s: Scalar): Tensor =
   result = empty(a.shape)
   result.scaleInto(a, s)
   if isGradEnabled() and a.requiresGrad:
     let pa = a; let ss = s
-    makeOp(result, @[a], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[a], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       var dx = empty(g.shape)
       dx.scaleInto(g, ss)
-      addGrad(pa, dx))
+      emit(pa, dx))
 
 proc `+`*(a, b: Tensor): Tensor {.inline.} = add(a, b)
 proc `-`*(a, b: Tensor): Tensor {.inline.} = sub(a, b)
@@ -160,5 +160,5 @@ proc `+`*(a: Tensor, s: Scalar): Tensor =
     for i in t0..<t1: pd[i] = pa[i] + s)
   if isGradEnabled() and a.requiresGrad:
     let pa2 = a
-    makeOp(result, @[a], proc(g: Tensor) {.gcsafe.} =
-      addGrad(pa2, g))
+    makeParallelOp(result, @[a], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
+      emit(pa2, g))

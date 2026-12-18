@@ -113,3 +113,96 @@ These are microbenchmarks, not end-to-end model speedups. The narrow GEMM and
 SSM gains include algorithmic changes even at one thread. In this environment
 4 threads were faster than 8 for several workloads; two graph branches were
 fastest at 2 threads (0.325 ms). ARM64 performance has not been measured here.
+
+## Phase 3 — define-by-run Autograd DAG
+
+`Tensor.backward(loss, seed)` keeps the same API. Phase 2's manual DAG
+scheduler is now also available for safe Autograd-traced forward nodes in
+compiled graphs (`Dense`, `DenseFused`, `SeqLinear`, `Activation`). Stochastic
+forward, tied layers, aliases and unmarked custom layers remain serial.
+
+The dynamic backward graph is traversed in the same reverse DFS order as
+before. The scheduler counts all downstream consumers (including duplicate
+edges) and only computes an adjoint when every consumer has committed. A
+bounded lookahead (64 nodes minimum, up to 4 × the configured CPU budget)
+finds independent ready operations even if they are nonadjacent in DFS.
+A parallel task computes a private contribution; the caller commits these
+contributions in the original order, including multiple contributions from
+one callback. Nested kernels reuse the existing scheduler's serial-in-worker
+policy. A lone operation can still use the full pool internally. Very large estimated
+operations (32 million work units and above) are also left to kernel-level
+parallelism, avoiding lost cores from serial nested GEMMs on narrow frontiers.
+
+- Pure tensor arithmetic, differentiable views, reductions, `mm`, losses,
+  graph concat and VAE latent/KL rules use `makeParallelOp`.
+- The layer bridge computes into private temporary `Layer.grads`, then
+  commits the original `addGrad`/raw buffer logic on the caller. Canonical
+  `Parameter.grad` aliases are checked at commit time, so one contribution
+  cannot be counted twice. Distinct layer objects may share parameters;
+  the same mutable layer is never prepared by two workers concurrently.
+- `Dense`, `DenseFused`, `SeqLinear`, `Activation` and dropout backward are
+  explicitly opted in. Dropout's saved mask is private to the forward;
+  its RNG-consuming forward is **not** opted in.
+- Preflight compares storage identities of durable gradient writes with
+  all graph values and declared extra reads; any write/read alias forces
+  the old serial path. Write/write ties are handled by ordered commits.
+- A graph containing any historical `makeOp` / unmarked layer backward,
+  a bounded-memory context, a small graph, or a pure chain retains the
+  serial scheduler. This conservative policy deliberately avoids speculative
+  reordering across arbitrary user callbacks. The bounded lookahead and
+  maximum of one staged contribution group per CPU participant limit extra
+  workspace, not a byte-precise peak RSS bound.
+
+### Custom differentiation rules
+
+`makeOp` remains unchanged and is always supported. To opt in explicitly:
+
+```nim
+makeParallelOp(y, @[x], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
+  # Produce a new immutable contribution; emit only declared parents.
+  let dx = empty(x.shape)
+  dx.scaleInto(g, 2.0'f32)
+  emit(x, dx))
+```
+
+Rules must never call `addGrad` directly, mutate parents or their gradient
+buffers, read mutable global/RNG state, or depend on execution interleaving.
+Declare every additional captured tensor read via `extraReads`; the scheduler
+already knows graph values. For a custom layer, `parallelAutogradSafe` is a
+stronger opt-in than manual graph safety: private per-forward context,
+independent returned gradient, no RNG in backward, only temporary
+`Layer.grads` writes, no direct writes to canonical gradient storage. A
+subclass overriding a safe built-in implementation must explicitly disable
+this opt-in unless it satisfies the same contract. Do not concurrently mutate
+or backpropagate through the same graph/model from independent callers.
+
+`nimble test`, `nimble testSimd`, `nimble testBounds`, `nimble testSanitize`
+include `test_autograd_parallel`: real worker probes, exact order for scalar
+rules, numerical parity for GEMM, repeated backward, duplicate edges,
+legacy and memory fallbacks, external gradient/read aliasing, tied canonical
+weights, tracing and backward of independent layers, and saved dropout masks.
+
+`nimble benchAutogradParallel` measures backward-only latency on branched
+GEMM and elementwise graphs. This is a conservative ready-node scheduler,
+not a general asynchronous runtime; dense chains, imbalanced branch shapes,
+small operations and graphs wider/deeper than the lookahead may see little
+or no improvement. No performance threshold is asserted in CI.
+
+Example local comparison against main 57ed3d1 (Nim 2.4.0, portable release,
+Intel Xeon Platinum 8573C, affinity CPUs 0–7, four alternating benchmark
+runs; median of per-run medians, milliseconds):
+
+| Backward workload | 4 threads before → after | 8 threads before → after |
+|---|---:|---:|
+| 2 independent 64×256 GEMMs | 1.323 → 0.765 | 1.457 → 0.742 |
+| 4 independent 64×256 GEMMs | 2.971 → 1.906 | 3.321 → 2.097 |
+| 8 independent 64×256 GEMMs | 6.837 → 4.425 | 6.741 → 4.419 |
+| 4 independent 256×512 GEMMs | 20.354 → 19.200 | 15.834 → 15.373 |
+| 4 elementwise branches | 0.866 → 0.877 | 1.065 → 0.741 |
+
+The large-GEMM threshold avoids the substantial four/eight-thread slowdown
+observed with unrestricted branch scheduling. At two threads the large
+four-GEMM and single-GEMM cases measured 0.87× and 0.80× respectively;
+the single-GEMM chain does not use the branch scheduler, so these short
+measurements are noisy and do not establish a universal speedup. The
+threshold is heuristic; performance on ARM64 has not been measured.

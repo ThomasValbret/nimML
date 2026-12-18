@@ -46,6 +46,10 @@ proc backwardDenseCtx(l: DenseLayer, ctx: LayerCtx, gy: Tensor): Tensor =
 method parallelGraphSafe*(l: DenseLayer):bool =
   l.params.len==2 and l.W==l.params[0] and l.b==l.params[1]
 
+method parallelAutogradSafe*(l: DenseLayer): bool =
+  l.parallelGraphSafe() and l.params.len==2 and l.grads.len==2 and
+    l.params[0]!=nil and l.params[1]!=nil and l.grads[0]!=nil and l.grads[1]!=nil
+
 method forwardCtx*(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   forwardDenseCtx(l, x)
 
