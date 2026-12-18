@@ -118,6 +118,16 @@ proc serialBackward(order: seq[Tensor]) =
     let bwd = t.backwardFn
     if bwd != nil and t.grad != nil: bwd(t.grad)
 
+const
+  MinBranchWork = 32768.0
+  MaxBranchWork = 32_000_000.0
+
+proc branchWork(work: float64): bool {.inline.} =
+  ## Large kernels can saturate the pool by themselves. A graph-level job
+  ## would serialize their nested kernels, wasting cores on narrow frontiers.
+  ## Conservative bounded scheduling until hardware-specific costs are known.
+  work >= MinBranchWork and work < MaxBranchWork
+
 proc parallelPlan(order: seq[Tensor]; footprints: var seq[BackwardFootprint[Scalar]]): bool =
   ## Unknown callbacks are not speculated across, even if marked gcsafe.
   ## Public gradient buffers can alias values/captured inputs: detect storage
@@ -144,7 +154,7 @@ proc parallelPlan(order: seq[Tensor]; footprints: var seq[BackwardFootprint[Scal
     let f = t.backwardFootprint
     if not f.safe: return false
     footprints[i] = f
-    if f.work >= 32768.0: inc useful
+    if branchWork(f.work): inc useful
     for r in f.reads:
       if r != nil and unsafeBuf(r) != nil: reads.incl(cast[pointer](unsafeBuf(r)))
     writes.add(f.writes)
@@ -187,12 +197,12 @@ proc scheduledBackward(order: seq[Tensor]; footprints: seq[BackwardFootprint[Sca
       var jobs: seq[int]
       var owners = initHashSet[pointer]()
       var work = 0.0
-      if staged < capacity-1 and footprints[i].work >= 32768.0:
+      if staged < capacity-1 and branchWork(footprints[i].work):
         for j in countdown(i, max(0,i-max(64,capacity*4)+1)):
           if jobs.len >= capacity-staged: break
           if pending[j] != 0 or prepared[j] != nil or
              order[j].prepareBackwardFn == nil or order[j].grad == nil or
-             footprints[j].work < 32768.0: continue
+             not branchWork(footprints[j].work): continue
           let owner = footprints[j].owner
           if owner != nil and (owner in owners or owner in reserved): continue
           jobs.add(j)

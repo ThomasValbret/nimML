@@ -129,7 +129,9 @@ finds independent ready operations even if they are nonadjacent in DFS.
 A parallel task computes a private contribution; the caller commits these
 contributions in the original order, including multiple contributions from
 one callback. Nested kernels reuse the existing scheduler's serial-in-worker
-policy. A lone operation can still use the full pool internally.
+policy. A lone operation can still use the full pool internally. Very large estimated
+operations (32 million work units and above) are also left to kernel-level
+parallelism, avoiding lost cores from serial nested GEMMs on narrow frontiers.
 
 - Pure tensor arithmetic, differentiable views, reductions, `mm`, losses,
   graph concat and VAE latent/KL rules use `makeParallelOp`.
@@ -185,3 +187,22 @@ GEMM and elementwise graphs. This is a conservative ready-node scheduler,
 not a general asynchronous runtime; dense chains, imbalanced branch shapes,
 small operations and graphs wider/deeper than the lookahead may see little
 or no improvement. No performance threshold is asserted in CI.
+
+Example local comparison against main 57ed3d1 (Nim 2.4.0, portable release,
+Intel Xeon Platinum 8573C, affinity CPUs 0–7, four alternating benchmark
+runs; median of per-run medians, milliseconds):
+
+| Backward workload | 4 threads before → after | 8 threads before → after |
+|---|---:|---:|
+| 2 independent 64×256 GEMMs | 1.323 → 0.765 | 1.457 → 0.742 |
+| 4 independent 64×256 GEMMs | 2.971 → 1.906 | 3.321 → 2.097 |
+| 8 independent 64×256 GEMMs | 6.837 → 4.425 | 6.741 → 4.419 |
+| 4 independent 256×512 GEMMs | 20.354 → 19.200 | 15.834 → 15.373 |
+| 4 elementwise branches | 0.866 → 0.877 | 1.065 → 0.741 |
+
+The large-GEMM threshold avoids the substantial four/eight-thread slowdown
+observed with unrestricted branch scheduling. At two threads the large
+four-GEMM and single-GEMM cases measured 0.87× and 0.80× respectively;
+the single-GEMM chain does not use the branch scheduler, so these short
+measurements are noisy and do not establish a universal speedup. The
+threshold is heuristic; performance on ARM64 has not been measured.

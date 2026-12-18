@@ -22,7 +22,7 @@ type Probe = ref object
   remote: Atomic[int]
   calls: Atomic[int]
 
-proc probe(x:Tensor; p:Probe; coefficient:Scalar; extra:Tensor=nil):Tensor =
+proc probe(x:Tensor; p:Probe; coefficient:Scalar; extra:Tensor=nil; work=1e6):Tensor =
   result=empty(x.shape); result.copyInto(x)
   let extraReads = if extra==nil: @[] else: @[extra]
   makeParallelOp(result,@[x],proc(g:Tensor; emit:GradEmitter) {.gcsafe.} =
@@ -31,7 +31,7 @@ proc probe(x:Tensor; p:Probe; coefficient:Scalar; extra:Tensor=nil):Tensor =
     let d=empty(g.shape)
     if extra==nil: d.scaleInto(g,coefficient)
     else: d.mulInto(g,extra)
-    emit(x,d), extraReads=extraReads,work=1e6)
+    emit(x,d), extraReads=extraReads,work=work)
 
 proc exercise(threads:int; memoryLimit=0; legacy=false; aliasRead=false):tuple[grad:Tensor,remote,calls:int] =
   let ctx=newExecutionContext(threads=threads,backend=backendScalar,deterministic=true,memoryLimit=memoryLimit)
@@ -70,6 +70,17 @@ for (budget,legacy,aliasRead) in [(0,true,false),(16*1024*1024,false,false),(0,f
   let b=exercise(4,budget,legacy,aliasRead)
   doAssert b.remote==0 and b.calls==3
   close(a.grad,b.grad,0)
+
+block preferKernelForLargeWork:
+  let ctx=newExecutionContext(threads=4,backend=backendScalar,deterministic=true)
+  withContext(ctx):
+    let x=tracked([65537]); let p=Probe(caller:getThreadId())
+    let a=probe(x,p,2.0'f32,work=1e8)
+    let b=probe(x,p,3.0'f32,work=1e8)
+    backward(a+b)
+    doAssert p.calls.load()==2 and p.remote.load()==0
+    close(x.grad,full(x.shape,5.0'f32),0)
+  shutdown(ctx)
 
 proc pureGraph(threads:int; backend:BackendKind):seq[Tensor] =
   let ctx=newExecutionContext(threads=threads,backend=backend,seed=13,deterministic=true)
