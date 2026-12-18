@@ -337,21 +337,25 @@ proc concatForward(xs: seq[Tensor]; axis: int; nodeName: string;
     if tracked:
       let parents = xs
       let ax = axis
-      makeOp(result, parents, proc(g: Tensor) {.gcsafe.} =
+      makeParallelOp(result, parents, proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
         var off = 0
         for p in parents:
           let n = p.shape[ax]
           let gSlice = g.slice(ax, off, off + n).contiguous
           if p.requiresGrad:
-            addGrad(p, gSlice)
+            emit(p, gSlice)
           off += n)
 
-proc graphSafe(node:GraphNode):bool =
+proc graphSafe(node:GraphNode; trace = false):bool =
   case node.kind
   of nkAdd,nkMul,nkConcat: true
   of nkLayer:
-    node.layer.parallelGraphSafe() and not node.layer.autogradBound and
-      not layerHasTrackedParams(node.layer)
+    if trace:
+      node.layer.parallelGraphSafe() and node.layer.parallelAutogradSafe() and
+        (node.layer.autogradBound or not layerHasTrackedParams(node.layer))
+    else:
+      node.layer.parallelGraphSafe() and not node.layer.autogradBound and
+        not layerHasTrackedParams(node.layer)
   else: false
 
 proc independentNode(g:CompiledGraph; id:int; batch:seq[int]; reverse:bool):bool =
@@ -455,18 +459,18 @@ proc runForward(g: CompiledGraph; inputs: Table[string, Tensor];
 
   var i=0
   let capacity=parallelCapacity()
-  let allowParallel=not useAutograd and capacity>1 and currentExecutionContext().memoryLimit==0
+  let allowParallel=capacity>1 and currentExecutionContext().memoryLimit==0
   while i<g.order.len:
     let first=g.order[i]
-    if not allowParallel or not graphSafe(g.nodes[first]) or i+1>=g.order.len:
+    if not allowParallel or not graphSafe(g.nodes[first],useAutograd) or i+1>=g.order.len:
       execute(first)
       inc i
       continue
     var batch= @[first]
-    if allowParallel and graphSafe(g.nodes[first]):
+    if allowParallel and graphSafe(g.nodes[first],useAutograd):
       while i+batch.len<g.order.len and batch.len<capacity:
         let id=g.order[i+batch.len]
-        if not graphSafe(g.nodes[id]) or not independentNode(g,id,batch,false): break
+        if not graphSafe(g.nodes[id],useAutograd) or not independentNode(g,id,batch,false): break
         batch.add(id)
     var work=0.0
     if batch.len>1:

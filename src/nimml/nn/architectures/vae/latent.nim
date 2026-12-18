@@ -37,15 +37,15 @@ proc interpolate*(z0, z1: Tensor; t: Scalar): Tensor =
     let b = z1
     let tt = t
     let o = omt
-    makeOp(result, @[z0, z1], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[z0, z1], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       if a.requiresGrad:
         var ga = empty(g.shape)
         ga.scaleInto(g, o)
-        addGrad(a, ga)
+        emit(a, ga)
       if b.requiresGrad:
         var gb = empty(g.shape)
         gb.scaleInto(g, tt)
-        addGrad(b, gb))
+        emit(b, gb))
 
 proc reparameterize*(mu, logvar: Tensor; rng: Rng = nil;
                      eps: Tensor = nil): Tensor =
@@ -75,14 +75,14 @@ proc reparameterize*(mu, logvar: Tensor; rng: Rng = nil;
     let plv = logvar
     let stds = stdBuf
     let ep = noise
-    makeOp(result, @[mu, logvar], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[mu, logvar], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       let pg = g.basePtr
       let nn = g.numel
       if pmu.requiresGrad:
         var gmu = empty(pmu.shape)
         let pgm = gmu.basePtr
         for i in 0..<nn: pgm[i] = pg[i]
-        addGrad(pmu, gmu)
+        emit(pmu, gmu)
       if plv.requiresGrad:
         var glv = empty(plv.shape)
         let pgl = glv.basePtr
@@ -90,4 +90,4 @@ proc reparameterize*(mu, logvar: Tensor; rng: Rng = nil;
         for i in 0..<nn:
           # ∂z/∂logvar = 0.5 * std * eps
           pgl[i] = pg[i] * 0.5'f32 * stds[i] * pe2[i]
-        addGrad(plv, glv))
+        emit(plv, glv), extraReads = @[ep])

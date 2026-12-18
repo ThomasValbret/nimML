@@ -65,6 +65,13 @@ method parallelGraphSafe*(l: Layer): bool {.base.} =
   ## this layer's own gradients. The graph also checks storage aliasing.
   false
 
+method parallelAutogradSafe*(l: Layer): bool {.base.} =
+  ## Stronger opt-in for the bridge: backwardCtx writes only private Layer.grads
+  ## scratch, owns all mutable caches, returns an independent dx, and reads only
+  ## input/output, params and immutable private forward context. No RNG or
+  ## writes to canonical Parameter.grad / Tensor.grad. Default conservative.
+  false
+
 proc stashRunCtx*(l: Layer, ctx: LayerCtx) {.inline.} =
   l.runCtx = ctx
 
@@ -159,11 +166,11 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
   for p in l.params:
     if p != nil and p.requiresGrad:
       parents.add(p)
-  makeOp(result, parents, proc(g: Tensor) {.gcsafe.} =
+  # Both paths use the same contribution computation and durable commit.
+  # The serial wrapper preserves immediate accumulation and bridge depth.
+  proc prepare(g: Tensor): BackwardCommit {.gcsafe.} =
     inc gBridgeDepth
     try:
-      # Contribution scratch: never zero durable Layer.grads / Parameter.grad
-      # (they may be the same buffer under the unified Parameter registry).
       var contrib = newSeq[Tensor](ll.grads.len)
       for i, gr in ll.grads:
         if gr != nil: contrib[i] = zeros(gr.shape)
@@ -171,31 +178,57 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
       ll.grads = contrib
       var dx: Tensor
       try:
-        # Layer.backwardCtx implementations are not annotated {.gcsafe.}; the bridge
-        # owns the call stack for a single synchronous contribution.
         {.cast(gcsafe).}:
           dx = backwardCtx(ll, capturedCtx, g)
       finally:
         ll.grads = prevGrads
-      if xx.requiresGrad:
-        addGrad(xx, dx)
-      for i, p in ll.params:
-        if i >= contrib.len or contrib[i] == nil: continue
-        var wrotePrev = false
-        if p != nil and p.requiresGrad:
-          addGrad(p, contrib[i])
-          # If Layer.grads aliases param.grad (Parameter), addGrad already
-          # accumulated into the durable buffer. Alias via sameBuffer+offset
-          # (public API; Tensor.buf is private since #47).
-          if p.grad != nil and prevGrads[i] != nil and
-             (p.grad == prevGrads[i] or
-              (sameBuffer(p.grad, prevGrads[i]) and
-               p.grad.offset == prevGrads[i].offset)):
-            wrotePrev = true
-        if prevGrads[i] != nil and not wrotePrev:
-          axpy(prevGrads[i], contrib[i], 1.0)
+      result = proc() {.gcsafe.} =
+        inc gBridgeDepth
+        try:
+          if xx.requiresGrad: addGrad(xx, dx)
+          for i, p in ll.params:
+            if i >= contrib.len or contrib[i] == nil: continue
+            var wrotePrev = false
+            if p != nil and p.requiresGrad:
+              addGrad(p, contrib[i])
+              # Check canonical aliases at commit time, after earlier nodes
+              # have accumulated, exactly as the serial bridge does.
+              if p.grad != nil and prevGrads[i] != nil and
+                 (p.grad == prevGrads[i] or
+                  (sameBuffer(p.grad, prevGrads[i]) and
+                   p.grad.offset == prevGrads[i].offset)):
+                wrotePrev = true
+            if prevGrads[i] != nil and not wrotePrev:
+              axpy(prevGrads[i], contrib[i], 1.0)
+        finally:
+          dec gBridgeDepth
     finally:
-      dec gBridgeDepth)
+      dec gBridgeDepth
+
+  let run = proc(g: Tensor) {.gcsafe.} =
+    let commit = prepare(g)
+    commit()
+  # Check the layer's mutable public fields again when backward starts, not
+  # just when the graph was created. Keep unspecified subclasses serial.
+  if l.parallelAutogradSafe():
+    let savedParams = @(l.params)
+    let declaredParents = parents
+    attachPreparedOp(result, parents, run, prepare,
+      proc(): BackwardFootprint[Scalar] {.gcsafe.} =
+        {.cast(gcsafe).}:
+          if not ll.parallelAutogradSafe() or ll.params != savedParams:
+            return BackwardFootprint[Scalar]()
+          for p in ll.params:
+            if p != nil and p.requiresGrad and p notin declaredParents:
+              return BackwardFootprint[Scalar]()
+          let width = if xx.shape.len > 0: max(1, xx.shape[^1]) else: 1
+          var work = float64(xx.numel)
+          for p in ll.params:
+            if p != nil: work += 2.0 * float64(xx.numel div width) * float64(p.numel)
+          result = BackwardFootprint[Scalar](safe: true, reads: ll.params,
+            writes: ll.grads, owner: cast[pointer](ll), work: work))
+  else:
+    makeOp(result, parents, run)
 
 proc pullAutogradGrads*(l: Layer) =
   ## Copy current Layer.grads into param.grad via addGrad (unbound workflows).

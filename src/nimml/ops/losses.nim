@@ -117,10 +117,10 @@ proc mseLoss*(pred, target: Tensor): Tensor =
   result = full([1], Scalar(acc / float64(n)))
   if isGradEnabled() and pred.requiresGrad:
     let pp = pred; let tt = target
-    makeOp(result, @[pred], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[pred], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       var d = mseGrad(pp, tt)
       if g.basePtr[0] != 1.0'f32: d.scaleInPlace(d, g.basePtr[0])
-      addGrad(pp, d))
+      emit(pp, d), extraReads = @[tt])
 
 proc bceLoss*(p, y: Tensor): Tensor =
   doAssert p.shape == y.shape
@@ -133,10 +133,10 @@ proc bceLoss*(p, y: Tensor): Tensor =
   result = full([1], Scalar(acc / float64(n)))
   if isGradEnabled() and p.requiresGrad:
     let pp = p; let tt = y
-    makeOp(result, @[p], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[p], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       var d = bceGrad(pp, tt)
       if g.basePtr[0] != 1.0'f32: d.scaleInPlace(d, g.basePtr[0])
-      addGrad(pp, d))
+      emit(pp, d), extraReads = @[tt])
 
 proc bceLogitsLoss*(z, y: Tensor): Tensor =
   doAssert z.shape == y.shape
@@ -148,10 +148,10 @@ proc bceLogitsLoss*(z, y: Tensor): Tensor =
   result = full([1], Scalar(acc / float64(n)))
   if isGradEnabled() and z.requiresGrad:
     let zz = z; let tt = y
-    makeOp(result, @[z], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[z], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       var d = bceLogitsGrad(zz, tt)
       if g.basePtr[0] != 1.0'f32: d.scaleInPlace(d, g.basePtr[0])
-      addGrad(zz, d))
+      emit(zz, d), extraReads = @[tt])
 
 proc cceLoss*(logits: Tensor, labels: seq[int]): Tensor =
   doAssert logits.shape.len == 2 and labels.len == logits.shape[0]
@@ -164,10 +164,10 @@ proc cceLoss*(logits: Tensor, labels: seq[int]): Tensor =
   result = full([1], Scalar(acc / float64(N)))
   if isGradEnabled() and logits.requiresGrad:
     let lz = logits; let lab = labels
-    makeOp(result, @[logits], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[logits], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       var d = cceGrad(lz, lab)
       if g.basePtr[0] != 1.0'f32: d.scaleInPlace(d, g.basePtr[0])
-      addGrad(lz, d))
+      emit(lz, d))
 
 proc focalLoss*(logits: Tensor, labels: seq[int],
                 gamma = 2.0'f32, alpha = 1.0'f32): Tensor =
@@ -182,10 +182,10 @@ proc focalLoss*(logits: Tensor, labels: seq[int],
   result = full([1], Scalar(acc / float64(N)))
   if isGradEnabled() and logits.requiresGrad:
     let lz = logits; let lab = labels; let g0 = gamma; let a0 = alpha
-    makeOp(result, @[logits], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[logits], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       var d = focalGrad(lz, lab, g0, a0)
       if g.basePtr[0] != 1.0'f32: d.scaleInPlace(d, g.basePtr[0])
-      addGrad(lz, d))
+      emit(lz, d))
 
 proc accuracy*(logits: Tensor, labels: seq[int]): float =
   doAssert logits.shape.len == 2 and labels.len == logits.shape[0]

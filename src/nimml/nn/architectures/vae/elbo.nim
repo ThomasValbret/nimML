@@ -60,7 +60,7 @@ proc klDiagNormal*(mu, logvar: Tensor; freeBits = 0.0'f32): Tensor =
     let fb = freeBits
     let nn = N
     let dd = D
-    makeOp(result, @[mu, logvar], proc(g: Tensor) {.gcsafe.} =
+    makeParallelOp(result, @[mu, logvar], proc(g: Tensor; emit: GradEmitter) {.gcsafe.} =
       let scale = g.basePtr[0]
       let pm = pmu.basePtr
       let pl = plv.basePtr
@@ -71,7 +71,7 @@ proc klDiagNormal*(mu, logvar: Tensor; freeBits = 0.0'f32): Tensor =
           let pg = gmu.basePtr
           for i in 0..<pmu.numel:
             pg[i] = invN * pm[i]  # ∂/∂μ (0.5(μ²+…)) = μ ; * scale/N
-          addGrad(pmu, gmu)
+          emit(pmu, gmu)
         if plv.requiresGrad:
           var glv = empty(plv.shape)
           let pg = glv.basePtr
@@ -79,7 +79,7 @@ proc klDiagNormal*(mu, logvar: Tensor; freeBits = 0.0'f32): Tensor =
             let lv = float64(pl[i])
             # ∂/∂logvar 0.5(exp(lv)+…-lv) = 0.5*(exp(lv)-1)
             pg[i] = invN * Scalar(0.5 * (exp(lv) - 1.0))
-          addGrad(plv, glv)
+          emit(plv, glv)
       else:
         # Free bits : gradient nul sur les dims sous le plancher.
         var active = newSeq[bool](dd)
@@ -98,7 +98,7 @@ proc klDiagNormal*(mu, logvar: Tensor; freeBits = 0.0'f32): Tensor =
             for d in 0..<dd:
               let i = n * dd + d
               pg[i] = if active[d]: invN * pm[i] else: 0
-          addGrad(pmu, gmu)
+          emit(pmu, gmu)
         if plv.requiresGrad:
           var glv = empty(plv.shape)
           let pg = glv.basePtr
@@ -110,7 +110,7 @@ proc klDiagNormal*(mu, logvar: Tensor; freeBits = 0.0'f32): Tensor =
                 pg[i] = invN * Scalar(0.5 * (exp(lv) - 1.0))
               else:
                 pg[i] = 0
-          addGrad(plv, glv))
+          emit(plv, glv))
 
 proc reconLoss*(recon, target: Tensor; kind: ReconKind): Tensor =
   case kind
