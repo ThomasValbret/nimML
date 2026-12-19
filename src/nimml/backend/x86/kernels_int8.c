@@ -2,7 +2,7 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 
 #if defined(__GNUC__) || defined(__clang__)
-#pragma GCC target("avx512f,avx512bw,avx512vl,avx512vnni,fma")
+#pragma GCC target("avx512f,avx512bw,avx512vl,fma")
 #endif
 
 #include <immintrin.h>
@@ -61,6 +61,52 @@ void nml_int8_pair_f32(float* y0, float* y1, const float* x0, const float* x1,
   }
 }
 
+/* Four independent rows in the same weight traversal. Single-row lane
+ * accumulation and reduction order preserved. No additional storage. */
+void nml_int8_quad_f32(float* y0, float* y1, float* y2, float* y3,
+                        const float* x0, const float* x1,
+                        const float* x2, const float* x3,
+                        const int8_t* w, const float* scales, const float* bias,
+                        long long inF, long long outF) {
+  for (long long j=0; j<outF; ++j) {
+    const int8_t* wrow=w+j*inF;
+    long long i=0;
+    __m512 a0=_mm512_setzero_ps(), a1=a0, b0=a0, b1=a0;
+    __m512 c0=a0, c1=a0, d0=a0, d1=a0;
+    for (; i+32<=inF; i+=32) {
+      __m512 wf=_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
+          _mm_loadu_si128((const __m128i*)(wrow+i))));
+      __m512 wg=_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
+          _mm_loadu_si128((const __m128i*)(wrow+i+16))));
+      a0=_mm512_fmadd_ps(_mm512_loadu_ps(x0+i),wf,a0);
+      a1=_mm512_fmadd_ps(_mm512_loadu_ps(x0+i+16),wg,a1);
+      b0=_mm512_fmadd_ps(_mm512_loadu_ps(x1+i),wf,b0);
+      b1=_mm512_fmadd_ps(_mm512_loadu_ps(x1+i+16),wg,b1);
+      c0=_mm512_fmadd_ps(_mm512_loadu_ps(x2+i),wf,c0);
+      c1=_mm512_fmadd_ps(_mm512_loadu_ps(x2+i+16),wg,c1);
+      d0=_mm512_fmadd_ps(_mm512_loadu_ps(x3+i),wf,d0);
+      d1=_mm512_fmadd_ps(_mm512_loadu_ps(x3+i+16),wg,d1);
+    }
+    float a=_mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+    float b=_mm512_reduce_add_ps(_mm512_add_ps(b0,b1));
+    float c=_mm512_reduce_add_ps(_mm512_add_ps(c0,c1));
+    float d=_mm512_reduce_add_ps(_mm512_add_ps(d0,d1));
+    for (; i<inF; ++i) {
+      a += x0[i]*(float)wrow[i];
+      b += x1[i]*(float)wrow[i];
+      c += x2[i]*(float)wrow[i];
+      d += x3[i]*(float)wrow[i];
+    }
+    y0[j]=a*scales[j]+bias[j];
+    y1[j]=b*scales[j]+bias[j];
+    y2[j]=c*scales[j]+bias[j];
+    y3[j]=d*scales[j]+bias[j];
+  }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx512vnni")))
+#endif
 void nml_vnni_gemv_u8i8(float* y, const uint8_t* x_u8, const int8_t* w,
                         const float* scales, const float* bias,
                         long long inF, long long outF, float xScale) {

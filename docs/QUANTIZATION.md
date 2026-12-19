@@ -127,3 +127,31 @@ projections retain the established GEMV). Scalar packed INT8 and code-only
 INT8 use float64 accumulation. The storage and serialization contracts
 are unchanged. See [CPU profiling](CPU_PROFILING.md) for measurements and
 limitations.
+
+### Packed INT8 AVX2 / AVX-512 locality (lot 9)
+
+A selected AVX2/FMA backend now has its own packed-INT8 kernel instead
+of the scalar fallback. It transposes a temporary 4-output x 8-input
+byte tile in SIMD registers, accumulating four **independent output
+channels** in binary64 input order, for one row or a pair. The product
+of a float32 activation and signed byte is representable exactly in
+binary64; the scale multiplication and bias addition retain separate
+rounding. Scalar parity is bitwise on the qualification fixtures
+(including mixed magnitudes and tails). There is no activation
+quantization, change of weights, or persistent auxiliary layout.
+Dispatch requires AVX2/FMA support, both dimensions >=128 and at least
+65536 weight elements. Smaller projections keep the old fallback.
+The scalar, code-only INT8 and INT4 kernels and ARM NEON path retain
+their established arithmetic.
+
+On selected AVX-512/FMA hardware, four input rows can reuse the same
+decoded weight stream, with the established per-row lane reductions.
+Measured cache locality restricts this path to an effective single
+thread (including a scoped budget of one), at least four rows, input
+width 768..1024 and output width >=768. The remaining 1..3 rows use
+the existing singleton/pair kernels. Multi-thread workloads and wider
+inputs keep the existing pairs; the wider-input pilot was slower.
+The AVX-512 F32-activation kernels no longer compile under an implicit
+VNNI target; only the separate VNNI function has that target.
+
+See [CPU profiling](CPU_PROFILING.md) for measurements and variance.
