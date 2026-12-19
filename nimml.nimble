@@ -45,6 +45,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_moe_balance tests/test_moe_balance.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_int8_kernels tests/test_int8_kernels.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_int8_tiled tests/test_int8_tiled.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_general_training_cpu tests/test_general_training_cpu.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_reversible tests/test_quant_reversible.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_compact tests/test_quant_compact.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_compact_io tests/test_quant_compact_io.nim"
@@ -130,6 +131,7 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_moe_balance tests/test_moe_balance.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_int8_kernels tests/test_int8_kernels.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_int8_tiled tests/test_int8_tiled.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_general_training_cpu tests/test_general_training_cpu.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_quant_reversible tests/test_quant_reversible.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_quant_compact tests/test_quant_compact.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_quant_compact_io tests/test_quant_compact_io.nim"
@@ -213,6 +215,8 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_int8_tiled_asan tests/test_int8_tiled.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_general_training_cpu_asan tests/test_general_training_cpu.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_os_linux_asan tests/test_os_linux.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_parameter_accum_asan tests/test_parameter_accum.nim"
@@ -276,6 +280,8 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_int8_tiled_bounds tests/test_int8_tiled.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_general_training_cpu_bounds tests/test_general_training_cpu.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_os_linux_bounds tests/test_os_linux.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_parameter_accum_bounds tests/test_parameter_accum.nim"
@@ -332,6 +338,9 @@ task benchCnn, "Banc CNN (forward/backward/pas, images/s, RSS, allocs)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_cnn tools/bench_cnn.nim"
 task benchTrain, "Banc entraînement MLP / récurrent (ms/pas, échantillons/s, allocs)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_train tools/bench_train.nim"
+
+task benchGeneralTraining, "Benchmark classical ML, CNN, optimizers and MLP":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_general_training tools/bench_general_training.nim"
 
 task benchTrainSimd, "Banc entraînement (dispatch AVX2 runtime)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -d:avx2 -o:build/bench_train_avx2 tools/bench_train.nim"

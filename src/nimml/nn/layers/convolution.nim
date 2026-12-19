@@ -8,6 +8,7 @@
 ## - `ckAuto` : sélection heuristique (défaut public).
 import ../../core/[alloc, tensor]
 import ../../ops/[gemm, linalg]
+import ../../parallel/pool
 import ../layer
 import ./initialization
 import ./conv/[common, direct, winograd, im2col_fused]
@@ -37,65 +38,98 @@ type
 
 proc im2col*(x: Tensor, kH, kW, sH, sW, pH, pW, Ho, Wo: int): Tensor =
   let N = x.shape[0]; let C = x.shape[1]; let H = x.shape[2]; let W = x.shape[3]
-  result = zeros([N * Ho * Wo, C * kH * kW])
+  let spatial = Ho*Wo
+  let stride = C*kH*kW
+  result = empty([N*spatial,stride])
+  if spatial == 0 or stride == 0: return
   let px = x.basePtr; let pr = result.basePtr
-  let stride = C * kH * kW
-  var row = 0
-  for n in 0..<N:
-    for oh in 0..<Ho:
-      for ow in 0..<Wo:
-        var col = 0
+  parallelForWork(N*spatial, float64(N)*float64(spatial)*float64(stride),
+    proc(t0,t1: int) {.gcsafe.} =
+      var n = t0 div spatial
+      var oh = (t0 mod spatial) div Wo
+      var ow = t0 mod Wo
+      for row in t0..<t1:
+        var col = row*stride
         for c in 0..<C:
           for kh in 0..<kH:
+            let ih = oh*sH+kh-pH
             for kw in 0..<kW:
-              let ih = oh * sH + kh - pH
-              let iw = ow * sW + kw - pW
+              let iw = ow*sW+kw-pW
               if ih >= 0 and ih < H and iw >= 0 and iw < W:
-                pr[row * stride + col] = px[n*C*H*W + c*H*W + ih*W + iw]
+                pr[col] = px[n*C*H*W+c*H*W+ih*W+iw]
+              else:
+                pr[col] = 0.0'f32
               inc col
-        inc row
+        inc ow
+        if ow == Wo:
+          ow = 0; inc oh
+          if oh == Ho: oh = 0; inc n)
 
 proc col2im*(cols: Tensor, N, C, H, W, kH, kW, sH, sW, pH, pW, Ho, Wo: int): Tensor =
   result = zeros([N, C, H, W])
   let pc = cols.basePtr; let pr = result.basePtr
-  let stride = C * kH * kW
-  var row = 0
-  for n in 0..<N:
-    for oh in 0..<Ho:
-      for ow in 0..<Wo:
-        var col = 0
-        for c in 0..<C:
-          for kh in 0..<kH:
-            for kw in 0..<kW:
-              let ih = oh * sH + kh - pH
-              let iw = ow * sW + kw - pW
-              if ih >= 0 and ih < H and iw >= 0 and iw < W:
-                pr[n*C*H*W + c*H*W + ih*W + iw] += pc[row * stride + col]
-              inc col
-        inc row
+  let stride = C*kH*kW
+  let work = float64(N)*float64(Ho)*float64(Wo)*float64(stride)
+  # An image is independent; for very small batches split into disjoint
+  # channel planes. Each destination receives contributions in original order.
+  if N < parallelCapacity() and C > 1 and work >= 65536.0:
+    parallelForWork(N*C,work,proc(t0,t1: int) {.gcsafe.} =
+      for nc in t0..<t1:
+        let n = nc div C
+        let c = nc mod C
+        let dest = nc*H*W
+        for oh in 0..<Ho:
+          for ow in 0..<Wo:
+            let src = ((n*Ho+oh)*Wo+ow)*stride+c*kH*kW
+            for kh in 0..<kH:
+              let ih = oh*sH+kh-pH
+              for kernelCol in 0..<kW:
+                let iw = ow*sW+kernelCol-pW
+                if ih >= 0 and ih < H and iw >= 0 and iw < W:
+                  pr[dest+ih*W+iw] += pc[src+kh*kW+kernelCol])
+  else:
+    parallelForWork(N,work,proc(t0,t1: int) {.gcsafe.} =
+      var row = t0*Ho*Wo
+      for n in t0..<t1:
+        for oh in 0..<Ho:
+          for ow in 0..<Wo:
+            var col = row*stride
+            for c in 0..<C:
+              for kh in 0..<kH:
+                let ih = oh*sH+kh-pH
+                for kw in 0..<kW:
+                  let iw = ow*sW+kw-pW
+                  if ih >= 0 and ih < H and iw >= 0 and iw < W:
+                    pr[n*C*H*W+c*H*W+ih*W+iw] += pc[col]
+                  inc col
+            inc row)
 
 proc weightMat*(W: Tensor): Tensor =
   weightMatOut(W)
 
 proc nhwc2nchw*(x: Tensor, N, H, W, C: int): Tensor =
-  result = zeros([N, C, H, W])
+  result = empty([N,C,H,W])
   let px = x.basePtr; let pr = result.basePtr
-  for n in 0..<N:
-    for h in 0..<H:
-      for w in 0..<W:
-        for c in 0..<C:
-          pr[n*C*H*W + c*H*W + h*W + w] = px[n*H*W*C + h*W*C + w*C + c]
+  let spatial = H*W
+  parallelForWork(N*C,float64(N)*float64(C)*float64(spatial),
+    proc(t0,t1: int) {.gcsafe.} =
+      for nc in t0..<t1:
+        let n = nc div C
+        let c = nc mod C
+        for p in 0..<spatial:
+          pr[nc*spatial+p] = px[(n*spatial+p)*C+c])
 
 proc nchw2nhwcFlat*(x: Tensor, N, C, H, W: int): Tensor =
-  result = zeros([N * H * W, C])
+  let spatial = H*W
+  result = empty([N*spatial,C])
   let px = x.basePtr; let pr = result.basePtr
-  var row = 0
-  for n in 0..<N:
-    for h in 0..<H:
-      for w in 0..<W:
+  parallelForWork(N*spatial,float64(N)*float64(C)*float64(spatial),
+    proc(t0,t1: int) {.gcsafe.} =
+      for row in t0..<t1:
+        let n = row div spatial
+        let p = row mod spatial
         for c in 0..<C:
-          pr[row * C + c] = px[n*C*H*W + c*H*W + h*W + w]
-        inc row
+          pr[row*C+c] = px[(n*C+c)*spatial+p])
 
 proc resolveKernel(k: ConvKernel; kH, kW, sH, sW: int): ConvKernel =
   ## Heuristique `ckAuto` (pas d'entraînement) :
@@ -174,9 +208,7 @@ proc forwardIm2col(l: ConvLayer; x: Tensor; ctx: ConvCtx): Tensor =
   var out2d = zeros([ctx.cacheCols.shape[0], l.outC])
   matmul(out2d, ctx.cacheCols, wm)
   addBiasRows(out2d, l.b)
-  var t = empty([N, ctx.Ho, ctx.Wo, l.outC])
-  t.copyInto(out2d)
-  nhwc2nchw(t, N, ctx.Ho, ctx.Wo, l.outC)
+  nhwc2nchw(out2d, N, ctx.Ho, ctx.Wo, l.outC)
 
 proc backwardIm2col(l: ConvLayer; gy: Tensor; ctx: ConvCtx): Tensor =
   let N = ctx.cacheX.shape[0]
@@ -186,17 +218,26 @@ proc backwardIm2col(l: ConvLayer; gy: Tensor; ctx: ConvCtx): Tensor =
   transpose2D(colsT, ctx.cacheCols)
   var gWmat = zeros([ctx.cacheCols.shape[1], l.outC])
   matmul(gWmat, colsT, g2d)
-  let ks = l.kH * l.kW
-  for oc in 0..<l.outC:
-    for c in 0..<l.inC:
-      for kh in 0..<l.kH:
-        for kw in 0..<l.kW:
-          let rowIdx = c * ks + kh * l.kW + kw
-          l.grads[0].basePtr[oc * l.inC * ks + c * ks + kh * l.kW + kw] +=
-            gWmat.basePtr[rowIdx * l.outC + oc]
-  for i in 0..<g2d.shape[0]:
-    for j in 0..<g2d.shape[1]:
-      l.grads[1].basePtr[j] += g2d.basePtr[i * g2d.shape[1] + j]
+  let rows = ctx.cacheCols.shape[1]
+  let spatialRows = g2d.shape[0]
+  let oc = l.outC
+  let pgw = l.grads[0].basePtr
+  let pgb = l.grads[1].basePtr
+  let pwm = gWmat.basePtr
+  let pg2 = g2d.basePtr
+  # Parallel output-channel tiles, retaining the addition order per bias
+  # including any gradient already accumulated from previous microbatches.
+  const tile = 16
+  parallelForWork((oc-1) div tile+1,float64(oc)*(float64(rows)+float64(spatialRows)),
+    proc(t0,t1: int) {.gcsafe.} =
+      let first = t0*tile
+      let last = min(oc,t1*tile)
+      for j in first..<last:
+        for i in 0..<rows:
+          pgw[j*rows+i] += pwm[i*oc+j]
+      for i in 0..<spatialRows:
+        for j in first..<last:
+          pgb[j] += pg2[i*oc+j])
   let wm = weightMat(l.W)
   var wmT = empty([wm.shape[1], wm.shape[0]])
   transpose2D(wmT, wm)
