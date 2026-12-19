@@ -3,7 +3,7 @@
 ## the dense B·H·Tq·Tk probability tensor is never materialised (audit E4).
 ## Noyau dense (softmax par ligne) ou online tuilé (E4r) via `AttentionKernel`.
 ## RoPE / NTK / YaRN : voir `nn/layers/rope.nim`.
-import std/math
+import std/[math, sets]
 import ../../../core/[alloc,tensor]
 import ../../../parallel/pool
 import ../../layer
@@ -236,6 +236,24 @@ proc project*(l: AttentionLayer, query, memory: Tensor, qo,ko: int):
   applyRotary(result.q, l.heads, l.dh, qo, l.rope, false, yarnQ)
   applyRotary(result.k, l.kvHeads, l.dh, ko, l.rope, false, 1.0)
 
+proc projectSelfBatch*(l: AttentionLayer; x: Tensor; offsets: openArray[int]):
+                       tuple[q,k,v: Tensor] =
+  ## Eval-only self-attention Q/K/V: one projection per tensor, per-row RoPE.
+  ## All rows have the same T, but may be at different absolute positions.
+  seqShape(x,l.d)
+  trCheck(not l.training and x.shape[0] == offsets.len, "batched attention eval/shape")
+  for off in offsets:
+    trCheck(off >= 0 and off <= high(int)-x.shape[1], "invalid batch position")
+  l.oProj.training = false
+  result.q = projForward(l.qProj, l.qQuant, x, false)
+  result.k = projForward(l.kProj, l.kQuant, x, false)
+  result.v = projForward(l.vProj, l.vQuant, x, false)
+  if l.rope.base != 0.0:
+    let yarnQ = yarnAttnFactor(l.rope)
+    for b, off in offsets:
+      applyRotary(result.q.slice(0,b,b+1), l.heads, l.dh, off, l.rope, false, yarnQ)
+      applyRotary(result.k.slice(0,b,b+1), l.kvHeads, l.dh, off, l.rope, false, 1.0)
+
 proc outProject*(l: AttentionLayer, y: Tensor): Tensor =
   if l.oQuant != nil:
     trCheck(not l.training, "quantized attention projections are eval-only")
@@ -408,3 +426,89 @@ proc cachedPrefill*(l: AttentionLayer, x: Tensor, c: KVCache,
   result = outProject(l, y.y)
   zeroInactive(result, y.active)
   c.used = keyCount
+
+
+proc validateBatchAppend*(l: AttentionLayer; c: KVCache; revision: uint64; count: int) =
+  ## Structural/revision validation without mutation or switching training mode.
+  trCheck(c != nil and c.owner == l and l.causal and c.revision == revision and
+          c.batch == 1 and count > 0 and c.used >= 0 and c.used <= c.capacity and
+          count <= c.capacity-c.used, "invalid independent contiguous cache")
+
+proc cachedAppendBatch*(l: AttentionLayer; x: Tensor; caches: openArray[KVCache];
+                        revision: uint64): Tensor =
+  ## One real QKV and output projection for B independent single-row caches.
+  ## Each row appends T tokens, with its own offset and capacity. No KV copies.
+  ## The enclosing LM cache transaction invalidates affected caches on failure.
+  seqShape(x,l.d)
+  let bsz = x.shape[0]; let t = x.shape[1]
+  trCheck(not l.training and bsz > 0 and t > 0 and bsz == caches.len,
+          "batched contiguous attention eval/shape")
+  var seen = initHashSet[pointer]()
+  var starts = newSeq[int](bsz)
+  var maxKeys = 0
+  for b, c in caches:
+    validateBatchAppend(l,c,revision,t)
+    let id = cast[pointer](c)
+    trCheck(id notin seen, "duplicate contiguous cache")
+    seen.incl(id)
+    starts[b] = c.used
+    maxKeys = max(maxKeys,c.used+t)
+  if bsz == 1:
+    return if t == 1: l.cachedStep(x,caches[0],revision)
+           else: l.cachedPrefill(x,caches[0],revision)
+  let z = projectSelfBatch(l,x,starts)
+  let kw = l.kvHeads*l.dh
+  for b, c in caches:
+    for i in 0..<t:
+      let dst = (starts[b]+i)*kw
+      let src = (b*t+i)*kw
+      for j in 0..<kw:
+        c.keys.basePtr[dst+j] = z.k.basePtr[src+j]
+        c.values.basePtr[dst+j] = z.v.basePtr[src+j]
+  let y = zeros([bsz,t,l.d])
+  var active = newSeq[bool](bsz*t)
+  if l.kernel == akOnline:
+    # Preserve the selected online kernel and its numerical reduction order.
+    # Projections/FFN remain batched; each distinct attention context is read
+    # directly, with no dense gather of the K/V history.
+    for b, c in caches:
+      let row = core(l,z.q.slice(0,b,b+1),c.keys,c.values,starts[b]+t,[],[],starts[b],0)
+      for i in 0..<t:
+        active[b*t+i] = row.active[i]
+        for j in 0..<l.d:
+          y.basePtr[(b*t+i)*l.d+j] = row.y.basePtr[i*l.d+j]
+  else:
+    # Schedule across all (row,query,head), preserving per-row softmax order.
+    # Build lightweight Q views on the caller, not from worker threads.
+    let cs = @caches
+    var qRows = newSeq[Tensor](bsz)
+    var totalKeys = 0.0
+    for b in 0..<bsz:
+      qRows[b] = z.q.slice(0,b,b+1)
+      totalKeys += float64(starts[b]+t)
+    let activePtr = cast[ptr UncheckedArray[bool]](addr active[0])
+    let d = l.d; let dh = l.dh; let nh = l.heads
+    parallelForWork(bsz*t*nh,totalKeys*float64(t)*float64(nh)*float64(dh),
+      proc(lo,hi: int) {.gcsafe.} =
+        var scores = newSeq[float64](maxKeys)
+        for task in lo..<hi:
+          let h = task mod nh
+          let i = (task div nh) mod t
+          let b = task div nh div t
+          let c = cs[b]
+          let kc = starts[b]+t
+          let kh = h div (nh div l.kvHeads)
+          let qi = (b*t+i)*d+h*dh
+          if rowProbs(l,qRows[b],c.keys,0,i,h,kc,c.capacity,starts[b],0,
+                      [t],[kc],scores):
+            if h == 0: activePtr[b*t+i] = true
+            for j in 0..<dh:
+              var sum = 0.0
+              for k in 0..<kc:
+                if scores[k] == 0: continue
+                sum += scores[k]*float64(c.values.basePtr[k*kw+kh*dh+j])
+              y.basePtr[qi+j] = Scalar(sum)
+    )
+  result = outProject(l,y)
+  zeroInactive(result,active)
+  for b,c in caches: c.used = starts[b]+t

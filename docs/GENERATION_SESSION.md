@@ -116,3 +116,75 @@ shutdown(ctx)
 
 See [CPU_PROFILING.md](CPU_PROFILING.md) and `nimble benchGenerationProfiles`
 for calibration methodology. No timing threshold is enforced in CI.
+
+## Multi-session generation (opt-in)
+
+A batch is a set of independent sessions, not one shared history. Existing
+`generate`, `step` and `newGenerationSession` calls remain available unchanged.
+
+```nim
+import nimml
+
+let cfg = samplingConfig(temperature = 0.8, topK = 40)
+let requests = @[
+  generationRequest(@[1, 2, 3], 128, cfg,
+    pagedCachePolicy(pageSize = 16), seed = 7),
+  generationRequest(@[9, 8], 96, cfg,
+    pagedCachePolicy(pageSize = 32), seed = 8)]
+let ctx = newExecutionContext(threads = 4)
+withContext(ctx):
+  let sessions = newGenerationSessions(model, requests, maxBatchSize = 8)
+  let first = stepBatch(sessions)           # one token per unfinished session
+  let next = generateBatchN(sessions, 10)  # one unpadded seq per session
+  streamBatch(sessions, 8, proc(sessionIndex, token, index: int) =
+    echo sessionIndex, ": ", token)
+  # An existing session can join the next round; completed ones can leave.
+shutdown(ctx)
+```
+
+- Decode batches group by **model identity, resolved cache kind and scoped
+  CPU budget**. Prompt construction additionally groups by equal prompt
+  length: ragged prompts are not padded. Sessions in a decode group can
+  have different positions, capacity, page sizes, ring policies, sampler
+  parameters and seeds. Each session retains its own caches and RNG.
+- One batched projection/FFN/head pass per compatible microbatch; dense
+  attention and paged attention dispatch across rows and heads with
+  independently addressed histories (no copying/materialization of KV).
+  The online attention variant preserves its selected per-row kernel.
+  Absolute position, RoPE, masking and local windows use each row's actual
+  offset. Singletons use the existing cached path.
+- `maxBatchSize` (default 8) caps rows per model execution, **not** total
+  session memory. Each session's capacity and policy still apply; choose
+  the microbatch size according to workspace memory and throughput needs.
+  No global admission controller, background scheduler, or async server
+  is supplied. Do not execute simultaneous calls on the same mutable model
+  or sessions, including from the callback.
+- Return values follow input order; `stepBatch` returns -1 for previously
+  finished sessions. EOS or reaching capacity terminates only that row.
+  `generateBatchN` and `streamBatch` emit no padding or inactive tokens.
+  The streaming callback executes outside model and scoped-budget regions.
+- Duplicated sessions and shared RNG objects within the batch are rejected.
+  All active rows are preflighted and their draws staged on RNG copies
+  before any cache write. If execution fails in a microbatch, its caches
+  are invalidated and its token/RNG state is unchanged; earlier successful
+  microbatches remain committed and later groups untouched. Terminal draws
+  commit after successful model groups. Recovery: reset/truncate non-ring
+  sessions or create new ones; never retry against an invalid cache.
+  There is no all-batch rollback.
+- Evaluation logits agree within floating-point tolerance; different batch
+  shapes/ISA can change reduction order, so arbitrary sampled trajectories
+  are not guaranteed bit-identical. The tests verify logits, exact token
+  parity on seeded fixtures, independent RNGs and zero KV materializations.
+- The model-level `cachedAppendBatch` / `cachedStepBatch` APIs take one
+  independent single-sequence language cache per row (all contiguous or
+  all paged), with a common append length and independent prior lengths.
+  The model must be in evaluation mode. The same cache may not occur twice.
+
+For profiling the **actual multi-session path** rather than a single session,
+use `generationBatchCpuProbeFactory(privateModelFactory, requests,
+maxBatchSize = 8, decodeTokens = 8)` with `profileCpuThreads`. Use seed-only
+requests without EOS or adopted profiles, a private model factory and
+sufficient free slots for every timed cached step. Use `decodeTokens = 0`
+for prefill. As for single-session profiling, adoption is explicit; calibrate
+the expected group size and workload and use compatible budgets on sessions
+that should share a microbatch. See [CPU_PROFILING.md](CPU_PROFILING.md).

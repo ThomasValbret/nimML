@@ -1,7 +1,7 @@
 ## Cache KV paginé / ring (audit P5 / M-ATTN).
 ## L'attention lit les pages directement (softmax online tuilé) sans `materialize`
 ## dense du contexte. `materialize` reste disponible comme oracle de tests.
-import std/math
+import std/[math, sets]
 import ../../../core/[alloc, tensor]
 import ../../../parallel/pool
 import ../../transformer_ops
@@ -130,6 +130,61 @@ proc scoreDotPtrs(q, k: ptr UncheckedArray[Scalar]; dh: int;
     s += float64(q[z]) * float64(k[z])
   s * scale + biasVal
 
+proc pagedHeadRow(l: AttentionLayer; c: PagedKVCache;
+                  qp, yp: ptr UncheckedArray[Scalar]; b, i, h, keyCount,
+                  absOldest, qo, ko: int; scale: float64;
+                  outAcc: var seq[float64]; tileScores: var array[64,float64]): bool {.inline.} =
+  ## Shared row/head reduction. Both the single-cache and ragged batch paths
+  ## use exactly the same tile geometry, masking and accumulation order.
+  let dh = l.dh
+  let kh = h div (l.heads div l.kvHeads)
+  let tile = max(1,c.pageSize)
+  var m = -Inf
+  var ell = 0.0
+  for z in 0..<dh: outAcc[z] = 0.0
+  var saw = false
+  template accumulateTiles(reuseScores: static bool) =
+    var j0 = 0
+    while j0 < keyCount:
+      let j1 = min(keyCount, j0 + tile)
+      var mTile = -Inf
+      for j in j0..<j1:
+        if not allowed(l, i, j, qo, ko):
+          when reuseScores: tileScores[j-j0] = -Inf
+          continue
+        let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
+        let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l,h,i,j,qo,ko))
+        when reuseScores: tileScores[j-j0] = s
+        trCheck(s > -Inf and s < Inf, "non-finite paged attention score")
+        mTile = max(mTile,s)
+      if mTile == -Inf:
+        j0 = j1
+        continue
+      let mNew = max(m,mTile)
+      let alpha = if m == -Inf: 0.0 else: exp(m-mNew)
+      ell *= alpha
+      for z in 0..<dh: outAcc[z] *= alpha
+      for j in j0..<j1:
+        when reuseScores:
+          if tileScores[j-j0] == -Inf: continue
+        else:
+          if not allowed(l,i,j,qo,ko): continue
+        let kv = pageHeadPtrs(c,absOldest+j,b,kh,dh)
+        let s = when reuseScores: tileScores[j-j0]
+                else: scoreDotPtrs(qp,kv.k,dh,scale,bias(l,h,i,j,qo,ko))
+        let p = exp(s-mNew)
+        ell += p
+        for z in 0..<dh: outAcc[z] += p*float64(kv.v[z])
+      m = mNew
+      saw = true
+      j0 = j1
+  if tile <= tileScores.len: accumulateTiles(true)
+  else: accumulateTiles(false)
+  if not saw or ell == 0.0: return false
+  let inv = 1.0/ell
+  for z in 0..<dh: yp[z] = Scalar(outAcc[z]*inv)
+  true
+
 proc coreFromPages*(l: AttentionLayer; q: Tensor; c: PagedKVCache;
                     keyCount: int; qo, ko: int):
                     tuple[y: Tensor, active: seq[bool]] =
@@ -145,69 +200,19 @@ proc coreFromPages*(l: AttentionLayer; q: Tensor; c: PagedKVCache;
   if bsz == 0 or tq == 0: return
   let yOut = result.y
   let activePtr = cast[ptr UncheckedArray[bool]](addr result.active[0])
-  let tile = max(1, c.pageSize)
-  # Cache pages are read-only during this synchronous job. Each head writes
-  # its own output slice; only head zero writes the head-independent mask.
+  # Independent head output slices, one writer for the head-independent mask.
   parallelForWork(bsz*tq*l.heads, float64(bsz)*float64(tq)*float64(l.heads)*
                   float64(keyCount)*float64(dh), proc(t0, t1: int) {.gcsafe.} =
     var outAcc = newSeq[float64](dh)
-    # Reuse first-pass scores for ordinary page sizes. Bound scratch per job;
-    # larger pages retain the historical double-pass path and reduction order.
-    var tileScores: array[64, float64]
+    var tileScores: array[64,float64]
     for task in t0..<t1:
       let h = task mod l.heads
       let i = (task div l.heads) mod tq
       let b = task div l.heads div tq
-      let kh = h div (l.heads div l.kvHeads)
-      let qi = (b * tq + i) * d + h * dh
-      let qp = offsetPtr(q.basePtr, qi)
-      var m = -Inf
-      var ell = 0.0
-      for z in 0..<dh: outAcc[z] = 0.0
-      var saw = false
-      template accumulateTiles(reuseScores: static bool) =
-        var j0 = 0
-        while j0 < keyCount:
-          let j1 = min(keyCount, j0 + tile)
-          var mTile = -Inf
-          for j in j0..<j1:
-            if not allowed(l, i, j, qo, ko):
-              when reuseScores: tileScores[j-j0] = -Inf
-              continue
-            let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
-            let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
-            when reuseScores: tileScores[j-j0] = s
-            trCheck(s > -Inf and s < Inf, "non-finite paged attention score")
-            mTile = max(mTile, s)
-          if mTile == -Inf:
-            j0 = j1
-            continue
-          let mNew = max(m, mTile)
-          let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
-          ell *= alpha
-          for z in 0..<dh: outAcc[z] *= alpha
-          for j in j0..<j1:
-            when reuseScores:
-              if tileScores[j-j0] == -Inf: continue
-            else:
-              if not allowed(l, i, j, qo, ko): continue
-            let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
-            let s = when reuseScores: tileScores[j-j0]
-                    else: scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
-            let p = exp(s - mNew)
-            ell += p
-            for z in 0..<dh:
-              outAcc[z] += p * float64(kv.v[z])
-          m = mNew
-          saw = true
-          j0 = j1
-      if tile <= tileScores.len: accumulateTiles(true)
-      else: accumulateTiles(false)
-      if not saw or ell == 0.0: continue
-      if h == 0: activePtr[b * tq + i] = true
-      let inv = 1.0 / ell
-      for z in 0..<dh:
-        yOut.basePtr[qi + z] = Scalar(outAcc[z] * inv)
+      let qi = (b*tq+i)*d+h*dh
+      let ok = pagedHeadRow(l,c,offsetPtr(q.basePtr,qi),offsetPtr(yOut.basePtr,qi),
+                            b,i,h,keyCount,absOldest,qo,ko,scale,outAcc,tileScores)
+      if ok and h == 0: activePtr[b*tq+i] = true
   )
 
 proc cachedStep*(l: AttentionLayer, x: Tensor, c: PagedKVCache,
@@ -278,3 +283,76 @@ proc cachedStepMaterialized*(l: AttentionLayer, x: Tensor, c: PagedKVCache,
   let y = core(l, z.q, kv.k, kv.v, keyCount, [], [], qAbs, kAbsBase)
   result = outProject(l, y.y)
   zeroInactive(result, y.active)
+
+
+proc validateBatchAppend*(l: AttentionLayer; c: PagedKVCache; revision: uint64; count: int) =
+  trCheck(c != nil and c.owner == l and l.causal and c.revision == revision and
+          c.batch == 1 and count > 0 and count <= c.capacity and c.used >= 0 and
+          c.used <= c.capacity and c.absPos >= c.used and c.absPos <= high(int)-count,
+          "invalid independent paged cache")
+  if c.ring:
+    trCheck(c.used == min(c.capacity,c.absPos), "invalid ring cursor")
+  else:
+    trCheck(c.absPos == c.used and count <= c.capacity-c.used, "paged cache full/cursor")
+
+proc cachedAppendBatch*(l: AttentionLayer; x: Tensor; caches: openArray[PagedKVCache];
+                        revision: uint64): Tensor =
+  ## Real batched projections, independent ragged page lists and positions.
+  ## B separate batch=1 caches, uniform append length T, no K/V materialize.
+  seqShape(x,l.d)
+  let bsz = x.shape[0]; let t = x.shape[1]
+  trCheck(not l.training and bsz > 0 and t > 0 and bsz == caches.len,
+          "batched paged attention eval/shape")
+  var seen = initHashSet[pointer]()
+  var starts = newSeq[int](bsz)
+  for b, c in caches:
+    validateBatchAppend(l,c,revision,t)
+    let id = cast[pointer](c)
+    trCheck(id notin seen, "duplicate paged cache")
+    seen.incl(id)
+    starts[b] = c.absPos
+  if bsz == 1:
+    return if t == 1: l.cachedStep(x,caches[0],revision)
+           else: l.cachedPrefill(x,caches[0],revision)
+  let z = projectSelfBatch(l,x,starts)
+  let kw = l.kvHeads*l.dh
+  var totalKeys = 0.0
+  # Page allocation and writes happen synchronously on the caller; workers
+  # only read pages after every slot is written. Different ring policies and
+  # page sizes may share a projection batch.
+  for b,c in caches:
+    for i in 0..<t:
+      let slot = logicalIndex(c,starts[b]+i)
+      let pageIdx = slot div c.pageSize
+      let off = slot mod c.pageSize
+      ensurePage(c,pageIdx)
+      let dst = off*kw
+      let src = (b*t+i)*kw
+      for j in 0..<kw:
+        c.pages[pageIdx].keys.basePtr[dst+j] = z.k.basePtr[src+j]
+        c.pages[pageIdx].values.basePtr[dst+j] = z.v.basePtr[src+j]
+    advanceUsed(c,t)
+    totalKeys += float64(c.used)
+  let y = zeros([bsz,t,l.d])
+  var active = newSeq[bool](bsz*t)
+  let activePtr = cast[ptr UncheckedArray[bool]](addr active[0])
+  let cs = @caches
+  let d = l.d; let dh = l.dh; let nh = l.heads
+  let scale = 1.0/sqrt(float64(dh))
+  parallelForWork(bsz*t*nh,totalKeys*float64(t)*float64(nh)*float64(dh),
+    proc(lo,hi: int) {.gcsafe.} =
+      var outAcc = newSeq[float64](dh)
+      var tileScores: array[64,float64]
+      for task in lo..<hi:
+        let h = task mod nh
+        let i = (task div nh) mod t
+        let b = task div nh div t
+        let c = cs[b]
+        let qi = (b*t+i)*d+h*dh
+        let oldest = c.absPos-c.used
+        let ok = pagedHeadRow(l,c,offsetPtr(z.q.basePtr,qi),offsetPtr(y.basePtr,qi),
+                              0,i,h,c.used,oldest,starts[b],oldest,scale,outAcc,tileScores)
+        if ok and h == 0: activePtr[b*t+i] = true
+  )
+  result = outProject(l,y)
+  zeroInactive(result,active)

@@ -212,6 +212,20 @@ proc cachedPrefill*(l: TransformerBlockLayer, x: Tensor, c: PagedKVCache,
     result = forward(l.norm2, trAdd(z, forward(activeFfn(l), z)))
   l.live = false
 
+proc cachedAppendBatch*[C: KVCache|PagedKVCache](l: TransformerBlockLayer;
+    x: Tensor; caches: openArray[C]; revision: uint64): Tensor =
+  ## One FFN/norm/output path for multiple independent causal histories.
+  trCheck(not l.training and l.cfg.causal,"block batch append: eval causal only")
+  sync(l)
+  if l.cfg.preNorm:
+    let a = forward(l.norm1,x)
+    let z = trAdd(x,l.attn.cachedAppendBatch(a,caches,revision))
+    result = trAdd(z,forward(activeFfn(l),forward(l.norm2,z)))
+  else:
+    let z = forward(l.norm1,trAdd(x,l.attn.cachedAppendBatch(x,caches,revision)))
+    result = forward(l.norm2,trAdd(z,forward(activeFfn(l),z)))
+  l.live = false
+
 type DecoderBlockLayer* = ref object of Layer
   ## Encoder-decoder with pre-norm self attention, cross attention, FFN.
   cfg*: TransformerConfig

@@ -7,7 +7,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # The portable suite plus demos reached the 20-minute ceiling on #90.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

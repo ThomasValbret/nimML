@@ -1,6 +1,7 @@
 ## GenerationSession — decode stateful avec choix de cache KV (contig / paginé).
 ## `generate` public est une façade session (défaut = cache contigu, compat historique).
 ## RNG : la session possède ou reçoit un `Rng` ; pas de singleton ExecutionContext.
+import std/[sets, tables]
 import ../../../core/[alloc, tensor, token_ids]
 import ../../../data/rng
 import ../../../runtime/cpu_profile
@@ -29,6 +30,17 @@ type
     ## A default value leaves the caller's existing thread policy unchanged.
     enabled: bool
     prefill, decode: CpuThreadProfile
+
+  GenerationRequest* = object
+    ## A request for independent session creation; use generationRequest().
+    prompt*: seq[int]
+    capacity*: int
+    cfg*: SamplingConfig
+    policy*: GenerationCachePolicy
+    eos*: int
+    seed*: uint64
+    rng*: Rng
+    profiles*: GenerationThreadProfiles
 
   GenerationSession* = ref object
     model*: LanguageModelLayer
@@ -106,16 +118,6 @@ proc resolveCacheKind*(policy: GenerationCachePolicy; capacity: int;
                 estimatedContigBytes > policy.memoryBudgetBytes
     if byLen or byMem: gckPaged else: gckContiguous
 
-proc lastTokenLogits(z: Tensor; vocab: int): Tensor =
-  trCheck(z.shape.len == 3 and z.shape[2] == vocab and z.shape[1] >= 1,
-          "logits shape")
-  let bsz = z.shape[0]
-  let t = z.shape[1]
-  result = empty([bsz, 1, vocab])
-  for b in 0..<bsz:
-    for j in 0..<vocab:
-      result.basePtr[b * vocab + j] = z.basePtr[(b * t + (t - 1)) * vocab + j]
-
 proc cloneRng(r: Rng): Rng =
   ## Copie d'état PCG (compatible futur `rngToJson` / ExecutionContext).
   trCheck(r != nil, "nil rng")
@@ -137,11 +139,20 @@ proc pagesAllocated*(s: GenerationSession): int =
 proc materializeCalls*(s: GenerationSession): int =
   if s.cacheKind == gckPaged: pagedLanguageMaterializeCalls(s.paged) else: 0
 
-proc storeLogits(s: GenerationSession; z: Tensor) =
+proc checkedLogits(z: Tensor; batch, vocab: int): Tensor =
+  trCheck(z != nil and z.shape.len == 3 and z.shape[0] == batch and
+          z.shape[1] >= 1 and z.shape[2] == vocab,"logits shape")
+  z.contiguous
+
+proc copyLastLogits(s: GenerationSession; z: Tensor; row: int) =
+  # z has been checked and made contiguous once for the full batch.
   let v = s.vocabOf
-  let last = lastTokenLogits(z, v)
+  let base = (row*z.shape[1]+z.shape[1]-1)*v
   if s.logits.len != v: s.logits = newSeq[Scalar](v)
-  for j in 0..<v: s.logits[j] = last.basePtr[j]
+  for j in 0..<v: s.logits[j] = z.basePtr[base+j]
+
+proc storeLogits(s: GenerationSession; z: Tensor) =
+  s.copyLastLogits(checkedLogits(z,1,s.vocabOf),0)
 
 proc allocateCaches(s: GenerationSession) =
   trCheck(s.policy.pageSize > 0, "pageSize")
@@ -168,12 +179,12 @@ proc runPrefill(s: GenerationSession) =
     s.storeLogits(z)
   s.finished = s.tokens.len >= s.capacity
 
-proc newGenerationSession*(m: LanguageModelLayer; prompt: openArray[int];
+proc prepareGenerationSession(m: LanguageModelLayer; prompt: openArray[int];
                            capacity: int; cfg: SamplingConfig;
                            policy = defaultCachePolicy(); eos = -1;
                            seed = 42'u64; rng: Rng = nil;
                            profiles = GenerationThreadProfiles()): GenerationSession =
-  ## Prefill immédiat du prompt. `rng` injecté (ex. futur `ctx.rngStream`) prime sur `seed`.
+  trCheck(m != nil, "nil generation model")
   let vocab = m.backbone.embedding.vocab
   let maxLen = m.backbone.position.maxLen
   trCheck(prompt.len > 0 and capacity >= prompt.len and capacity <= maxLen and
@@ -189,6 +200,14 @@ proc newGenerationSession*(m: LanguageModelLayer; prompt: openArray[int];
     cacheKind: kind, finished: false,
     stepIds: tokenIds([1, 1], [0]), threadProfiles: profiles)
   result.allocateCaches()
+
+proc newGenerationSession*(m: LanguageModelLayer; prompt: openArray[int];
+                           capacity: int; cfg: SamplingConfig;
+                           policy = defaultCachePolicy(); eos = -1;
+                           seed = 42'u64; rng: Rng = nil;
+                           profiles = GenerationThreadProfiles()): GenerationSession =
+  ## Prefill immédiat du prompt. `rng` injecté prime sur `seed`.
+  result = prepareGenerationSession(m,prompt,capacity,cfg,policy,eos,seed,rng,profiles)
   let prev = m.training
   m.training = false
   try:
@@ -196,13 +215,123 @@ proc newGenerationSession*(m: LanguageModelLayer; prompt: openArray[int];
   finally:
     m.training = prev
 
+proc generationRequest*(prompt: openArray[int]; capacity: int;
+                        cfg = samplingConfig(); policy = defaultCachePolicy();
+                        eos = -1; seed = 42'u64; rng: Rng = nil;
+                        profiles = GenerationThreadProfiles()): GenerationRequest =
+  GenerationRequest(prompt: @prompt,capacity: capacity,cfg: cfg,policy: policy,
+    eos: eos,seed: seed,rng: rng,profiles: profiles)
+
+const DefaultGenerationBatchSize* = 8
+
+type GenerationBatchKey = tuple[model: pointer, kind: GenerationCacheKind, budget, count: int]
+
+proc phaseBudget(s: GenerationSession; prefill: bool): int {.inline.} =
+  if not s.threadProfiles.enabled: 0
+  elif prefill: s.threadProfiles.prefill.recommendedThreads
+  else: s.threadProfiles.decode.recommendedThreads
+
+proc appendGroups(sessions: openArray[GenerationSession]; indices: openArray[int];
+                  prefill: bool): seq[seq[int]] =
+  ## Equal append length, model identity, cache kind and thread cap only.
+  ## Different KV capacities, positions, page sizes, ring policies, sampling
+  ## configs and RNGs *do not* prevent compatible projections from batching.
+  var groups = initOrderedTable[GenerationBatchKey,seq[int]]()
+  for i in indices:
+    let s = sessions[i]
+    let key: GenerationBatchKey = (cast[pointer](s.model),s.cacheKind,phaseBudget(s,prefill),
+                                   if prefill: s.tokens.len else: 1)
+    groups.mgetOrPut(key,@[]).add(i)
+  for group in groups.values: result.add(group)
+
+iterator microbatches(groups: seq[seq[int]]; limit: int): seq[int] =
+  for group in groups:
+    var start = 0
+    while start < group.len:
+      let count = min(limit,group.len-start)
+      yield group[start..<start+count]
+      start += count
+
+proc invalidate(s: GenerationSession) =
+  if s.cacheKind == gckPaged: invalidateLanguageCache(s.paged)
+  else: invalidateLanguageCache(s.contig)
+
+proc batchForward(sessions: openArray[GenerationSession]; indices: openArray[int];
+                  ids: TokenIds; prefill: bool): Tensor =
+  ## The grouping preflight has guaranteed one model/kind/cap per call.
+  let s0 = sessions[indices[0]]
+  let m = s0.model
+  let budget = phaseBudget(s0,prefill)
+  let prev = m.training
+  m.training = false
+  try:
+    template compute(body: untyped) =
+      if budget > 0:
+        withThreadBudget(budget): body
+      else: body
+    case s0.cacheKind
+    of gckPaged:
+      var caches = newSeq[PagedLanguageCache](indices.len)
+      for j,i in indices: caches[j] = sessions[i].paged
+      compute:
+        result = m.cachedAppendBatch(ids,caches)
+    of gckContiguous:
+      var caches = newSeq[LanguageCache](indices.len)
+      for j,i in indices: caches[j] = sessions[i].contig
+      compute:
+        result = m.cachedAppendBatch(ids,caches)
+    of gckAuto: trCheck(false, "unresolved session cache")
+  finally:
+    m.training = prev
+
+proc newGenerationSessions*(m: LanguageModelLayer; requests: openArray[GenerationRequest];
+                            maxBatchSize = DefaultGenerationBatchSize): seq[GenerationSession] =
+  ## Batched construction: group equal prompt lengths and compatible phase caps.
+  ## Ragged lengths are separate groups, never padded. All state is per session.
+  trCheck(maxBatchSize > 0,"generation batch size")
+  var rngs = initHashSet[pointer]()
+  for r in requests:
+    if r.rng != nil:
+      let id = cast[pointer](r.rng)
+      trCheck(id notin rngs,"shared RNG in batch requests")
+      rngs.incl(id)
+  var indices = newSeq[int](requests.len)
+  for i,r in requests:
+    result.add(prepareGenerationSession(m,r.prompt,r.capacity,r.cfg,r.policy,r.eos,
+                                       r.seed,r.rng,r.profiles))
+    indices[i] = i
+  for group in microbatches(appendGroups(result,indices,true),maxBatchSize):
+    let t = result[group[0]].tokens.len
+    var rows = newSeq[seq[int]](group.len)
+    for j,i in group: rows[j] = result[i].tokens
+    let ids = tokenIdsBatched(rows)
+    let z = checkedLogits(batchForward(result,group,ids,true),group.len,result[group[0]].vocabOf)
+    trCheck(z.shape[1] == t,"batched prefill logits length")
+    for j,i in group:
+      result[i].copyLastLogits(z,j)
+      result[i].finished = result[i].tokens.len >= result[i].capacity
+
+proc checkActiveSession(s: GenerationSession; full: bool) =
+  ## Also prevents single-session retry against a cache poisoned by batching.
+  trCheck(s.model != nil and s.rng != nil and s.tokens.len > 0 and
+    s.tokens.len < s.capacity and s.logits.len == s.vocabOf,"invalid active generation session")
+  case s.cacheKind
+  of gckContiguous:
+    trCheck(languageCacheReady(s.model,s.contig) and s.contig.used == s.tokens.len,
+            "stale/invalid contiguous session cache")
+    if full: validateBatchAppend(s.model,s.contig,1)
+  of gckPaged:
+    trCheck(languageCacheReady(s.model,s.paged) and s.paged.used == s.tokens.len,
+            "stale/invalid paged session cache")
+    if full: validateBatchAppend(s.model,s.paged,1)
+  of gckAuto: trCheck(false,"unresolved session cache")
+  if s.threadProfiles.enabled: checkCpuProfile(s.threadProfiles.decode)
+
 proc step*(s: GenerationSession): int =
   ## Tire un token ; `-1` si déjà terminé. Après un tirage non-eos avec de la place,
   ## avance le KV pour laisser la session prête au pas suivant.
   if s.finished: return -1
-  if s.threadProfiles.enabled: checkCpuProfile(s.threadProfiles.decode)
-  let v = s.vocabOf
-  trCheck(s.logits.len == v, "session logits missing")
+  checkActiveSession(s,false)
   let prev = s.model.training
   s.model.training = false
   try:
@@ -219,6 +348,113 @@ proc step*(s: GenerationSession): int =
         s.storeLogits(z)
   finally:
     s.model.training = prev
+
+type BatchDraw = object
+  token: int
+  terminal: bool
+  rng: Rng
+
+proc validateSessionList(sessions: openArray[GenerationSession]) =
+  var instances = initHashSet[pointer]()
+  var rngs = initHashSet[pointer]()
+  for s in sessions:
+    trCheck(s != nil,"nil generation session")
+    let id = cast[pointer](s)
+    trCheck(id notin instances,"duplicate generation session")
+    instances.incl(id)
+    # Even a finished session may be reset/reused later. An active session
+    # sharing its RNG would mutate that finished session's state.
+    if s.rng != nil:
+      let rid = cast[pointer](s.rng)
+      trCheck(rid notin rngs,"shared RNG in batch sessions")
+      rngs.incl(rid)
+
+proc commitDraw(s: GenerationSession; draw: BatchDraw) =
+  # Keep the actual user-injected RNG object: only its PCG state is committed.
+  s.tokens.add(draw.token)
+  s.rng.st = draw.rng.st
+  s.rng.spareGauss = draw.rng.spareGauss
+  s.rng.hasSpareGauss = draw.rng.hasSpareGauss
+  s.finished = draw.terminal
+
+proc stepBatch*(sessions: openArray[GenerationSession];
+                maxBatchSize = DefaultGenerationBatchSize): seq[int] =
+  ## Synchronous continuous batching: one token per unfinished session,
+  ## output order == input order, -1 for previously finished sessions.
+  ## Preflight and sampling (using private RNG copies) cover ALL active rows
+  ## before the first cache write. An execution error poisons the affected
+  ## microbatch but leaves its tokens/RNG unchanged; prior successful groups
+  ## remain committed, later groups untouched. Reset/truncate to recover.
+  trCheck(maxBatchSize > 0,"generation batch size")
+  validateSessionList(sessions)
+  result = newSeq[int](sessions.len)
+  for i,s in sessions:
+    result[i] = -1
+    if not s.finished: checkActiveSession(s,true)
+  var draws = newSeq[BatchDraw](sessions.len)
+  var advance = newSeq[int]()
+  var terminal = newSeq[int]()
+  for i,s in sessions:
+    if s.finished: continue
+    let rng = cloneRng(s.rng)
+    let token = sampleToken(s.logits,rng,s.cfg,s.tokens)
+    let done = token == s.eos or s.tokens.len+1 >= s.capacity
+    draws[i] = BatchDraw(token: token,rng: rng,terminal: done)
+    if done: terminal.add(i)
+    else: advance.add(i)
+  for group in microbatches(appendGroups(sessions,advance,false),maxBatchSize):
+    var flat = newSeq[int](group.len)
+    for j,i in group: flat[j] = draws[i].token
+    let ids = tokenIds([group.len,1],flat)
+    # Keep user-visible state intact until the whole model append succeeds.
+    try:
+      let z = checkedLogits(batchForward(sessions,group,ids,false),group.len,
+                            sessions[group[0]].vocabOf)
+      trCheck(z.shape[1] == 1,"batched decode logits length")
+      for j,i in group: sessions[i].copyLastLogits(z,j)
+    except CatchableError:
+      for i in group: sessions[i].invalidate()
+      raise
+    for i in group:
+      sessions[i].commitDraw(draws[i])
+      result[i] = draws[i].token
+  # Terminal tokens are not appended to KV, as in the single-session API.
+  for i in terminal:
+    sessions[i].commitDraw(draws[i])
+    result[i] = draws[i].token
+
+proc generateBatchN*(sessions: openArray[GenerationSession]; maxNew: int;
+                     maxBatchSize = DefaultGenerationBatchSize): seq[seq[int]] =
+  ## Each row returns only newly generated tokens, no padding.
+  trCheck(maxNew >= 0 and maxBatchSize > 0,"generation batch limits")
+  validateSessionList(sessions)
+  result = newSeq[seq[int]](sessions.len)
+  for _ in 0..<maxNew:
+    let ids = stepBatch(sessions,maxBatchSize)
+    var work = false
+    for i,id in ids:
+      if id >= 0:
+        result[i].add(id)
+        work = true
+    if not work: break
+
+proc streamBatch*(sessions: openArray[GenerationSession]; maxNew: int;
+                  onToken: proc(sessionIndex,token,index: int);
+                  maxBatchSize = DefaultGenerationBatchSize) =
+  ## Callbacks run in input order after each round, outside model/thread scopes.
+  ## index counts newly emitted tokens for that session in this call.
+  trCheck(maxNew >= 0 and maxBatchSize > 0 and onToken != nil,"generation stream limits")
+  validateSessionList(sessions)
+  var counts = newSeq[int](sessions.len)
+  for _ in 0..<maxNew:
+    let ids = stepBatch(sessions,maxBatchSize)
+    var work = false
+    for i,id in ids:
+      if id >= 0:
+        work = true
+        onToken(i,id,counts[i])
+        inc counts[i]
+    if not work: break
 
 proc generateN*(s: GenerationSession; maxNew: int): seq[int] =
   ## Génère jusqu'à `maxNew` nouveaux tokens (sans le prompt).
@@ -349,3 +585,36 @@ proc generationCpuProbeFactory*(newModel: proc(): LanguageModelLayer {.closure.}
       trCheck(session.tokens.len == prefix.len+decodeTokens and session.materializeCalls == 0,
               "generation probe: incomplete generation")
       session = nil
+
+proc generationBatchCpuProbeFactory*(newModel: proc(): LanguageModelLayer {.closure.};
+    requests: openArray[GenerationRequest]; maxBatchSize = DefaultGenerationBatchSize;
+    decodeTokens = 0): CpuProbeFactory =
+  ## Calibrate the actual batched path under the trial context's candidate cap.
+  ## Use private model factories and request seeds, never live RNGs or adopted
+  ## profiles. Decode timing includes sampling/packing and actual cached steps.
+  ## Each request must leave space for the final timed cached step.
+  trCheck(newModel != nil and requests.len > 0 and maxBatchSize > 0 and decodeTokens >= 0,
+          "generation batch probe options")
+  var privateRequests = newSeq[GenerationRequest](requests.len)
+  for i,r in requests:
+    trCheck(r.prompt.len > 0 and r.capacity >= r.prompt.len and r.rng == nil and
+      not r.profiles.enabled and r.eos == -1 and
+      (decodeTokens == 0 or decodeTokens < r.capacity-r.prompt.len),
+      "batch probe requires seed-only, unprofiled, non-EOS requests with room")
+    privateRequests[i] = r
+  result = proc(): CpuProbe =
+    let model = newModel()
+    var sessions: seq[GenerationSession]
+    if decodeTokens == 0:
+      result.run = proc() =
+        sessions = newGenerationSessions(model,privateRequests,maxBatchSize)
+    else:
+      result.prepare = proc() =
+        sessions = newGenerationSessions(model,privateRequests,maxBatchSize)
+      result.run = proc() = discard generateBatchN(sessions,decodeTokens,maxBatchSize)
+    result.check = proc() =
+      trCheck(sessions.len == privateRequests.len,"batch probe incomplete")
+      for i,s in sessions:
+        trCheck(s.tokens.len == privateRequests[i].prompt.len+decodeTokens and
+                s.materializeCalls == 0,"batch probe incomplete generation")
+      sessions.setLen(0)

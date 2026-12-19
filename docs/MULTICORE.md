@@ -216,3 +216,11 @@ Phase-specific generation profiles are described in [GENERATION_SESSION.md](GENE
 They preserve a single provisioned execution context and apply separate scoped
 caps to actual cached prefill and decode, including Float32, INT4/INT8 and
 contiguous/paged caches.
+
+## Multi-session generation batching
+
+[Generation session batching](GENERATION_SESSION.md#multi-session-generation-opt-in)
+groups compatible independent sessions for a shared model forward pass.
+It targets aggregate tokens/second, not necessarily single-request latency.
+No asynchronous request handler or service-level memory admission policy is
+introduced; callers decide round membership and microbatch limits.
