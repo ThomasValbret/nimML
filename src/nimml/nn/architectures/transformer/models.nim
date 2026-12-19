@@ -406,14 +406,31 @@ proc pagedLanguageMaterializeCalls*(c: PagedLanguageCache): int =
   ## Somme des appels `materialize` (0 attendu sur le chemin chaud M-ATTN).
   for layer in c.layers: result += layer.materializeCalls
 
+proc checkedCacheMul(a,b: int): int =
+  trCheck(a >= 0 and b >= 0 and (a == 0 or b <= high(int) div a),
+          "KV cache size overflow")
+  a*b
+
 proc estimateContiguousLanguageCacheBytes*(m: LanguageModelLayer;
     batch, capacity: int): int =
-  ## Empreinte KV contiguë attendue (tous les slots alloués d'avance).
-  trCheck(batch > 0 and capacity > 0, "estimate cache dimensions")
-  if m.backbone.blocks.len == 0: return 0
-  let a = m.backbone.blocks[0].attn
-  let width = a.kvHeads * a.dh
-  m.backbone.blocks.len * 2 * batch * capacity * width * sizeof(Scalar)
+  ## KV tensor payload only (not allocator headers, model or workspace).
+  ## Sum actual per-block widths; do not assume a uniform KV head count.
+  trCheck(m != nil and batch > 0 and capacity > 0, "estimate cache dimensions")
+  for blockLayer in m.backbone.blocks:
+    let a = blockLayer.attn
+    let width = checkedCacheMul(a.kvHeads,a.dh)
+    let bytes = checkedCacheMul(checkedCacheMul(checkedCacheMul(
+      checkedCacheMul(batch,capacity),width),2),sizeof(Scalar))
+    trCheck(bytes <= high(int)-result, "KV cache size overflow")
+    result += bytes
+
+proc estimatePagedLanguageCacheBytes*(m: LanguageModelLayer;
+    batch, capacity, pageSize: int): int =
+  ## Maximum resident KV payload, including the unused tail of the last page.
+  trCheck(capacity > 0 and pageSize > 0 and pageSize <= capacity,
+          "estimate paged cache dimensions")
+  let slots = checkedCacheMul(1+(capacity-1) div pageSize,pageSize)
+  estimateContiguousLanguageCacheBytes(m,batch,slots)
 
 proc reset*(c: LanguageCache; revision: uint64) =
   c.used = 0

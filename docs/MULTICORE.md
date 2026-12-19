@@ -222,5 +222,6 @@ contiguous/paged caches.
 [Generation session batching](GENERATION_SESSION.md#multi-session-generation-opt-in)
 groups compatible independent sessions for a shared model forward pass.
 It targets aggregate tokens/second, not necessarily single-request latency.
-No asynchronous request handler or service-level memory admission policy is
-introduced; callers decide round membership and microbatch limits.
+The separate [generation scheduler](GENERATION_SCHEDULER.md) provides
+FIFO KV admission and bounded round-robin service; callers own the event
+loop. It is not an asynchronous request handler or process memory manager.

@@ -61,6 +61,21 @@ proc sampleToken*(logits: openArray[Scalar], r: Rng, cfg: SamplingConfig,
                   prevTokens: openArray[int] = []): int =
   ## Ranked filtering: penalties → sort → temperature → min-p → top-k → top-p → typical-p → draw.
   trCheck(logits.len > 0, "empty logits")
+  # Greedy without history penalties needs neither rankings nor workspace.
+  # Strict > retains the lowest index on ties, exactly as the stable
+  # value-descending/index-ascending comparator below. Validate *all* logits,
+  # including those after the maximum, and never consume RNG state.
+  if cfg.temperature == 0 and (prevTokens.len == 0 or
+      (cfg.repetitionPenalty == 1.0 and cfg.frequencyPenalty == 0.0 and
+       cfg.presencePenalty == 0.0)):
+    var best = -Inf
+    for i,x in logits:
+      let v = float64(x)
+      trCheck(v > -Inf and v < Inf,"non-finite sampling logit")
+      if v > best:
+        best = v
+        result = i
+    return
   var ids = newSeq[int](logits.len)
   var values = newSeq[float64](logits.len)
   for i, x in logits:
