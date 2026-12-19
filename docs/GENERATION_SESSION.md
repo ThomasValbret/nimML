@@ -56,3 +56,63 @@ reuse `rngToJson` / `rngFromJson` for checkpoints — do not call
 - `truncate(len)`: keep `tokens[0..<len]`, rebuild KV by re-prefill (simple prefix reuse).
 - `fork`: new session on the same tokens + cloned PCG state.
 - Paged **ring** caches: truncate/fork/reset are unsupported (open a new session).
+
+## Phase-specific CPU profiles (opt-in)
+
+The default remains unchanged. To calibrate the actual session path, supply a
+factory that creates a **fresh private model** with the same architecture,
+weight/quantization mode and target workload as production. The probe never
+uses the live session or its RNG. Set the same prompt length, cache policy,
+capacity, sampling config, ISA, memory limit and determinism as deployment.
+For decode, leave at least one free slot after the measured tokens so every
+timed step also computes the next logits.
+
+```nim
+import nimml
+
+# makePrivateModel() builds a fresh model, e.g. loads the same weights and
+# freezes it to INT4 if production uses compact INT4.
+let factory = proc(): LanguageModelLayer = makePrivateModel()
+let policy = pagedCachePolicy(pageSize = 16)
+let sampling = samplingConfig(temperature = 0.8, topK = 40)
+let cap = prompt.len + 128
+let poolThreads = min(8, cpuProfileBudget())
+let prefill = profileCpuThreads(
+  generationCpuProbeFactory(factory, prompt, cap, sampling, policy),
+  maxThreads = poolThreads, poolThreads = poolThreads)
+let decode = profileCpuThreads(
+  generationCpuProbeFactory(factory, prompt, cap, sampling, policy, decodeTokens = 8),
+  maxThreads = poolThreads, poolThreads = poolThreads)
+let profiles = generationThreadProfiles(prefill, decode)
+let ctx = newExecutionContext(threads = poolThreads)
+withContext(ctx):
+  let session = newGenerationSession(productionModel, prompt, cap, sampling,
+    policy = policy, profiles = profiles)
+  echo session.generationThreadBudgets
+  discard session.generateN(32)
+  # Also works on existing sessions, without rebuilding KV:
+  session.setGenerationThreadProfiles() # clear; restore caller's budget
+shutdown(ctx)
+```
+
+- `generate(..., profiles = profiles)` also accepts the pair. Both profiles
+  are validated before construction or replacement. A profile stores only
+  the required adoption metadata in the session, not raw timing samples.
+- Prefill (initial, reset, truncate, fork) and each cached decode compute
+  run in their corresponding scoped cap. The calling context, RNG, ISA,
+  memory limit and pool are not replaced; the streaming callback runs
+  outside the scoped cap. Fork inherits the pair; reset/truncate keep it.
+- A phase rejects an incompatible context (including an enclosing cap below
+  the recommendation) **before** changing tokens, KV or RNG. Clearing the
+  profiles does not need the previous context. Recalibrate when workload,
+  cache/quantization, hardware or execution policy changes. Profiles are
+  explicit runtime choices, not automatic model-specific tuning.
+- The model/session is still mutable: concurrent operations on the same
+  instance are not supported. Ring sessions retain their previous lifecycle
+  restrictions.
+- `generationCpuProbeFactory(..., decodeTokens = 0)` times allocation +
+  prefill; a positive value times sampling + cached steps after an untimed
+  prefill with no EOS stop. Model creation is outside the measurement.
+
+See [CPU_PROFILING.md](CPU_PROFILING.md) and `nimble benchGenerationProfiles`
+for calibration methodology. No timing threshold is enforced in CI.

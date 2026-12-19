@@ -151,6 +151,9 @@ proc coreFromPages*(l: AttentionLayer; q: Tensor; c: PagedKVCache;
   parallelForWork(bsz*tq*l.heads, float64(bsz)*float64(tq)*float64(l.heads)*
                   float64(keyCount)*float64(dh), proc(t0, t1: int) {.gcsafe.} =
     var outAcc = newSeq[float64](dh)
+    # Reuse first-pass scores for ordinary page sizes. Bound scratch per job;
+    # larger pages retain the historical double-pass path and reduction order.
+    var tileScores: array[64, float64]
     for task in t0..<t1:
       let h = task mod l.heads
       let i = (task div l.heads) mod tq
@@ -162,34 +165,44 @@ proc coreFromPages*(l: AttentionLayer; q: Tensor; c: PagedKVCache;
       var ell = 0.0
       for z in 0..<dh: outAcc[z] = 0.0
       var saw = false
-      var j0 = 0
-      while j0 < keyCount:
-        let j1 = min(keyCount, j0 + tile)
-        var mTile = -Inf
-        for j in j0..<j1:
-          if not allowed(l, i, j, qo, ko): continue
-          let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
-          let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
-          trCheck(s > -Inf and s < Inf, "non-finite paged attention score")
-          mTile = max(mTile, s)
-        if mTile == -Inf:
+      template accumulateTiles(reuseScores: static bool) =
+        var j0 = 0
+        while j0 < keyCount:
+          let j1 = min(keyCount, j0 + tile)
+          var mTile = -Inf
+          for j in j0..<j1:
+            if not allowed(l, i, j, qo, ko):
+              when reuseScores: tileScores[j-j0] = -Inf
+              continue
+            let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
+            let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
+            when reuseScores: tileScores[j-j0] = s
+            trCheck(s > -Inf and s < Inf, "non-finite paged attention score")
+            mTile = max(mTile, s)
+          if mTile == -Inf:
+            j0 = j1
+            continue
+          let mNew = max(m, mTile)
+          let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
+          ell *= alpha
+          for z in 0..<dh: outAcc[z] *= alpha
+          for j in j0..<j1:
+            when reuseScores:
+              if tileScores[j-j0] == -Inf: continue
+            else:
+              if not allowed(l, i, j, qo, ko): continue
+            let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
+            let s = when reuseScores: tileScores[j-j0]
+                    else: scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
+            let p = exp(s - mNew)
+            ell += p
+            for z in 0..<dh:
+              outAcc[z] += p * float64(kv.v[z])
+          m = mNew
+          saw = true
           j0 = j1
-          continue
-        let mNew = max(m, mTile)
-        let alpha = if m == -Inf: 0.0 else: exp(m - mNew)
-        ell *= alpha
-        for z in 0..<dh: outAcc[z] *= alpha
-        for j in j0..<j1:
-          if not allowed(l, i, j, qo, ko): continue
-          let kv = pageHeadPtrs(c, absOldest + j, b, kh, dh)
-          let s = scoreDotPtrs(qp, kv.k, dh, scale, bias(l, h, i, j, qo, ko))
-          let p = exp(s - mNew)
-          ell += p
-          for z in 0..<dh:
-            outAcc[z] += p * float64(kv.v[z])
-        m = mNew
-        saw = true
-        j0 = j1
+      if tile <= tileScores.len: accumulateTiles(true)
+      else: accumulateTiles(false)
       if not saw or ell == 0.0: continue
       if h == 0: activePtr[b * tq + i] = true
       let inv = 1.0 / ell

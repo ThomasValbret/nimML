@@ -211,3 +211,8 @@ threshold is heuristic; performance on ARM64 has not been measured.
 
 See [CPU_PROFILING.md](CPU_PROFILING.md) for the opt-in profile API, full model
 benchmark, and phase-dependent thread caps on a single context.
+
+Phase-specific generation profiles are described in [GENERATION_SESSION.md](GENERATION_SESSION.md).
+They preserve a single provisioned execution context and apply separate scoped
+caps to actual cached prefill and decode, including Float32, INT4/INT8 and
+contiguous/paged caches.
