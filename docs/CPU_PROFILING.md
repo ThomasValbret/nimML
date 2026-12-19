@@ -749,3 +749,41 @@ for small shapes are very short, so compare real workloads. No change
 to the existing fit or dense GEMM path. No dataset-scale NB quality or
 training throughput benchmark is claimed; analytical and deterministic
 tests cover the new model.
+
+## Supervised estimators (lot 13, 2026-12-19)
+
+`nimble benchSupervisedEnsembles` (or compile then run
+`taskset -c 0-3 build/bench_supervised_ensembles 1 5` and repeat with 4).
+Nim 2.4.0, release O3, AMD EPYC 9V45 x86, CPU affinity 0–3, auto backend
+and deterministic execution contexts of 1/4 threads. Five measured
+alternating pairs after a warmup, no concurrent local test campaign.
+Fit time excludes data generation, conversion and predictions; prediction
+time excludes checksum and quality computation. [Raw CSV](benchmarks/supervised_ensembles_20261219_x86.csv).
+
+Synthetic SVM train 512×256 / query 4096×256, ~2% candidate nonzero
+noise features and sign signal in column zero, fixed disjoint RNG seeds.
+All 20 runs have the same predicted label checksum, 100% accuracy on
+this easy holdout, 15 sweeps, projected KKT violation 0.00076069
+(tolerance 0.001). Median fit/prediction time in ms:
+
+| Budget | Dense | CSR | Dense/CSR fit ratio |
+|---|---:|---:|---:|
+| 1 | 15.23 / 3.28 | 1.10 / 0.154 | 13.82x |
+| 4 | 15.40 / 3.03 | 1.04 / 0.173 | 14.86x |
+
+Coordinate descent training remains serial. The gain is primarily
+algorithmic sparse iteration, not parallel training; at this size sparse
+inference is cheaper than thread overhead, and dense four-thread
+prediction only slightly faster. Conversion and total RSS are not measured.
+
+Synthetic additive regression train 1024×8 / independent test 2048×8,
+four threshold features with additive weights 1–4. One depth-2 CART vs
+30 depth-2 trees, rate 0.3. Test MSE 5.06221 vs 0.0144088; respective fit
+medians 1.40 vs 39.62 ms at one thread and 0.883 vs 32.75 ms at four
+threads. This compares different model capacities, not equal compute or
+an implementation-only speedup. Prediction medians 0.023 vs 0.256 ms
+(one thread) and 0.024 vs 0.188 ms (four threads). Checksums identical
+across budgets within each model. These are small synthetic examples,
+not evidence of universally better boosting or calibration, nor ARM64
+hardware timings. No previous SVM/boosting implementation is being
+replaced; existing estimator paths remain unchanged.
