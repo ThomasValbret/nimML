@@ -1,6 +1,6 @@
 # NimML
 
-Native CPU-first machine learning in Nim (2.4+). Standalone extraction from nimblue; no mandatory external runtime or Python dependency. MIT license.
+General-purpose, native CPU-first machine learning in Nim (2.4+): tensor operations, classical learning, neural-network training and inference, including (but not limited to) language models. Standalone extraction from nimblue; no mandatory external runtime or Python dependency. MIT license.
 
 **Naming:** the repository / Nimble package is **`nimml`** (`import nimml`). “nimLM” in project notes refers to the language-model oriented scope of the same library, not a separate package.
 

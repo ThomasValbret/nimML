@@ -18,7 +18,7 @@ proc sqRowNorms*(X: Tensor, outN: Tensor) =
   let D = X.shape[1]
   let px = X.basePtr
   let po = outN.basePtr
-  parallelForChunks(N, proc(t0, t1: int) {.gcsafe.} =
+  parallelForWork(N, float64(N)*float64(D), proc(t0, t1: int) {.gcsafe.} =
     for i in t0..<t1:
       po[i] = dotRangePS(offsetPtr(px, i * D), offsetPtr(px, i * D), D))
 
@@ -35,25 +35,31 @@ proc fitKMeans*(X: Tensor, k: int, iters = 50, rng: Rng = nil): KMeans =
   let first = r.choice(N)
   for j in 0..<D: pc[j] = X.basePtr[first * D + j]
   var minD = zeros([N])
+  let xNorm = zeros([N])
+  if k > 1 or iters > 0: sqRowNorms(X, xNorm)
+  let pn = xNorm.basePtr
+  # The initialization historically sums center norms in scalar order.
+  # Each chosen center remains unchanged throughout k-means++.
+  var initNorm = newSeq[Scalar](k)
+  let pInitNorm = cast[ptr UncheckedArray[Scalar]](addr initNorm[0])
   for c in 1..<k:
-    let norms = zeros([N])
-    sqRowNorms(X, norms)
+    var cn: Scalar = 0
+    for j in 0..<D: cn += pc[(c-1)*D+j] * pc[(c-1)*D+j]
+    pInitNorm[c-1] = cn
     var cT = zeros([D, c])
     for cc in 0..<c:
       for j in 0..<D: cT.basePtr[j * c + cc] = pc[cc * D + j]
     var xc = zeros([N, c])
     matmul(xc, X, cT)
     let pxc = xc.basePtr
-    let pn = norms.basePtr
     let pmd = minD.basePtr
-    for i in 0..<N:
-      var best = Inf
-      for cc in 0..<c:
-        var cn: Scalar = 0
-        for j in 0..<D: cn += pc[cc * D + j] * pc[cc * D + j]
-        let d = pn[i] + cn - 2.0'f32 * pxc[i * c + cc]
-        if d < best: best = d
-      if c == 1 or best < pmd[i]: pmd[i] = best
+    parallelForWork(N, float64(N)*float64(c), proc(t0,t1: int) {.gcsafe.} =
+      for i in t0..<t1:
+        var best = Inf
+        for cc in 0..<c:
+          let d = pn[i] + pInitNorm[cc] - 2.0'f32 * pxc[i*c+cc]
+          if d < best: best = d
+        if c == 1 or best < pmd[i]: pmd[i] = best)
     var tot: float64 = 0
     for i in 0..<N: tot += float64(pmd[i])
     var target = float64(r.nextF32()) * tot
@@ -67,45 +73,63 @@ proc fitKMeans*(X: Tensor, k: int, iters = 50, rng: Rng = nil): KMeans =
   var assign = newSeq[int](N)
   for i in 0..<N: assign[i] = -1
   var cNorm = zeros([k])
-  var xNorm = zeros([N])
   var cT = zeros([D, k])
   var xc = zeros([N, k])
-  var dists = zeros([N, k])
+  var nearest = newSeq[int](N)
+  let pNearest = cast[ptr UncheckedArray[int]](addr nearest[0])
+  let bestDist = empty([N])
+  let pd = bestDist.basePtr
   for it in 0..<iters:
     result.nIter = it + 1
     sqRowNorms(result.centers, cNorm)
-    sqRowNorms(X, xNorm)
     for cc in 0..<k:
       for j in 0..<D: cT.basePtr[j * k + cc] = pc[cc * D + j]
     matmul(xc, X, cT)
     let pxc = xc.basePtr
-    let pd = dists.basePtr
-    let pxn = xNorm.basePtr
     let pcn = cNorm.basePtr
-    parallelForChunks(N, proc(t0, t1: int) {.gcsafe.} =
+    # Fuse distance generation and the stable first-minimum selection.
+    parallelForWork(N, float64(N)*float64(k), proc(t0,t1: int) {.gcsafe.} =
       for i in t0..<t1:
-        for cc in 0..<k:
-          pd[i * k + cc] = pxn[i] + pcn[cc] - 2.0'f32 * pxc[i * k + cc])
-    let pdp = dists.basePtr
+        var best = 0
+        var bv = pn[i] + pcn[0] - 2.0'f32 * pxc[i*k]
+        for cc in 1..<k:
+          let d = pn[i] + pcn[cc] - 2.0'f32 * pxc[i*k+cc]
+          if d < bv: bv = d; best = cc
+        pNearest[i] = best
+        pd[i] = bv)
     var changed = false
     var inertia: float64 = 0
     for i in 0..<N:
-      var best = 0
-      var bv = pdp[i * k]
-      for cc in 1..<k:
-        if pdp[i * k + cc] < bv: bv = pdp[i * k + cc]; best = cc
+      let best = pNearest[i]
       if assign[i] != best: changed = true
       assign[i] = best
-      inertia += float64(bv)
+      inertia += float64(pd[i])
     result.inertia = Scalar(inertia)
     if not changed: break
     var counts = newSeq[int](k)
     for cc in 0..<k*D: pc[cc] = 0.0'f32
-    for i in 0..<N:
-      let a = assign[i]
-      inc counts[a]
-      let pxi = offsetPtr(X.basePtr, i * D)
-      axpyPS(offsetPtr(pc, a * D), pxi, 1.0'f32, D)
+    let px = X.basePtr
+    if k > 1 and float64(N)*float64(D) >= 65536.0 and parallelCapacity() > 1:
+      for a in assign: inc counts[a]
+      var offsets = newSeq[int](k+1)
+      for cc in 0..<k: offsets[cc+1] = offsets[cc]+counts[cc]
+      var cursor = newSeq[int](k)
+      for cc in 0..<k: cursor[cc] = offsets[cc]
+      var rows = newSeq[int](N)
+      for i,a in assign:
+        rows[cursor[a]] = i
+        inc cursor[a]
+      let pOffsets = cast[ptr UncheckedArray[int]](addr offsets[0])
+      let pRows = cast[ptr UncheckedArray[int]](addr rows[0])
+      parallelForWork(k, float64(N)*float64(D), proc(t0,t1: int) {.gcsafe.} =
+        for cc in t0..<t1:
+          for ri in pOffsets[cc]..<pOffsets[cc+1]:
+            axpyPS(offsetPtr(pc,cc*D),offsetPtr(px,pRows[ri]*D),1.0'f32,D))
+    else:
+      for i in 0..<N:
+        let a = assign[i]
+        inc counts[a]
+        axpyPS(offsetPtr(pc,a*D),offsetPtr(px,i*D),1.0'f32,D)
     for cc in 0..<k:
       if counts[cc] > 0:
         let inv = 1.0'f32 / Scalar(counts[cc])

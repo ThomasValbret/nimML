@@ -558,3 +558,87 @@ variance (AVX-512 batch prefill range 0.82–1.02x). The generation
 benchmark backend selection and optional token receipt are additive;
 default CSV and behavior are unchanged. ARM64 and real pretrained
 weights require separate qualification on accessible hardware/data.
+
+## General-purpose machine learning: classical models, CNN and optimizers (lot 10)
+
+NimML is a general machine-learning library, not an LLM-only runtime.
+This campaign covers independent query processing, learning with
+k-means++, convolutional forward/backward and stateful gradient updates.
+No application API or thread-budget default changes. The implementation
+retains the original stable first-minimum and vote tie-break, ordered
+centroid and bias accumulations, random draws, and alias-sensitive
+optimizer order. Work below the scheduler threshold remains serial.
+Optimizer state shape/contiguity and completeness are checked before
+mutating weights or the timestep; malformed state now raises ValueError.
+
+- K-means: reuse fixed row norms, cache the scalar initialization center
+  norm, fuse Lloyd assignment with the distance computation, and reduce
+  each disjoint cluster in original input order (stable row buckets).
+  The GEMM shapes during k-means++ are unchanged intentionally.
+- KNN: transform GEMM cross-products into distances in place, use a
+  bounded max-heap for small k (k <= Ntrain/4), with a stable full-sort
+  fallback for large k or NaNs. Classification ties choose the smaller
+  class; regression uses the original sorted summation order.
+- Reference convolution: parallelize independent im2col rows, col2im
+  images or disjoint channel planes, layout conversions and output
+  gradient channel tiles; remove the redundant NHWC copy. No shared
+  scatter-add destination between workers. Shared weight/bias gradient
+  storage falls back to one ordered tile. Direct/fused/Winograd
+  convolution algorithms unchanged.
+- Stateful optimizers (SGD momentum, RMSProp, Adam/AdamW): fuse clipping,
+  moment updates and zeroing within independent worker ranges for large
+  tensors (>=65536 elements). The serial/small and alias-sensitive paths
+  retain whole-tensor ordering. Plain SGD retains its original algorithm.
+
+### Reproducible local measurement
+
+```sh
+nim c --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_general_training tools/bench_general_training.nim
+# Copy the identical benchmark source into the baseline checkout.
+taskset -c 0-3 ./build/bench_general_training 7 1
+taskset -c 0-3 ./build/bench_general_training 7 4
+```
+
+[Raw samples, allocations and checksum receipts](benchmarks/general_training_cpu_20261219_x86.csv).
+Base `d2f8dff30838d2c27d8fdd6f98f7ffd226d25569` (merged #94);
+AMD EPYC 9V74, runtime auto ISA, affinity CPUs 0–3; ABBA per
+thread budget, 7 measured trials per run after two warm-ups. Median
+of 14 raw samples per revision and case. The k=1/no-iteration and
+shared-gradient-storage guards were added after timing; neither affects
+these measured workloads. Time includes the benchmark's
+result checksum (full tensor for the classical model and layout helpers,
+sampled scalar for optimizer or training loss). Checksums agree for all
+54 case/budget combinations in both rounds. Checksums are not a proof
+of complete training equivalence: independent correctness tests compare
+all outputs/gradients/moments for the selected cases, including exact
+ties, NaN fallback, empty centers, state aliases and malformed states.
+
+| Workload | 1 thread base → candidate (ms) | 4 threads base → candidate (ms) | 4-thread speedup |
+|---|---:|---:|---:|
+| KMeans N4096 D32 k16, 5 Lloyd iters max | 19.055 → 8.816 | 13.949 → 5.462 | 2.55x |
+| KMeans N4096 D64 k32, 5 Lloyd iters max | 114.922 → 34.109 | 101.076 → 14.645 | 6.90x |
+| KNN N8192 Q128 k3 D32 | 122.839 → 4.849 | 120.288 → 2.659 | 45.24x |
+| KNN N8192 Q128 k16 D32 | 120.238 → 5.385 | 118.507 → 2.428 | 48.81x |
+| KNN N1024 Q64 k512 D32 (full-sort fallback) | 5.836 → 5.437 | 5.816 → 1.636 | 3.55x |
+| CNN train N1 C32 48x48 (32 output channels) | 8.847 → 8.112 | 7.916 → 5.812 | 1.36x |
+| CNN train N8 C16 28x28 | 13.067 → 11.804 | 11.555 → 7.468 | 1.55x |
+| Adam clip + zero 262144 params | 0.194 → 0.206 | 0.283 → 0.136 | 2.09x |
+| RMSProp clip + zero 262144 params | 0.114 → 0.115 | 0.267 → 0.101 | 2.65x |
+| Momentum SGD clip + zero 262144 params | 0.075 → 0.078 | 0.256 → 0.094 | 2.71x |
+| Adam clip + zero 2097152 params | 1.659 → 1.805 | 1.090 → 0.825 | 1.32x |
+| MLP train batch64 512/1024/1024/32 | 20.602 → 21.544 | 12.114 → 11.858 | 1.02x |
+
+For small jobs the avoided pool dispatch is a major part of the
+classical-model gains; the bounded heap also improves one-thread KNN
+by 22–25x for the two small-k large-train cases. KMeans buffers went
+from 100 to 69 allocations per run for N4096 D64 k32, KNN from 6 to 5,
+and CNN training from 14 to 13. Allocations are actual NimML tensor
+buffer counts, not process RSS or sequence allocation counts.
+The large optimizer cases on **one thread** measured about 4–8% slower
+despite retaining the unfused algorithm, and the large MLP case about
+5% slower; four-thread optimizer gains were 1.32–2.71x, while MLP
+throughput was essentially flat. Do not extrapolate these timings to
+all hardware, real datasets, ARM64 or every model shape; no absolute
+non-regression guarantee or timing-based CI gate. The multi-core
+optimization is retained for its net benefit; the single-core
+observations are explicitly recorded for follow-up profiling.

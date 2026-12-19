@@ -1,5 +1,5 @@
 ## KNN : distances par GEMM (identité quadratique), top-k par tri partiel.
-import std/[algorithm, math]
+import std/algorithm
 import ../core/[alloc, tensor]
 import ../ops/[gemm, linalg]
 import ../parallel/pool
@@ -22,56 +22,87 @@ proc knnDistances*(m: KNN, Xq: Tensor): Tensor =
   let D = m.X.shape[1]
   var xT = empty([D, Nt])
   transpose2D(xT, m.X)
-  var cross = zeros([Nq, Nt])
-  matmul(cross, Xq, xT)
+  result = zeros([Nq, Nt])
+  matmul(result, Xq, xT)
   var qN = zeros([Nq])
   var tN = zeros([Nt])
   sqRowNorms(Xq, qN)
   sqRowNorms(m.X, tN)
-  result = zeros([Nq, Nt])
-  let pc = cross.basePtr
   let pr = result.basePtr
   let pq = qN.basePtr
   let pt = tN.basePtr
-  parallelForChunks(Nq, proc(t0, t1: int) {.gcsafe.} =
+  parallelForWork(Nq, float64(Nq)*float64(Nt), proc(t0, t1: int) {.gcsafe.} =
     for i in t0..<t1:
       for j in 0..<Nt:
-        pr[i * Nt + j] = pq[i] + pt[j] - 2.0'f32 * pc[i * Nt + j])
+        pr[i * Nt + j] = pq[i] + pt[j] - 2.0'f32 * pr[i * Nt + j])
+
+proc nearestOrder(row: ptr UncheckedArray[Scalar]; nt,k: int;
+                  order: var seq[int]) =
+  # Preserve the historical stable full-sort ordering for large k and
+  # unordered (NaN) distances. The heap compares (distance, original index).
+  var useHeap = k <= nt div 4
+  if useHeap:
+    for j in 0..<nt:
+      if row[j] != row[j]: useHeap = false; break
+  if not useHeap:
+    order.setLen(nt)
+    for j in 0..<nt: order[j] = j
+    order.sort(proc(a,b: int): int = cmp(row[a],row[b]))
+    return
+  template worse(a,b: int): bool =
+    row[a] > row[b] or (row[a] == row[b] and a > b)
+  order.setLen(k)
+  for j in 0..<k:
+    order[j] = j
+    var child = j
+    while child > 0:
+      let parent = (child-1) div 2
+      if not worse(order[child],order[parent]): break
+      swap(order[child],order[parent])
+      child = parent
+  for j in k..<nt:
+    if worse(order[0],j):
+      order[0] = j
+      var pos = 0
+      while pos < k div 2:
+        var child = pos*2+1
+        if child+1 < k and worse(order[child+1],order[child]): inc child
+        if not worse(order[child],order[pos]): break
+        swap(order[child],order[pos])
+        pos = child
+  order.sort(proc(a,b: int): int =
+    let c = cmp(row[a],row[b])
+    if c == 0: cmp(a,b) else: c)
 
 proc knnPredict*(m: KNN, Xq: Tensor, classify = true): Tensor =
   let Nq = Xq.shape[0]
   let Nt = m.X.shape[0]
+  let k = m.k
   let dists = knnDistances(m, Xq)
   let pd = dists.basePtr
+  let py = m.y.basePtr
   let strideY = m.y.numel div Nt
-  if classify:
-    result = zeros([Nq, 1])
-    let pr = result.basePtr
-    for i in 0..<Nq:
-      var order = newSeq[int](Nt)
-      for j in 0..<Nt: order[j] = j
-      sort(order, proc(a, b: int): int =
-        cmp(pd[i * Nt + a], pd[i * Nt + b]))
-      var labs: seq[int] = @[]
-      for kk in 0..<m.k: labs.add(int(m.y.basePtr[order[kk] * strideY]))
-      labs.sort()
-      var bestC = 0
-      var bestCnt = -1
-      var idx = 0
-      while idx < labs.len:
-        var j = idx
-        while j < labs.len and labs[j] == labs[idx]: inc j
-        if j - idx > bestCnt: bestCnt = j - idx; bestC = labs[idx]
-        idx = j
-      pr[i] = Scalar(bestC)
-  else:
-    result = zeros([Nq, 1])
-    let pr = result.basePtr
-    for i in 0..<Nq:
-      var order = newSeq[int](Nt)
-      for j in 0..<Nt: order[j] = j
-      sort(order, proc(a, b: int): int =
-        cmp(pd[i * Nt + a], pd[i * Nt + b]))
-      var s: Scalar = 0
-      for kk in 0..<m.k: s += m.y.basePtr[order[kk] * strideY]
-      pr[i] = s / Scalar(m.k)
+  result = empty([Nq,1])
+  let pr = result.basePtr
+  parallelForWork(Nq, float64(Nq)*float64(Nt)*4.0, proc(t0,t1: int) {.gcsafe.} =
+    var order: seq[int]
+    var labs: seq[int]
+    for i in t0..<t1:
+      nearestOrder(offsetPtr(pd,i*Nt),Nt,k,order)
+      if classify:
+        labs.setLen(k)
+        for kk in 0..<k: labs[kk] = int(py[order[kk]*strideY])
+        labs.sort()
+        var bestC = 0
+        var bestCnt = -1
+        var idx = 0
+        while idx < labs.len:
+          var j = idx
+          while j < labs.len and labs[j] == labs[idx]: inc j
+          if j-idx > bestCnt: bestCnt = j-idx; bestC = labs[idx]
+          idx = j
+        pr[i] = Scalar(bestC)
+      else:
+        var s: Scalar = 0
+        for kk in 0..<k: s += py[order[kk]*strideY]
+        pr[i] = s / Scalar(k))

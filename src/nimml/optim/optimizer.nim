@@ -86,7 +86,24 @@ proc warmState*(o: Optimizer, params: openArray[Tensor]) =
         o.stateM[k] = zeros(p.shape)
         o.stateV[k] = zeros(p.shape)
 
-proc momentStep(o: Optimizer; p,g,m,v: Tensor; bc1,bc2: Scalar) =
+proc validateStep(o: Optimizer; params,grads: openArray[Tensor]) =
+  for k,p in params:
+    let g = grads[k]
+    if p == nil or g == nil: continue
+    if p.shape != g.shape or not p.isContiguous or not g.isContiguous:
+      raise newException(ValueError, "step: param/grad incompatibles")
+    let needsM = o.kind in {oAdam,oAdamW} or
+                 (o.kind == oSGD and o.momentum != 0.0'f32)
+    let needsV = o.kind in {oAdam,oAdamW,oRMSProp}
+    if o.kind in {oAdam,oAdamW} and o.stateM.hasKey(k) != o.stateV.hasKey(k):
+      raise newException(ValueError, "step: état Adam incomplet")
+    for state in [if needsM and o.stateM.hasKey(k): o.stateM[k] else: p,
+                  if needsV and o.stateV.hasKey(k): o.stateV[k] else: p]:
+      if state == nil or state.shape != p.shape or not state.isContiguous:
+        raise newException(ValueError, "step: état incompatible; resetState requis")
+
+proc momentStep(o: Optimizer; p,g,m,v: Tensor; bc1,bc2: Scalar;
+                scale = 1.0'f32; zeroAfter = false) =
   ## Keep parameter order (including legacy shared/tied weights). Only split
   ## one tensor's independent elementwise state updates into aligned ranges.
   let n = p.numel
@@ -108,6 +125,11 @@ proc momentStep(o: Optimizer; p,g,m,v: Tensor; bc1,bc2: Scalar) =
                          sameBuffer(p,state) or sameBuffer(g,state)):
       independent = false
   if sameBuffer(m,v): independent = false
+  # Serial/bounded and alias-sensitive calls retain whole-tensor ordering.
+  # Fusion pays off when distributing large independent ranges across cores.
+  let fuse = independent and (scale != 1.0'f32 or zeroAfter) and
+             n >= 65536 and parallelCapacity() > 1
+  if not fuse and scale != 1.0'f32: scalePS(pg,pg,scale,n)
   const grain = 16384
   let tiles = if independent: (n-1) div grain + 1 else: 1
   let chunkSize = if independent: grain else: n
@@ -117,6 +139,7 @@ proc momentStep(o: Optimizer; p,g,m,v: Tensor; bc1,bc2: Scalar) =
     if count <= 0: return
     let p0 = offsetPtr(pp,first)
     let g0 = offsetPtr(pg,first)
+    if fuse and scale != 1.0'f32: scalePS(g0,g0,scale,count)
     case kind
     of oSGD:
       sgdMomPS(p0,g0,offsetPtr(pm,first),count,lr,momentum,wd)
@@ -125,10 +148,13 @@ proc momentStep(o: Optimizer; p,g,m,v: Tensor; bc1,bc2: Scalar) =
     of oAdam,oAdamW:
       adamPS(p0,g0,offsetPtr(pm,first),offsetPtr(pv,first),count,
              lr,b1,b2,eps,bc1,bc2,wd,kind == oAdamW)
+    if fuse and zeroAfter: zeroMem(g0,count*sizeof(Scalar))
   )
+  if not fuse and zeroAfter: g.fill(0.0)
 
 proc step*(o: Optimizer, params, grads: openArray[Tensor]) =
   doAssert params.len == grads.len, "step: params/grads de tailles différentes"
+  validateStep(o,params,grads)
   inc o.t
   let bc1 = Scalar(1.0 - pow(float64(o.beta1), float64(o.t)))
   let bc2 = Scalar(1.0 - pow(float64(o.beta2), float64(o.t)))
@@ -137,8 +163,6 @@ proc step*(o: Optimizer, params, grads: openArray[Tensor]) =
     let p = params[k]
     let g = grads[k]
     if p == nil or g == nil: continue
-    if p.shape != g.shape or not p.isContiguous or not g.isContiguous:
-      raise newException(ValueError, "step: param/grad de tailles différentes")
     let n = p.numel
     if n == 0: continue
     let key = k ## clé stable = index dans la liste plate
@@ -187,6 +211,7 @@ proc fusedStep*(o: Optimizer, params, grads: openArray[Tensor],
   ## Clip (si demandé) + Adam/SGD + zéro des gradients en une passe sur chaque tenseur.
   ## Le calcul de la norme globale (clip) reste une passe préalable O(params).
   doAssert params.len == grads.len, "fusedStep: params/grads de tailles différentes"
+  validateStep(o,params,grads)
   var scale = 1.0'f32
   if clipMax > 0.0'f32:
     let nrm = gradNorm(params, grads)
@@ -201,32 +226,28 @@ proc fusedStep*(o: Optimizer, params, grads: openArray[Tensor],
     let p = params[k]
     let g = grads[k]
     if p == nil or g == nil: continue
-    if p.shape != g.shape or not p.isContiguous or not g.isContiguous:
-      raise newException(ValueError, "fusedStep: param/grad de tailles différentes")
     let n = p.numel
     if n == 0: continue
-    if scale != 1.0'f32:
-      scalePS(g.basePtr, g.basePtr, scale, n)
     let key = k
     case o.kind
     of oSGD:
       if o.momentum == 0.0'f32:
+        if scale != 1.0'f32: scalePS(g.basePtr,g.basePtr,scale,n)
         if o.wd != 0.0'f32:
           scaleInPlace(p, Scalar(1.0 - float64(o.lr) * float64(o.wd)))
         axpy(p, g, -o.lr)
+        if zeroAfter: g.fill(0.0)
       else:
         if not o.stateM.hasKey(key): o.stateM[key] = zeros(p.shape)
-        momentStep(o,p,g,o.stateM[key],nil,bc1,bc2)
+        momentStep(o,p,g,o.stateM[key],nil,bc1,bc2,scale,zeroAfter)
     of oRMSProp:
       if not o.stateV.hasKey(key): o.stateV[key] = zeros(p.shape)
-      momentStep(o,p,g,nil,o.stateV[key],bc1,bc2)
+      momentStep(o,p,g,nil,o.stateV[key],bc1,bc2,scale,zeroAfter)
     of oAdam, oAdamW:
       if not o.stateM.hasKey(key):
         o.stateM[key] = zeros(p.shape)
         o.stateV[key] = zeros(p.shape)
-      momentStep(o,p,g,o.stateM[key],o.stateV[key],bc1,bc2)
-    if zeroAfter:
-      g.fill(0.0)
+      momentStep(o,p,g,o.stateM[key],o.stateV[key],bc1,bc2,scale,zeroAfter)
 
 proc scaleGrads*(grads: openArray[Tensor], s: Scalar) =
   ## Multiplie tous les gradients (ex. 1/N pour micro-lots).
