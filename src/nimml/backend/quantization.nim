@@ -163,9 +163,14 @@ proc forwardCodePair(l: QuantLinearLayer; x0,x1,y0,y1,scales,bias: ptr Unchecked
 proc forwardInt8Range(xRow, yRow: ptr UncheckedArray[Scalar];
                       packed: ptr UncheckedArray[int8];
                       scales, bias: ptr UncheckedArray[Scalar];
-                      inF, first, last: int; useSimd: bool) =
+                      inF, first, last: int; useSimd, useAvx2Exact: bool) =
   ## Every output channel is independent; keep SIMD on each contiguous range.
   when defined(amd64) or defined(i386):
+    if useAvx2Exact:
+      nml_avx2_int8_exact_f32(offsetPtr(yRow,first),xRow,
+        offsetPtr(packed,first*inF),offsetPtr(scales,first),offsetPtr(bias,first),
+        inF.int64,(last-first).int64)
+      return
     if useSimd:
       nml_int8_gemv_f32(offsetPtr(yRow, first), xRow,
         offsetPtr(packed, first * inF), offsetPtr(scales, first),
@@ -187,8 +192,13 @@ proc forwardInt8Range(xRow, yRow: ptr UncheckedArray[Scalar];
 proc forwardInt8Pair(x0,x1,y0,y1: ptr UncheckedArray[Scalar];
                      packed: ptr UncheckedArray[int8];
                      scales,bias: ptr UncheckedArray[Scalar];
-                     inF,first,last: int; useSimd: bool) =
+                     inF,first,last: int; useSimd, useAvx2Exact: bool) =
   when defined(amd64) or defined(i386):
+    if useAvx2Exact:
+      nml_avx2_int8_exact_pair_f32(offsetPtr(y0,first),offsetPtr(y1,first),x0,x1,
+        offsetPtr(packed,first*inF),offsetPtr(scales,first),offsetPtr(bias,first),
+        inF.int64,(last-first).int64)
+      return
     if useSimd:
       nml_int8_pair_f32(offsetPtr(y0,first),offsetPtr(y1,first),x0,x1,
         offsetPtr(packed,first*inF),offsetPtr(scales,first),offsetPtr(bias,first),
@@ -233,6 +243,9 @@ method forward*(l: QuantLinearLayer, x: Tensor): Tensor =
   let isa = activeIsa()
   let useSimd = (isa == isaAvx512Fma and hardwareAvx512Fma()) or
                 (isa == isaNeon and hardwareNeon())
+  # Avoid the tiled AVX2 setup cost on small projections.
+  let useAvx2Exact = hasPacked and isa == isaAvx2Fma and inF >= 128 and
+    outF >= 128 and inF*outF >= 65536 and hardwareAvx2Fma()
   let tiles = (outF - 1) div channelsPerTask + 1
   # Pair only when there is enough projection work and enough tiles remain
   # to occupy the current pool. Singletons and tiny/skinny matrices keep
@@ -242,6 +255,30 @@ method forward*(l: QuantLinearLayer, x: Tensor): Tensor =
   let paired = rows >= 2 and inF >= 64 and outF >= 64 and
     pairRows*tiles >= parallelCapacity() and
     (not (hasPacked and useSimd) or (inF >= 256 and outF >= 256))
+  # Four live activation rows must fit in L1 with room for weights/output.
+  # Measured mono-thread gain for medium-width projections; retain established
+  # pair kernel for wider inputs and multi-thread contexts (mixed benchmarks).
+  when defined(amd64) or defined(i386):
+    if paired and hasPacked and useSimd and isa == isaAvx512Fma and rows >= 4 and
+        inF >= 768 and inF <= 1024 and outF >= 768 and parallelCapacity() == 1:
+      for r in countup(0,rows-1,4):
+        let count = min(4,rows-r)
+        if count == 4:
+          nml_int8_quad_f32(offsetPtr(py,r*outF),offsetPtr(py,(r+1)*outF),
+            offsetPtr(py,(r+2)*outF),offsetPtr(py,(r+3)*outF),
+            offsetPtr(px,r*inF),offsetPtr(px,(r+1)*inF),
+            offsetPtr(px,(r+2)*inF),offsetPtr(px,(r+3)*inF),
+            pw,ps,pb,inF.int64,outF.int64)
+        else:
+          if count >= 2:
+            forwardInt8Pair(offsetPtr(px,r*inF),offsetPtr(px,(r+1)*inF),
+              offsetPtr(py,r*outF),offsetPtr(py,(r+1)*outF),pw,ps,pb,
+              inF,0,outF,true,false)
+          if count mod 2 != 0:
+            let tail = r+count-1
+            forwardInt8Range(offsetPtr(px,tail*inF),offsetPtr(py,tail*outF),
+              pw,ps,pb,inF,0,outF,true,false)
+      return
   let rowTasks = if paired: pairRows else: rows
   parallelForWork(rowTasks * tiles, float64(rows)*float64(inF)*float64(outF),
     proc(t0, t1: int) {.gcsafe.} =
@@ -254,12 +291,12 @@ method forward*(l: QuantLinearLayer, x: Tensor): Tensor =
         if paired and r+1 < rows:
           let x1 = offsetPtr(px,(r+1)*inF)
           let y1 = offsetPtr(py,(r+1)*outF)
-          if hasPacked: forwardInt8Pair(xRow,x1,yRow,y1,pw,ps,pb,inF,first,last,useSimd)
+          if hasPacked: forwardInt8Pair(xRow,x1,yRow,y1,pw,ps,pb,inF,first,last,useSimd,useAvx2Exact)
           else: forwardCodePair(l,xRow,x1,yRow,y1,ps,pb,first,last)
         elif hasPacked:
-          forwardInt8Range(xRow, yRow, pw, ps, pb, inF, first, last, useSimd)
+          forwardInt8Range(xRow,yRow,pw,ps,pb,inF,first,last,useSimd,useAvx2Exact)
         else:
-          forwardCodeRange(l, xRow, yRow, ps, pb, first, last)
+          forwardCodeRange(l,xRow,yRow,ps,pb,first,last)
   )
 
 method backward*(l: QuantLinearLayer, gy: Tensor): Tensor =

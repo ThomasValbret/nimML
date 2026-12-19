@@ -82,8 +82,11 @@ proc main() =
   var onlyCache = "all"
   var workload = "all"
   var serialOnly = false
+  var includeTokens = false
+  var backend = backendAuto
   for arg in commandLineParams():
     if arg == "--serial-only": serialOnly = true; continue
+    if arg == "--include-tokens": includeTokens = true; continue
     let parts = arg.split('=')
     if parts.len != 2: raise newException(ValueError,"invalid argument: " & arg)
     case parts[0]
@@ -96,6 +99,14 @@ proc main() =
     of "--max-batch": maxBatch = parseInt(parts[1])
     of "--microbatch": microbatch = parseInt(parts[1])
     of "--bits": onlyBits = parseInt(parts[1])
+    of "--backend":
+      case parts[1]
+      of "auto": backend = backendAuto
+      of "scalar": backend = backendScalar
+      of "avx2": backend = backendAvx2
+      of "avx512": backend = backendAvx512
+      of "neon": backend = backendNeon
+      else: raise newException(ValueError,"invalid backend")
     of "--cache": onlyCache = parts[1]
     of "--workload": workload = parts[1]
     else: raise newException(ValueError,"unknown argument: " & arg)
@@ -104,9 +115,9 @@ proc main() =
     maxBatch > 0 and microbatch > 0 and onlyBits in [0,32,8,4] and
     onlyCache in ["all","contiguous","paged"] and workload in ["all","uniform","ragged"]
   when not declared(newGenerationSessions): serialOnly = true
-  stderr.writeLine(&"nim={NimVersion} arch={hostCPU} isa={cpuIsaName(resolveBackend(backendAuto))} cap={cap} width={width} vocab={vocab} prefix={prompt} decode={decode} reps={reps} microbatch={microbatch}")
-  let ctx = newExecutionContext(threads=cap,backend=backendAuto,deterministic=true)
-  echo "bits,cache,workload,batch,threads,mode,prefill_median_ms,decode_median_ms,prefill_tok_s,decode_tok_s,kv_bytes,prefill_samples_ms,decode_samples_ms"
+  stderr.writeLine(&"nim={NimVersion} arch={hostCPU} isa={cpuIsaName(resolveBackend(backend))} cap={cap} width={width} vocab={vocab} prefix={prompt} decode={decode} reps={reps} microbatch={microbatch}")
+  let ctx = newExecutionContext(threads=cap,backend=backend,deterministic=true)
+  echo "bits,cache,workload,batch,threads,mode,prefill_median_ms,decode_median_ms,prefill_tok_s,decode_tok_s,kv_bytes,prefill_samples_ms,decode_samples_ms" & (if includeTokens: ",generated_tokens" else: "")
   withContext(ctx):
     for bits in [32,8,4]:
       if onlyBits != 0 and bits != onlyBits: continue
@@ -149,7 +160,15 @@ proc main() =
               let prep = float64(prefillTokens)*1000/p
               let rate = float64(bsz*decode)*1000/d
               let ps = raw(pre[mode]); let ds = raw(dec[mode])
-              echo &"{bits},{cache},{shape},{bsz},{cap},{name},{p:.6f},{d:.6f},{prep:.3f},{rate:.3f},{expected.kvBytes},{ps},{ds}"
+              var tokenReceipt = ""
+              if includeTokens:
+                var sequences: seq[string]
+                for i,output in expected.outputs:
+                  var generated: seq[string]
+                  for j in rows[i].len..<output.len: generated.add($output[j])
+                  sequences.add(generated.join(";"))
+                tokenReceipt = "," & sequences.join("|")
+              echo &"{bits},{cache},{shape},{bsz},{cap},{name},{p:.6f},{d:.6f},{prep:.3f},{rate:.3f},{expected.kvBytes},{ps},{ds}" & tokenReceipt
             flushFile(stdout)
   shutdown(ctx)
 

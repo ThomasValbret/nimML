@@ -468,3 +468,93 @@ prefill 0.87–1.35x and decode 0.89–1.07x, while serial baselines also
 varied. This is consistent with the mixed packed SIMD isolated data;
 do not generalize to real weights or ARM64. The scheduler's chunk
 option was off throughout this comparison.
+
+## INT8 output tiling and cache-aware AVX-512 four-row kernel (lot 9)
+
+Base `bf293d7cd5de2658eca52e1c93717c390dfdde6a` (merged lot 8).
+Nim 2.4.0, GCC 14.2, release, AMD EPYC 9V74, CPUs 0 or 0–3.
+`backendAvx2` deliberately selects AVX2/FMA on the same host; this is
+an ISA-controlled comparison, **not** measurement of a different,
+AVX2-only physical CPU. Auto selects AVX-512/FMA. Neither ARM64 timing
+nor real pretrained-weight timing was available in this environment.
+
+### Direct packed projections
+
+Run the exact same source on the preceding revision and the candidate:
+
+```sh
+nimble benchQuantInt8Tiled
+taskset -c 0 ./build/bench_quant_int8_tiled 3 1
+taskset -c 0-3 ./build/bench_quant_int8_tiled 3 4
+taskset -c 0-3 ./build/bench_quant_int8_tiled 7 4 backendAuto
+```
+
+[Raw samples (pilot, qualified, auto recheck)](benchmarks/int8_tiled_20261219_x86.csv).
+Packed-only deterministic matrices, scales and bias, no weight construction
+in the timed interval: 65x97, 128x512, 256x256, 768x128, 768x768,
+768x3072, 3072x768, 1024x4096, 768x32000 (FFN/attention/head-scale
+shapes, not real checkpoint weights). Rows 1/2/4/8/17/64, except
+the vocabulary-scale head stops at 8. Two ABBA rounds of three
+samples (7 in the auto recheck); the pilot omitted 128x512 and
+768x128 and used a broader dispatch. Each case checks every output
+against its singleton reference. Ratios: median of six base samples
+divided by median of six candidate samples, then median/range across
+cases belonging to each dispatch path.
+
+| Effective kernel | Threads | Cases | Median speedup | Range |
+|---|---:|---:|---:|---:|
+| AVX2 tiled | 1 | 46 | 3.32x | 2.09–3.66x |
+| AVX2 tiled | 4 | 46 | 3.03x | 1.10–5.32x |
+| AVX2 small fallback | 1 | 6 | 1.02x | 1.01–1.07x |
+| AVX2 small fallback | 4 | 6 | 1.00x | 0.90–1.06x |
+| AVX-512 quad (eligible mono cases) | 1 | 14 | 1.12x | 1.06–1.30x |
+| AVX-512 remaining mono cases, unchanged kernel | 1 | 38 | 1.00x | 0.95–1.29x |
+| AVX-512 multi-thread, unchanged kernel | 4 | 52 | 0.96x | 0.54–1.59x |
+| AVX-512 multi-thread recheck, unchanged kernel | 4 | 52 | 0.99x | 0.62–1.69x |
+
+The small AVX2 pilot was slower (e.g. 65x97 singleton ~0.57x in
+mono), so the final selector requires both dimensions >=128 and
+>=65536 elements. The broad AVX-512 quad pilot on 3072x768, rows >=4,
+was ~0.71–0.74x on one core; four activation rows alone occupy 48 KiB.
+The final quad selector is only 768..1024 input width, >=768 output,
+effective budget one and at least four rows. Eligible cases all
+improved in the qualified mono campaign. The previous AVX-512
+singleton and pair C function instruction bytes were identical in
+the GCC base/candidate builds (345 and 401 bytes respectively);
+the 4-thread range nevertheless shows substantial host/scheduling
+noise, and the extra independently repeated ABBA campaign moved
+its median from 0.96 to 0.99. No per-shape universal non-regression
+claim, absolute service SLA, or timed CI gate.
+
+### End-to-end generation
+
+```sh
+taskset -c 0-3 ./build/bench_generation_batching --backend=avx2 --bits=8 --cache=paged --width=768 --vocab=8192 --prompt=32 --decode=4 --threads=4 --reps=3 --max-batch=4 --include-tokens
+# Same command with --backend=auto on both revisions.
+```
+
+[Raw generation samples and exact generated token receipts](benchmarks/int8_tiled_generation_20261219_x86.csv).
+Synthetic 2-layer GQA RMS/SwiGLU fixed-seed model, width 768,
+vocab 8192, 32-token uniform and ragged prompts, 4 decode tokens,
+B=1/2/4, paged KV. Same source on each revision, two ABBA rounds
+with three trials each, each trial checks serial oracle parity.
+All 24 backend/workload/batch/mode cases had identical generated
+tokens and KV payload across revisions and rounds. Ratio of base /
+candidate medians across six samples, then median across six cases
+per mode.
+
+| Backend | Mode | Prefill | Decode |
+|---|---|---:|---:|
+| AVX2 | sequential sessions | 2.97x | 2.16x |
+| AVX2 | explicit batch | 3.01x | 2.28x |
+| AVX-512 auto | sequential sessions | 0.97x | 1.02x |
+| AVX-512 auto | explicit batch | 0.96x | 1.03x |
+
+AVX2 gains apply to the previously scalar **packed INT8** path,
+not to all training, model architectures or precisions. The AVX-512
+auto campaign ran with four threads and therefore does not use
+the new quad kernel; throughput near baseline with residual timing
+variance (AVX-512 batch prefill range 0.82–1.02x). The generation
+benchmark backend selection and optional token receipt are additive;
+default CSV and behavior are unchanged. ARM64 and real pretrained
+weights require separate qualification on accessible hardware/data.
