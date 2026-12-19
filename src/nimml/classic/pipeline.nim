@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -205,3 +205,26 @@ proc crossValidatePipeline*(spec:PipelineSpec;x,y:Tensor;k:int;score:ScoreFn;
       raise newException(ValueError,"group ID required for every row")
     folds=groupedFoldIndices(groups,k,r)
   crossValidatePipeline(spec,x,y,folds,score,seed xor 0xd1b54a32d192ed03'u64)
+
+proc linearSVMEstimator*(cost=1.0;maxEpochs=1000;tol=1e-4;biasScale=1.0):EstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitLinearSVM(x,y,cost,maxEpochs,tol,biasScale,rng)
+    result=proc(z:Tensor):Tensor=predictLinearSVM(model,z)
+
+proc kernelSVMEstimator*(cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;
+                         biasScale=1.0;maxKernelBytes=128*1024*1024):EstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitKernelSVM(x,y,cost,gamma,maxEpochs,tol,biasScale,maxKernelBytes,rng)
+    result=proc(z:Tensor):Tensor=predictKernelSVM(model,z)
+
+proc gradientBoostRegressorEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
+                                      learningRate=0.1;maxFeatures=0):EstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitGradientBoostRegressor(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng)
+    result=proc(z:Tensor):Tensor=predictGradientBoostRegressor(model,z)
+
+proc gradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
+                                       learningRate=0.1;maxFeatures=0):EstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitGradientBoostClassifier(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng)
+    result=proc(z:Tensor):Tensor=predictGradientBoostClassifier(model,z)

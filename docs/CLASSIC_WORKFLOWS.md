@@ -154,7 +154,8 @@ let z = csrMatmul(sparse, ones([1000, 3]))  # [4,3]
   to CSR. Gaussian NB remains a distinct existing estimator.
 - Keep sparse data sparse when calling the native CSR interface; the
   current pipeline takes dense input. No silent auto sparse conversion of
-  general estimators, nonlinear SVM or gradient boosting in this lot.
+  general estimators. SVM and gradient boosting are documented separately in
+  [supervised learning](SUPERVISED_ENSEMBLES.md).
 
 Run `nimble benchClassicWorkflows` for the CPU benchmark; see
 [method and limitations](CPU_PROFILING.md). The workflow test is registered
