@@ -6,6 +6,7 @@ import ../core/[alloc,tensor]
 import ../data/[class_labels,rng]
 import ../parallel/pool
 import ./tree
+import ./persist_codec
 
 type
   GradientBoostRegressor* = ref object
@@ -180,3 +181,46 @@ proc decisionGradientBoostClassifier*(m:GradientBoostClassifier;x:Tensor):Tensor
   classifierOutput(m,x,outLogits)
 proc predictGradientBoostProba*(m:GradientBoostClassifier;x:Tensor):Tensor =
   classifierOutput(m,x,outProbabilities)
+
+proc checkHistory(history:seq[float64];stages:int) =
+  codecCheck(history.len>0 and history.len-1==stages,"invalid boosting loss history")
+  for v in history: codecCheck(finiteNumber(v) and v>=0,"invalid boosting loss")
+proc checkTrees(trees:seq[DecisionTree];width,depth:int) =
+  for t in trees:
+    codecCheck(classicWidth(t)==width and t.maxDepth==depth and t.kind==tkRegress,
+      "invalid residual tree")
+proc classicWidth*(m:GradientBoostRegressor):int =
+  codecCheck(m!=nil and m.width>0 and m.depth in 0..MaxTreeDepth and
+    finiteNumber(m.initial) and finiteNumber(m.rate) and m.rate>0 and m.rate<=1,
+    "invalid boosted regressor")
+  checkHistory(m.history,m.trees.len)
+  checkTrees(m.trees,m.width,m.depth)
+  m.width
+proc classicWidth*(m:GradientBoostClassifier):int =
+  codecCheck(m!=nil and m.width>0 and m.depth in 0..MaxTreeDepth and
+    finiteNumber(m.rate) and m.rate>0 and m.rate<=1,"invalid boosted classifier")
+  checkIds(m.ids,2)
+  codecCheck(m.initial.len==m.ids.len and m.trees.len mod m.ids.len==0,"invalid multiclass boosting stages")
+  checkHistory(m.history,m.trees.len div m.ids.len)
+  checkTrees(m.trees,m.width,m.depth)
+  m.width
+proc putTrees(w:var ClassicWriter;trees:seq[DecisionTree]) =
+  w.putCount(trees.len)
+  for t in trees: w.encodeClassicPayload(t)
+proc getTrees(r:var ClassicReader):seq[DecisionTree] =
+  let n=r.getCount(38)
+  for i in 0..<n: result.add(r.decodeClassicPayload(DecisionTree))
+proc encodeClassicPayload*(w:var ClassicWriter;m:GradientBoostRegressor) =
+  w.putInt(classicWidth(m)); w.putInt(m.depth); w.putF64(m.rate); w.putF64(m.initial)
+  w.putSeq64(m.history); w.putTrees(m.trees)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[GradientBoostRegressor]):GradientBoostRegressor =
+  result=GradientBoostRegressor(width:r.getInt(),depth:r.getInt(),rate:r.getF64(),initial:r.getF64())
+  result.history=r.getSeq64(); result.trees=r.getTrees()
+  discard classicWidth(result)
+proc encodeClassicPayload*(w:var ClassicWriter;m:GradientBoostClassifier) =
+  w.putInt(classicWidth(m)); w.putInt(m.depth); w.putF64(m.rate); w.putIds(m.ids,2)
+  w.putSeq64(m.initial); w.putSeq64(m.history); w.putTrees(m.trees)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[GradientBoostClassifier]):GradientBoostClassifier =
+  result=GradientBoostClassifier(width:r.getInt(),depth:r.getInt(),rate:r.getF64(),ids:r.getIds(2))
+  result.initial=r.getSeq64(); result.history=r.getSeq64(); result.trees=r.getTrees()
+  discard classicWidth(result)

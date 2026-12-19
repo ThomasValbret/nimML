@@ -3,6 +3,7 @@ import std/[math, algorithm]
 import ../core/[alloc, tensor]
 import ../ops/[gemm, linalg]
 import ../parallel/pool
+import ./persist_codec
 
 type
   PcaSolver* = enum
@@ -125,3 +126,21 @@ proc pcaInverse*(p:PCA,Z:Tensor): Tensor =
   parallelForWork(N,float64(N)*float64(D),proc(t0,t1:int) {.gcsafe.} =
     for i in t0..<t1:
       for j in 0..<D: pr[i*D+j]=Scalar(float64(pr[i*D+j])+pm[j]))
+
+proc classicWidth*(p:PCA):int =
+  result=vectorWidth(p.mean)
+  let k=matrixWidth(p.components)
+  codecCheck(p.components.shape[0]==result and k<=result and p.explained.len==k and
+    finiteNumber(p.totalVar) and p.totalVar>=0,"invalid PCA model")
+  for v in p.explained: codecCheck(finiteNumber(v) and v>=0,"invalid PCA variance")
+  if p.preciseMean!=nil: checkedShape(p.preciseMean,[result])
+proc encodeClassicPayload*(w:var ClassicWriter;p:PCA) =
+  discard classicWidth(p)
+  w.putTensor(p.mean); w.putTensor(p.components); w.putSeq64(p.explained); w.putF64(p.totalVar)
+  w.putBool(p.preciseMean!=nil)
+  if p.preciseMean!=nil: w.putTensor(p.preciseMean)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[PCA]):PCA =
+  result.mean=r.getTensor(float32); result.components=r.getTensor(float32)
+  result.explained=r.getSeq64(); result.totalVar=r.getF64()
+  if r.getBool(): result.preciseMean=r.getTensor(float64)
+  discard classicWidth(result)

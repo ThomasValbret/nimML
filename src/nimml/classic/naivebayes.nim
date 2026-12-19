@@ -68,6 +68,11 @@ proc fitGaussianNB*(X, y: Tensor, smoothing = 1e-9'f32): GaussianNB =
       if pv[j] < smoothing: pv[j] = smoothing  # variance nulle → smoothing
 
 proc predictGaussianNB*(m: GaussianNB, X: Tensor): Tensor =
+  if X==nil or X.shape.len!=2 or m.mean==nil or m.varr==nil or m.classes.len<1 or
+     m.mean.shape!= @[m.classes.len,X.shape[1]] or m.varr.shape!=m.mean.shape or
+     m.logPrior.len!=m.classes.len:
+    raise newException(ValueError,"Gaussian NB feature mismatch")
+  let X=X.contiguous; let mean=m.mean.contiguous; let variance=m.varr.contiguous
   let N = X.shape[0]
   let D = X.shape[1]
   let C = m.classes.len
@@ -79,8 +84,8 @@ proc predictGaussianNB*(m: GaussianNB, X: Tensor): Tensor =
     var bestScore = -Inf
     for ci in 0..<C:
       var score = m.logPrior[ci]
-      let pm = offsetPtr(m.mean.basePtr, ci * D)
-      let pv = offsetPtr(m.varr.basePtr, ci * D)
+      let pm = offsetPtr(mean.basePtr, ci * D)
+      let pv = offsetPtr(variance.basePtr, ci * D)
       for j in 0..<D:
         let vj = max(pv[j], m.smoothing)
         let d = px[i * D + j] - pm[j]

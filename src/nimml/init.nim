@@ -17,7 +17,7 @@ import nimml/parallel/pool
 import nimml/runtime/[execution_context, cpu_profile]
 import nimml/nlp/[tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokenizer]
 import nimml/backend/[quantization, dispatch, os]
-import nimml/io/[safetensors, checkpoint, hf_map, gpt2, llama, compact_inference, onnx]
+import nimml/io/[safetensors, checkpoint, hf_map, gpt2, llama, compact_inference, onnx, classic_models]
 export alloc, dtype, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
        gemm, linalg, functional, nn_layers, losses, sparse,
        optimizer, schedulers, rng, dataset, dataloader, transform, validation,
@@ -25,4 +25,4 @@ export alloc, dtype, tensor, autograd, broadcast, token_ids, simd, elementwise, 
        rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit, classic_metrics,
        linear, kmeans, knn, naivebayes, tree, pca, multinomial_nb, svm, boosting, calibration, pipeline, pool, execution_context, cpu_profile,
        tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokenizer, quantization,
-       dispatch, os, safetensors, checkpoint, hf_map, gpt2, llama, compact_inference, onnx
+       dispatch, os, safetensors, checkpoint, hf_map, gpt2, llama, compact_inference, onnx, classic_models

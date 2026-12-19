@@ -787,3 +787,46 @@ across budgets within each model. These are small synthetic examples,
 not evidence of universally better boosting or calibration, nor ARM64
 hardware timings. No previous SVM/boosting implementation is being
 replaced; existing estimator paths remain unchanged.
+
+## Classic model persistence (lot 14, 2026-12-19)
+
+`nimble benchClassicPersistence` compiles the codec benchmark; run the
+binary with arguments `1 5` and `4 5` for explicit thread budgets and
+five measured samples following one warmup. AMD EPYC 9V45 x86, Nim
+2.4.0 O3, CPU affinity 0–3, auto backend/deterministic contexts. Same
+benchmark source compiled on the previous merge d36d6a3 with
+`-d:classicLegacyBench` (KNN only) and the candidate. Two process-order
+campaigns ABBA and BAAB, 20 measured samples per case/budget/revision
+after all local tests completed, no local concurrent compilation.
+[Raw CSV](benchmarks/classic_persistence_20261219_x86.csv).
+
+Synthetic 8192×32 train, 128×32 or one query, k=5. Legacy KNN prediction
+medians in ms (all base/candidate checksums identical):
+
+| Queries / budget | Base | Candidate | Relative time |
+|---|---:|---:|---:|
+| 1 / 1 | 1.618 | 1.678 | +3.7% |
+| 1 / 4 | 1.724 | 1.684 | -2.3% |
+| 128 / 1 | 4.608 | 4.617 | +0.2% |
+| 128 / 4 | 3.116 | 3.275 | +5.1% |
+
+Some timing instability was observed (e.g. first campaign candidate
+four-thread Q128 batches 4.540 and 3.049 ms); preserve the raw values
+rather than remove outliers. The added shape/stride/label checks are
+retained for correctness and memory safety; modest possible overhead
+is accepted for that benefit. No speedup claim or guarantee of zero
+timing regression.
+
+Codec medians at four-thread context (encoding/decoding themselves
+are serial; checksums/byte re-encoding measured outside timer):
+
+| Model | Exact artifact bytes | Encode ms | Decode ms | Prediction ms |
+|---|---:|---:|---:|---:|
+| Standardize + KNN 8192×32 (Q128) | 1,082,062 | 7.675 | 5.779 | 3.844 |
+| Forest 30 trees depth 5 (Q1024) | 13,423 | 0.108 | 0.084 | 0.339 |
+| RBF SVM 128×12 (Q512) | 9,451 | 0.062 | 0.045 | 0.391 |
+
+Across 1/4 budgets and all repetitions, each model's prediction
+checksum and re-encoded bytes matched the original in-memory model.
+This measures in-memory encoding including SHA-256, not disk fsync,
+network, peak RSS, full training cost, real datasets, or ARM64 hardware.

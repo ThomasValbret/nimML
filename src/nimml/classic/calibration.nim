@@ -4,6 +4,7 @@ import std/math
 import ../core/[alloc,tensor]
 import ../data/class_labels
 import ../parallel/pool
+import ./persist_codec
 
 type TemperatureCalibration* = object
   width:int
@@ -75,3 +76,16 @@ proc applyTemperatureScaling*(m:TemperatureCalibration;raw:Tensor):Tensor =
       var sum=0.0
       for k in 0..<c: sum+=exp(beta*(float64(p[i*c+k])-hi))
       for k in 0..<c: o[i*c+k]=Scalar(exp(beta*(float64(p[i*c+k])-hi))/sum))
+
+proc classicWidth*(m:TemperatureCalibration):int =
+  codecCheck(m.width>=2 and finiteNumber(m.temperature) and m.temperature>=1e-12 and
+    m.temperature<=1e12 and finiteNumber(m.beforeNll) and finiteNumber(m.afterNll) and
+    m.beforeNll>=0 and m.afterNll>=0 and m.afterNll<=m.beforeNll,"invalid temperature calibration")
+  m.width
+proc encodeClassicPayload*(w:var ClassicWriter;m:TemperatureCalibration) =
+  w.putInt(classicWidth(m)); w.putF64(m.temperature)
+  w.putF64(m.beforeNll); w.putF64(m.afterNll)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[TemperatureCalibration]):TemperatureCalibration =
+  result=TemperatureCalibration(width:r.getInt(),temperature:r.getF64(),
+    beforeNll:r.getF64(),afterNll:r.getF64())
+  discard classicWidth(result)

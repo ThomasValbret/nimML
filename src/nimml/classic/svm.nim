@@ -5,6 +5,7 @@ import ../core/[alloc,tensor]
 import ../ops/sparse
 import ../data/[class_labels,rng]
 import ../parallel/pool
+import ./persist_codec
 
 type
   SVMDiagnostics* = object
@@ -260,3 +261,48 @@ proc kernelScores(m:KernelSVM;raw:Tensor;predict:bool):Tensor =
 
 proc decisionKernelSVM*(m:KernelSVM;x:Tensor):Tensor = kernelScores(m,x,false)
 proc predictKernelSVM*(m:KernelSVM;x:Tensor):Tensor = kernelScores(m,x,true)
+
+proc checkDiagnostics(ds:openArray[SVMDiagnostics];n:int) =
+  codecCheck(ds.len==n,"invalid SVM diagnostic count")
+  for d in ds:
+    codecCheck(d.epochs>=1 and finiteNumber(d.maxViolation) and d.maxViolation>=0,"invalid SVM diagnostic")
+proc putDiagnostics(w:var ClassicWriter;ds:seq[SVMDiagnostics]) =
+  w.putCount(ds.len)
+  for d in ds:
+    w.putInt(d.epochs); w.putF64(d.maxViolation); w.putBool(d.converged)
+proc getDiagnostics(r:var ClassicReader):seq[SVMDiagnostics] =
+  let n=r.getCount(17)
+  result=newSeq[SVMDiagnostics](n)
+  for i in 0..<n:
+    result[i]=SVMDiagnostics(epochs:r.getInt(),maxViolation:r.getF64(),converged:r.getBool())
+proc classicWidth*(m:LinearSVM):int =
+  codecCheck(m!=nil and m.width>0,"invalid linear SVM")
+  checkIds(m.ids,2)
+  let n=modelCount(m.ids.len)
+  checkedShape(m.w,[n,m.width]); checkedShape(m.b,[n])
+  checkDiagnostics(m.diagnostics,n)
+  m.width
+proc encodeClassicPayload*(w:var ClassicWriter;m:LinearSVM) =
+  w.putInt(classicWidth(m)); w.putIds(m.ids,2)
+  w.putTensor(m.w); w.putTensor(m.b); w.putDiagnostics(m.diagnostics)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[LinearSVM]):LinearSVM =
+  result=LinearSVM(width:r.getInt(),ids:r.getIds(2))
+  result.w=r.getTensor(float64); result.b=r.getTensor(float64)
+  result.diagnostics=r.getDiagnostics()
+  discard classicWidth(result)
+proc classicWidth*(m:KernelSVM):int =
+  codecCheck(m!=nil and finiteNumber(m.gamma) and m.gamma>0 and
+    finiteNumber(m.bias2) and m.bias2>=0,"invalid kernel SVM")
+  checkIds(m.ids,2); result=matrixWidth(m.support,true)
+  let n=modelCount(m.ids.len)
+  checkedShape(m.coef,[n,m.support.shape[0]])
+  checkDiagnostics(m.diagnostics,n)
+proc encodeClassicPayload*(w:var ClassicWriter;m:KernelSVM) =
+  discard classicWidth(m)
+  w.putIds(m.ids,2); w.putF64(m.gamma); w.putF64(m.bias2)
+  w.putTensor(m.support); w.putTensor(m.coef); w.putDiagnostics(m.diagnostics)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[KernelSVM]):KernelSVM =
+  result=KernelSVM(ids:r.getIds(2),gamma:r.getF64(),bias2:r.getF64())
+  result.support=r.getTensor(float32); result.coef=r.getTensor(float64)
+  result.diagnostics=r.getDiagnostics()
+  discard classicWidth(result)

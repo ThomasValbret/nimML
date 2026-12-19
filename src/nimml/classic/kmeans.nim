@@ -141,10 +141,14 @@ proc fitKMeans*(X: Tensor, k: int, iters = 50, rng: Rng = nil): KMeans =
 
 proc predictKMeans*(m: KMeans, X: Tensor): seq[int] =
   ## Assignation au centre le plus proche (même astuce GEMM).
+  if X==nil or X.shape.len!=2 or m.centers==nil or m.k<1 or
+     m.centers.shape!= @[m.k,X.shape[1]]:
+    raise newException(ValueError,"KMeans feature mismatch")
+  let X=X.contiguous; let centers=m.centers.contiguous
   let N = X.shape[0]
   let D = X.shape[1]
   var cT = zeros([D, m.k])
-  let pc = m.centers.basePtr
+  let pc = centers.basePtr
   for cc in 0..<m.k:
     for j in 0..<D: cT.basePtr[j * m.k + cc] = pc[cc * D + j]
   var xc = zeros([N, m.k])
@@ -152,7 +156,7 @@ proc predictKMeans*(m: KMeans, X: Tensor): seq[int] =
   var xNorm = zeros([N])
   var cNorm = zeros([m.k])
   sqRowNorms(X, xNorm)
-  sqRowNorms(m.centers, cNorm)
+  sqRowNorms(centers, cNorm)
   let pxc = xc.basePtr
   let pxn = xNorm.basePtr
   let pcn = cNorm.basePtr

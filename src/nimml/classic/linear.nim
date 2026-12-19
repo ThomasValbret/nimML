@@ -206,6 +206,9 @@ proc fitLogisticRegression*(X, y: Tensor, epochs = 400, lr = 0.1'f32,
     result.losses.add(Scalar(lossSum/float64(N)))
 
 proc predictLogisticProba*(m: LogisticRegression, X: Tensor): Tensor =
+  if X==nil or X.shape.len!=2 or m.w==nil or m.w.shape!= @[X.shape[1],1]:
+    raise newException(ValueError,"logistic prediction: incompatible features")
+  let X=X.contiguous
   let N = X.shape[0]
   result = zeros([N, 1])
   matmul(result, X, m.w)

@@ -3,6 +3,7 @@ import std/algorithm
 import ../core/[alloc, tensor]
 import ../ops/[gemm, linalg]
 import ../parallel/pool
+import ../data/class_labels
 import ./kmeans
 
 type
@@ -17,17 +18,21 @@ proc fitKNN*(X, y: Tensor, k: int): KNN =
 
 proc knnDistances*(m: KNN, Xq: Tensor): Tensor =
   ## dist²[i, j] = ||Xq[i] - X[j]||²  — [Nq, Ntrain]
+  if m.X==nil or Xq==nil or m.X.shape.len!=2 or Xq.shape.len!=2 or
+     m.X.shape[0]<=0 or m.X.shape[1]!=Xq.shape[1]:
+    raise newException(ValueError,"KNN feature mismatch")
+  let Xq=Xq.contiguous; let train=m.X.contiguous
   let Nq = Xq.shape[0]
-  let Nt = m.X.shape[0]
-  let D = m.X.shape[1]
+  let Nt = train.shape[0]
+  let D = train.shape[1]
   var xT = empty([D, Nt])
-  transpose2D(xT, m.X)
+  transpose2D(xT, train)
   result = zeros([Nq, Nt])
   matmul(result, Xq, xT)
   var qN = zeros([Nq])
   var tN = zeros([Nt])
   sqRowNorms(Xq, qN)
-  sqRowNorms(m.X, tN)
+  sqRowNorms(train, tN)
   let pr = result.basePtr
   let pq = qN.basePtr
   let pt = tN.basePtr
@@ -75,13 +80,18 @@ proc nearestOrder(row: ptr UncheckedArray[Scalar]; nt,k: int;
     if c == 0: cmp(a,b) else: c)
 
 proc knnPredict*(m: KNN, Xq: Tensor, classify = true): Tensor =
+  if m.X==nil or m.y==nil or Xq==nil or m.X.shape.len!=2 or Xq.shape.len!=2 or
+     m.X.shape[0]<=0 or m.y.shape.len<1 or m.y.shape[0]!=m.X.shape[0] or
+     m.y.numel div m.X.shape[0]<1 or m.k<1 or m.k>m.X.shape[0]:
+    raise newException(ValueError,"invalid KNN model or query")
   let Nq = Xq.shape[0]
   let Nt = m.X.shape[0]
   let k = m.k
+  let target=m.y.contiguous
+  let py = target.basePtr
+  let strideY = target.numel div Nt
   let dists = knnDistances(m, Xq)
   let pd = dists.basePtr
-  let py = m.y.basePtr
-  let strideY = m.y.numel div Nt
   result = empty([Nq,1])
   let pr = result.basePtr
   parallelForWork(Nq, float64(Nq)*float64(Nt)*4.0, proc(t0,t1: int) {.gcsafe.} =
@@ -91,7 +101,7 @@ proc knnPredict*(m: KNN, Xq: Tensor, classify = true): Tensor =
       nearestOrder(offsetPtr(pd,i*Nt),Nt,k,order)
       if classify:
         labs.setLen(k)
-        for kk in 0..<k: labs[kk] = int(py[order[kk]*strideY])
+        for kk in 0..<k: labs[kk] = checkedClassId(float64(py[order[kk]*strideY]))
         labs.sort()
         var bestC = 0
         var bestCnt = -1
