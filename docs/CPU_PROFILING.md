@@ -174,3 +174,78 @@ a universal improvement for all VAEs. SSM training selects four threads even
 though eight measured slightly faster, per the explicit 5% rule. Inspect
 the p95/individual samples in the CSV; latency-sensitive users may prefer a
 different choice. ARM64 throughput is not yet measured.
+
+## Generation-specific calibration and kernel measurements — 2026-12-19
+
+Use [GENERATION_SESSION.md](GENERATION_SESSION.md) for the public session
+profile API. Reproduce the end-to-end calibration with:
+
+```sh
+nimble benchGenerationProfiles
+./build/bench_generation_profiles --max-threads=8 --rounds=2 --reps=3
+nim c -d:release -o:build/bench_paged_core tools/bench_paged_core.nim
+./build/bench_paged_core 1
+```
+
+Local test: AMD EPYC 9V74, Nim 2.4.0, runtime AVX-512/FMA, affinity CPUs
+0–7, a single provisioned pool of 8 with caps 1/2/4/8. Synthetic two-layer
+transformer, width 128, vocabulary 1024, prompt 128, capacity 256, batch 1,
+eight greedy decode steps. INT4/INT8 use reversible quantized projections
+(the weights remain packed for the computation; float originals are retained).
+Ring mode is exercised without wrap here because the session is shorter than
+capacity; ring wrap is covered by numerical unit tests at the attention level.
+The old implementation was measured both before and after the new run.
+Main = `7579600d0f73a3d6d357e538e5917d213d3a2f15`. Six timed samples per
+case/budget/run, two rounds; main medians below pool the two baseline runs
+(12 samples); new medians use six. Full [samples and recommendations](benchmarks/generation_profiles_20261219_x86.csv).
+
+Representative same-budget comparisons (milliseconds; lower is better):
+
+| Case | Threads | Main median | Lot median | Main / lot |
+|---|---:|---:|---:|---:|
+| INT4 contiguous prefill | 1 | 244.399 | 79.418 | 3.08× |
+| INT4 contiguous prefill | 8 | 47.850 | 22.965 | 2.08× |
+| INT4 paged prefill | 8 | 46.341 | 21.783 | 2.13× |
+| INT4 paged decode 8 | 1 | 18.316 | 7.975 | 2.30× |
+| INT4 ring decode 8 | 8 | 16.406 | 8.192 | 2.00× |
+| INT8 paged prefill | 8 | 9.191 | 7.155 | 1.28× |
+| INT8 paged decode 8 | 1 | 4.381 | 3.875 | 1.13× |
+| F32 paged prefill | 1 | 12.367 | 10.311 | 1.20× |
+| F32 paged prefill | 8 | 7.510 | 8.088 | 0.93× |
+| F32 paged decode 8 | 1 | 7.130 | 7.792 | 0.92× |
+| F32 contiguous prefill | 8 | 8.008 | 8.855 | 0.90× |
+
+The unchanged F32 contiguous path also varied by about 10% at eight
+threads, so small end-to-end differences must not be interpreted as
+proven kernel gains or regressions. The large INT4 improvements are
+consistent across all three cache choices and budgets. Packed INT8 SIMD
+was not rewritten; the end-to-end INT8 paged gains include attention
+improvements, not solely projection gains.
+
+The isolated paged core uses the same Q/K/V shapes on both versions:
+512 keys, 128 queries, scalar ISA, one pinned CPU, four query/two KV
+heads, seeded weights/inputs. Two alternating runs, each median of 11
+timed calls. Median of the per-run medians:
+
+| Width | Page | Main ms | Lot ms | Main / lot |
+|---|---:|---:|---:|---:|
+| 128 | 16 | 24.458 | 15.886 | 1.54× |
+| 128 | 64 | 22.569 | 15.010 | 1.50× |
+| 128 | 65 | 22.158 | 23.016 | 0.96× |
+| 256 | 16 | 39.976 | 25.486 | 1.57× |
+| 256 | 64 | 39.129 | 24.361 | 1.61× |
+| 256 | 65 | 37.934 | 38.196 | 0.99× |
+
+[Per-run medians including single-query measurements](benchmarks/paged_core_20261219_x86.csv).
+Pages up to 64 keep first-pass scores in 512 bytes of worker-local scratch;
+larger pages use the historical double-pass specialization, preserving
+tile/reduction order without growing scratch. Neither path materializes
+dense K/V. The test corpus includes masks, GQA, ALiBi, ring wrap, irregular
+page sizes and all-masked rows. Timings are local observations, not CI
+gates or guarantees on other CPUs. No real-weight or ARM64 performance
+measurements have been made.
+
+The new session recommendations varied by workload: for INT4 paged
+prefill 8 threads, decode 4; for INT4 contiguous prefill 8, decode 1;
+for INT8 paged prefill 4, decode 1 (5% tolerance). This illustrates why
+one uniform cap is not optimal and why recalibration is required.

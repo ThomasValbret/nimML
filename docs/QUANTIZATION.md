@@ -104,3 +104,13 @@ Disposition :
 empreintes `io/hash_sha256`. `save` exige `m.compactInference` (après
 `freezeForInference`). `load` réinstalle les overlays puis
 `sealLanguageModelCompact`.
+
+### CPU projection locality
+
+The INT4 and code-only INT8 forward path now traverses input-major stored
+codes in adjacent output-channel tiles (32 at a time), accumulating each
+output in the original input order using float64. Odd widths, high-nibble
+starts and incomplete tiles are handled explicitly. The serialized layout,
+scales, persistent storage, packed INT8 SIMD dispatch and quantization
+scheme are unchanged. Only a fixed-size stack accumulator is added per
+job; no unpacked persistent copy of INT4 weights is introduced.

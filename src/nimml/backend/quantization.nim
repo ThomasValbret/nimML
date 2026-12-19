@@ -97,10 +97,36 @@ proc quantizedDense*(l: DenseLayer, bits = 8): QuantLinearLayer =
       else:
         result.codes[pos div 2] = result.codes[pos div 2] or (uint8(q + qmax) shl 4)
 
-proc weightCode(l: QuantLinearLayer, i: int): int =
-  if l.bits == 8: int(l.codes[i])-127
-  elif i mod 2 == 0: int(l.codes[i div 2] and 0x0F'u8)-7
-  else: int(l.codes[i div 2] shr 4)-7
+const channelsPerTask = 32
+
+proc forwardCodeRange(l: QuantLinearLayer; xRow, yRow, scales, bias: ptr UncheckedArray[Scalar];
+                      first, last: int) =
+  ## Codes are input-major; traverse neighboring channels rather than
+  ## repeatedly striding through the packed matrix. Preserve each channel's
+  ## original float64 summation order (including odd widths/nibble offsets).
+  var sums: array[channelsPerTask, float64]
+  let count = last-first
+  for i in 0..<l.inF:
+    let base = i*l.outF+first
+    let x = float64(xRow[i])
+    if l.bits == 8:
+      for j in 0..<count:
+        sums[j] += x*float64(int(l.codes[base+j])-127)
+    else:
+      var j = 0
+      # Odd row strides can start on the high nibble.
+      if (base and 1) != 0:
+        sums[0] += x*float64(int(l.codes[base div 2] shr 4)-7)
+        inc j
+      while j+1 < count:
+        let code = l.codes[(base+j) div 2]
+        sums[j] += x*float64(int(code and 0x0F'u8)-7)
+        sums[j+1] += x*float64(int(code shr 4)-7)
+        j += 2
+      if j < count:
+        sums[j] += x*float64(int(l.codes[(base+j) div 2] and 0x0F'u8)-7)
+  for j in 0..<count:
+    yRow[first+j] = Scalar(sums[j]*float64(scales[first+j])+float64(bias[first+j]))
 
 proc forwardInt8Range(xRow, yRow: ptr UncheckedArray[Scalar];
                       packed: ptr UncheckedArray[int8];
@@ -149,7 +175,6 @@ method forward*(l: QuantLinearLayer, x: Tensor): Tensor =
   let isa = activeIsa()
   let useSimd = (isa == isaAvx512Fma and hardwareAvx512Fma()) or
                 (isa == isaNeon and hardwareNeon())
-  const channelsPerTask = 32
   let tiles = (outF - 1) div channelsPerTask + 1
   parallelForWork(rows * tiles, float64(rows)*float64(inF)*float64(outF),
     proc(t0, t1: int) {.gcsafe.} =
@@ -162,11 +187,7 @@ method forward*(l: QuantLinearLayer, x: Tensor): Tensor =
         if hasPacked:
           forwardInt8Range(xRow, yRow, pw, ps, pb, inF, first, last, useSimd)
         else:
-          for j in first..<last:
-            var sum = 0.0
-            for i in 0..<inF:
-              sum += float64(xRow[i])*float64(weightCode(l, i*outF+j))
-            yRow[j] = Scalar(sum*float64(ps[j])+float64(pb[j]))
+          forwardCodeRange(l, xRow, yRow, ps, pb, first, last)
   )
 
 method backward*(l: QuantLinearLayer, gy: Tensor): Tensor =

@@ -3,6 +3,8 @@
 ## RNG : la session possède ou reçoit un `Rng` ; pas de singleton ExecutionContext.
 import ../../../core/[alloc, tensor, token_ids]
 import ../../../data/rng
+import ../../../runtime/cpu_profile
+import ../../../parallel/pool
 import ../../../nlp/sampling
 import ../../layers/sequence_common
 import ./models
@@ -22,6 +24,12 @@ type
     pagedMinCapacity*: int   ## auto : paged si capacity >= seuil (défaut 64)
     memoryBudgetBytes*: int  ## auto : paged si empreinte contig > budget (0 = off)
 
+  GenerationThreadProfiles* = object
+    ## Optional, immutable-by-interface pair of calibrated runtime policies.
+    ## A default value leaves the caller's existing thread policy unchanged.
+    enabled: bool
+    prefill, decode: CpuThreadProfile
+
   GenerationSession* = ref object
     model*: LanguageModelLayer
     policy*: GenerationCachePolicy
@@ -37,6 +45,39 @@ type
     paged: PagedLanguageCache
     logits: seq[Scalar]
     stepIds: TokenIds
+    threadProfiles: GenerationThreadProfiles
+
+proc generationThreadProfiles*(prefill, decode: CpuThreadProfile): GenerationThreadProfiles =
+  ## Copy only adoption metadata; timing samples are not session state.
+  proc compact(p: CpuThreadProfile): CpuThreadProfile =
+    CpuThreadProfile(recommendedThreads: p.recommendedThreads, isa: p.isa,
+      deterministic: p.deterministic, memoryLimit: p.memoryLimit)
+  GenerationThreadProfiles(enabled: true, prefill: compact(prefill), decode: compact(decode))
+
+proc checkProfiles(p: GenerationThreadProfiles) =
+  if p.enabled:
+    checkCpuProfile(p.prefill)
+    checkCpuProfile(p.decode)
+
+proc setGenerationThreadProfiles*(s: GenerationSession;
+                                  profiles = GenerationThreadProfiles()) =
+  ## Validate both before replacing policy. Default clears it without touching KV/RNG.
+  checkProfiles(profiles)
+  s.threadProfiles = profiles
+
+proc generationThreadBudgets*(s: GenerationSession): tuple[prefill, decode: int] =
+  ## (0, 0) means no session-specific caps.
+  if s.threadProfiles.enabled:
+    (s.threadProfiles.prefill.recommendedThreads, s.threadProfiles.decode.recommendedThreads)
+  else: (0, 0)
+
+template withGenerationBudget(s: GenerationSession; phase: untyped; body: untyped) =
+  ## The public entry point validates before any session mutation.
+  if s.threadProfiles.enabled:
+    withThreadBudget(s.threadProfiles.phase.recommendedThreads):
+      body
+  else:
+    body
 
 proc defaultCachePolicy*(): GenerationCachePolicy =
   GenerationCachePolicy(
@@ -120,22 +161,25 @@ proc runPrefill(s: GenerationSession) =
   trCheck(s.tokens.len > 0, "empty prefill")
   trCheck(s.tokens.len <= s.capacity, "prefill exceeds capacity")
   let ids = tokenIds([1, s.tokens.len], s.tokens)
-  let z =
-    if s.cacheKind == gckPaged: s.model.cachedPrefill(ids, s.paged)
-    else: s.model.cachedPrefill(ids, s.contig)
-  s.storeLogits(z)
+  withGenerationBudget(s, prefill):
+    let z =
+      if s.cacheKind == gckPaged: s.model.cachedPrefill(ids, s.paged)
+      else: s.model.cachedPrefill(ids, s.contig)
+    s.storeLogits(z)
   s.finished = s.tokens.len >= s.capacity
 
 proc newGenerationSession*(m: LanguageModelLayer; prompt: openArray[int];
                            capacity: int; cfg: SamplingConfig;
                            policy = defaultCachePolicy(); eos = -1;
-                           seed = 42'u64; rng: Rng = nil): GenerationSession =
+                           seed = 42'u64; rng: Rng = nil;
+                           profiles = GenerationThreadProfiles()): GenerationSession =
   ## Prefill immédiat du prompt. `rng` injecté (ex. futur `ctx.rngStream`) prime sur `seed`.
   let vocab = m.backbone.embedding.vocab
   let maxLen = m.backbone.position.maxLen
   trCheck(prompt.len > 0 and capacity >= prompt.len and capacity <= maxLen and
           eos >= -1 and eos < vocab, "session prompt/capacity/eos")
   for id in prompt: trCheck(id >= 0 and id < vocab, "prompt token")
+  checkProfiles(profiles)
   let est = estimateContiguousLanguageCacheBytes(m, 1, capacity)
   let kind = resolveCacheKind(policy, capacity, est)
   result = GenerationSession(
@@ -143,7 +187,7 @@ proc newGenerationSession*(m: LanguageModelLayer; prompt: openArray[int];
     rng: if rng != nil: rng else: newRng(seed),
     tokens: @prompt, promptLen: prompt.len, capacity: capacity,
     cacheKind: kind, finished: false,
-    stepIds: tokenIds([1, 1], [0]))
+    stepIds: tokenIds([1, 1], [0]), threadProfiles: profiles)
   result.allocateCaches()
   let prev = m.training
   m.training = false
@@ -156,6 +200,7 @@ proc step*(s: GenerationSession): int =
   ## Tire un token ; `-1` si déjà terminé. Après un tirage non-eos avec de la place,
   ## avance le KV pour laisser la session prête au pas suivant.
   if s.finished: return -1
+  if s.threadProfiles.enabled: checkCpuProfile(s.threadProfiles.decode)
   let v = s.vocabOf
   trCheck(s.logits.len == v, "session logits missing")
   let prev = s.model.training
@@ -167,10 +212,11 @@ proc step*(s: GenerationSession): int =
       s.finished = true
     else:
       s.stepIds.data[0] = TokenId(result)
-      let z =
-        if s.cacheKind == gckPaged: s.model.cachedStep(s.stepIds, s.paged)
-        else: s.model.cachedStep(s.stepIds, s.contig)
-      s.storeLogits(z)
+      withGenerationBudget(s, decode):
+        let z =
+          if s.cacheKind == gckPaged: s.model.cachedStep(s.stepIds, s.paged)
+          else: s.model.cachedStep(s.stepIds, s.contig)
+        s.storeLogits(z)
   finally:
     s.model.training = prev
 
@@ -199,6 +245,7 @@ proc reset*(s: GenerationSession; keepPrompt = true) =
   ## Vide le KV ; re-prefill le prompt si `keepPrompt`, sinon session sans tokens.
   if s.cacheKind == gckPaged:
     trCheck(not s.policy.ring, "reset paged ring: use a fresh session")
+  if keepPrompt and s.threadProfiles.enabled: checkCpuProfile(s.threadProfiles.prefill)
   let prev = s.model.training
   s.model.training = false
   try:
@@ -225,6 +272,7 @@ proc truncate*(s: GenerationSession; len: int) =
   trCheck(len >= 1 and len <= s.tokens.len, "truncate len")
   if s.cacheKind == gckPaged:
     trCheck(not s.policy.ring, "truncate paged ring unsupported")
+  if s.threadProfiles.enabled: checkCpuProfile(s.threadProfiles.prefill)
   s.tokens.setLen(len)
   s.promptLen = min(s.promptLen, len)
   let prev = s.model.training
@@ -246,13 +294,13 @@ proc fork*(s: GenerationSession): GenerationSession =
   let promptLen = s.promptLen
   result = newGenerationSession(
     s.model, s.tokens, s.capacity, s.cfg, s.policy, s.eos,
-    rng = cloneRng(s.rng))
+    rng = cloneRng(s.rng), profiles = s.threadProfiles)
   result.promptLen = promptLen
   result.finished = s.finished
 
 proc generate*(m: LanguageModelLayer; prompt: openArray[int]; maxNew: int;
                cfg: SamplingConfig; eos = -1; seed = 42'u64;
-               policy = defaultCachePolicy()): seq[int] =
+               policy = defaultCachePolicy(); profiles = GenerationThreadProfiles()): seq[int] =
   ## Prefill + decode. Défaut `policy` = cache contigu (sorties identiques à l'historique).
   let vocab = m.backbone.embedding.vocab
   let maxLen = m.backbone.position.maxLen
@@ -262,14 +310,42 @@ proc generate*(m: LanguageModelLayer; prompt: openArray[int]; maxNew: int;
   for id in prompt: trCheck(id >= 0 and id < vocab, "prompt token")
   if maxNew == 0: return @prompt
   let s = newGenerationSession(
-    m, prompt, prompt.len + maxNew, cfg, policy, eos, seed = seed)
+    m, prompt, prompt.len + maxNew, cfg, policy, eos, seed = seed, profiles = profiles)
   discard s.generateN(maxNew)
   s.tokens
 
 proc generate*(m: LanguageModelLayer; prompt: openArray[int]; maxNew: int;
                eos = -1; temperature = 1.0; topK = 0; topP = 1.0;
-               seed = 42'u64; policy = defaultCachePolicy()): seq[int] =
+               seed = 42'u64; policy = defaultCachePolicy(); profiles = GenerationThreadProfiles()): seq[int] =
   ## Surcharge compat — délègue à `nlp/sampling`.
   generate(m, prompt, maxNew,
            samplingConfig(temperature = temperature, topK = topK, topP = topP),
-           eos = eos, seed = seed, policy = policy)
+           eos = eos, seed = seed, policy = policy, profiles = profiles)
+
+proc generationCpuProbeFactory*(newModel: proc(): LanguageModelLayer {.closure.};
+                                prompt: openArray[int]; capacity: int;
+                                cfg: SamplingConfig; policy = defaultCachePolicy();
+                                decodeTokens = 0; seed = 42'u64): CpuProbeFactory =
+  ## Calibrate the actual public session, not a stand-in GEMM.
+  ## decodeTokens=0 times session construction (cache allocation + prefill).
+  ## Positive decodeTokens times sampling + cached steps after an untimed prefix.
+  ## Each call to newModel must build a PRIVATE model (including weights/state).
+  ## No EOS stop and leave space for the final cached step in every trial.
+  if newModel == nil or prompt.len == 0 or capacity < prompt.len or
+      decodeTokens < 0 or (decodeTokens > 0 and decodeTokens >= capacity-prompt.len):
+    raise newException(ValueError, "generation probe: invalid model factory, prompt or decode length")
+  let prefix = @prompt
+  result = proc(): CpuProbe =
+    let model = newModel()
+    var session: GenerationSession
+    if decodeTokens == 0:
+      result.run = proc() =
+        session = newGenerationSession(model,prefix,capacity,cfg,policy,seed=seed)
+    else:
+      result.prepare = proc() =
+        session = newGenerationSession(model,prefix,capacity,cfg,policy,seed=seed)
+      result.run = proc() = discard session.generateN(decodeTokens)
+    result.check = proc() =
+      trCheck(session.tokens.len == prefix.len+decodeTokens and session.materializeCalls == 0,
+              "generation probe: incomplete generation")
+      session = nil
