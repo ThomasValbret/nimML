@@ -227,7 +227,9 @@ proc backwardIm2col(l: ConvLayer; gy: Tensor; ctx: ConvCtx): Tensor =
   let pg2 = g2d.basePtr
   # Parallel output-channel tiles, retaining the addition order per bias
   # including any gradient already accumulated from previous microbatches.
-  const tile = 16
+  # Public Layer.grads can be supplied as views sharing backing storage.
+  # Preserve the old all-weight-then-all-bias order for such aliases.
+  let tile = if sameBuffer(l.grads[0],l.grads[1]): oc else: 16
   parallelForWork((oc-1) div tile+1,float64(oc)*(float64(rows)+float64(spatialRows)),
     proc(t0,t1: int) {.gcsafe.} =
       let first = t0*tile

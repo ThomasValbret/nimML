@@ -308,5 +308,17 @@ for i in 0..<2:
   echo "conv train"
   exact(ay,by); exact(ag,bg)
   exact(a.grads[0],b.grads[0]); exact(a.grads[1],b.grads[1])
+# Legacy callers may supply overlapping views for weight and bias gradients.
+# The historical all-weight-then-all-bias update must remain sequential.
+let wa = values([a.W.numel],41)
+let wb = values([b.W.numel],41)
+a.grads[0] = wa.reshape(a.W.shape); a.grads[1] = wa.slice(0,0,a.outC)
+b.grads[0] = wb.reshape(b.W.shape); b.grads[1] = wb.slice(0,0,b.outC)
+doAssert sameBuffer(a.grads[0],a.grads[1]) and sameBuffer(b.grads[0],b.grads[1])
+withContext(serial):
+  discard forward(a,x); ag = backward(a,gy)
+withContext(multi):
+  discard forward(b,x); bg = backward(b,gy)
+exact(wa,wb); exact(ag,bg)
 shutdown(serial); shutdown(multi); shutdown(autoSerial); shutdown(autoMulti)
 echo "general_training_cpu OK"

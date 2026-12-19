@@ -582,7 +582,8 @@ mutating weights or the timestep; malformed state now raises ValueError.
 - Reference convolution: parallelize independent im2col rows, col2im
   images or disjoint channel planes, layout conversions and output
   gradient channel tiles; remove the redundant NHWC copy. No shared
-  scatter-add destination between workers. Direct/fused/Winograd
+  scatter-add destination between workers. Shared weight/bias gradient
+  storage falls back to one ordered tile. Direct/fused/Winograd
   convolution algorithms unchanged.
 - Stateful optimizers (SGD momentum, RMSProp, Adam/AdamW): fuse clipping,
   moment updates and zeroing within independent worker ranges for large
@@ -602,7 +603,9 @@ taskset -c 0-3 ./build/bench_general_training 7 4
 Base `d2f8dff30838d2c27d8fdd6f98f7ffd226d25569` (merged #94);
 AMD EPYC 9V74, runtime auto ISA, affinity CPUs 0–3; ABBA per
 thread budget, 7 measured trials per run after two warm-ups. Median
-of 14 raw samples per revision and case. Time includes the benchmark's
+of 14 raw samples per revision and case. The k=1/no-iteration and
+shared-gradient-storage guards were added after timing; neither affects
+these measured workloads. Time includes the benchmark's
 result checksum (full tensor for the classical model and layout helpers,
 sampled scalar for optimizer or training loss). Checksums agree for all
 54 case/budget combinations in both rounds. Checksums are not a proof
