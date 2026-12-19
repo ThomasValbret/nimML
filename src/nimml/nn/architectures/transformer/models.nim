@@ -1,5 +1,5 @@
 ## T15 — LM / classifier / seq2seq + génération + pertes tokens.
-import std/math
+import std/[math, sets]
 import ../../../core/[alloc,tensor,token_ids]
 import ../../../ops/gemm
 import ../../layer
@@ -539,6 +539,100 @@ proc cachedPrefill*(m: LanguageModelLayer, ids: TokenIds,
 proc cachedPrefill*(m: LanguageModelLayer, ids: Tensor,
                     c: PagedLanguageCache): Tensor =
   m.cachedPrefill(tokenIdsFromTensor(ids, m.backbone.embedding.vocab), c)
+
+proc validateBatchAppend*(m: LanguageModelLayer; c: LanguageCache; count: int) =
+  ## A public read-only preflight for independent batch=1 LM caches. It
+  ## deliberately does not require eval mode: caller may enter eval later.
+  trCheck(m != nil and c != nil and c.valid and c.owner == m and
+    c.revision == m.revision and c.batch == 1 and count > 0 and
+    c.used >= 0 and c.used <= c.capacity and count <= c.capacity-c.used and
+    c.used <= m.backbone.position.maxLen-count and
+    c.layers.len == m.backbone.blocks.len and c.layers.len > 0,
+    "invalid independent contiguous LM cache/append")
+  for i, k in c.layers:
+    trCheck(k != nil and k.used == c.used, "LM cache layers out of sync")
+    validateBatchAppend(m.backbone.blocks[i].attn,k,m.revision,count)
+
+proc validateBatchAppend*(m: LanguageModelLayer; c: PagedLanguageCache; count: int) =
+  trCheck(m != nil and c != nil and c.valid and c.owner == m and
+    c.revision == m.revision and c.batch == 1 and count > 0 and
+    c.used >= 0 and c.used <= c.capacity and count <= c.capacity and
+    c.layers.len == m.backbone.blocks.len and c.layers.len > 0 and c.layers[0] != nil,
+    "invalid independent paged LM cache/append")
+  let pos = c.layers[0].absPos
+  trCheck(pos >= 0 and m.backbone.position.maxLen > 0,
+          "invalid paged LM position")
+  let off = if c.ring: pos mod m.backbone.position.maxLen else: c.used
+  trCheck(off <= m.backbone.position.maxLen-count and
+    (c.ring or count <= c.capacity-c.used), "paged LM position/capacity")
+  for i,k in c.layers:
+    trCheck(k != nil and k.used == c.used and k.absPos == pos and k.ring == c.ring,
+            "paged LM cache layers out of sync")
+    validateBatchAppend(m.backbone.blocks[i].attn,k,m.revision,count)
+
+proc languageCacheReady*(m: LanguageModelLayer; c: LanguageCache|PagedLanguageCache): bool =
+  ## Cheap owner/revision/validity guard before sampling a session token.
+  m != nil and c != nil and c.valid and c.owner == m and c.revision == m.revision
+
+proc invalidateLanguageCache*(c: LanguageCache|PagedLanguageCache) =
+  ## Used by a higher-level transaction if an already-mutated cache cannot
+  ## be committed. Only reset/re-prefill may make it valid again.
+  if c != nil: c.valid = false
+
+proc cachedAppendBatch*[C: LanguageCache|PagedLanguageCache](m: LanguageModelLayer;
+    ids: TokenIds; caches: openArray[C]): Tensor =
+  ## Real batched append into independent caches; [B,T] integer token IDs.
+  ## T is uniform within a call, histories/capacities/offsets need not be.
+  ## All inputs and cache identities are validated before the first write.
+  ## Any execution failure poisons only the caches in this batch (all its
+  ## participants are conservatively invalidated until reset).
+  trCheck(m != nil and not m.training and ids.shape.len == 2 and
+          caches.len > 0 and ids.shape[0] == caches.len and ids.shape[1] > 0 and
+          ids.data.len == tokenNumel(ids.shape), "invalid LM batch append shape/eval")
+  let t = ids.shape[1]
+  let bb = m.backbone
+  var seen = initHashSet[pointer]()
+  var offsets = newSeq[int](caches.len)
+  for b,c in caches:
+    validateBatchAppend(m,c,t)
+    let id = cast[pointer](c)
+    trCheck(id notin seen, "duplicate LM cache")
+    seen.incl(id)
+    when C is PagedLanguageCache:
+      offsets[b] = if c.ring: c.layers[0].absPos mod bb.position.maxLen else: c.used
+    else:
+      offsets[b] = c.used
+  for id in ids.data: discard checkedTokenId(id,bb.embedding.vocab)
+  if caches.len == 1:
+    return if t == 1: m.cachedStep(ids,caches[0])
+           else: m.cachedPrefill(ids,caches[0])
+  for c in caches: c.valid = false
+  bb.embedding.training = false; bb.position.training = false
+  bb.norm.training = false
+  result = bb.position.forwardAtBatch(embedTokens(bb.embedding,ids),offsets)
+  when C is LanguageCache:
+    var layers = newSeq[KVCache](caches.len)
+  else:
+    var layers = newSeq[PagedKVCache](caches.len)
+  for i,b in bb.blocks:
+    b.training = false
+    for j,c in caches: layers[j] = c.layers[i]
+    result = b.cachedAppendBatch(result,layers,m.revision)
+  result = lmHeadForward(m,forward(bb.norm,result))
+  for c in caches:
+    when C is PagedLanguageCache: c.used = c.layers[0].used
+    else: c.used += t
+    c.valid = true
+
+proc cachedStepBatch*[C: LanguageCache|PagedLanguageCache](m: LanguageModelLayer;
+    ids: TokenIds; caches: openArray[C]): Tensor =
+  trCheck(ids.shape.len == 2 and ids.shape[1] == 1, "batch step requires one token per row")
+  m.cachedAppendBatch(ids,caches)
+
+proc cachedPrefillBatch*[C: LanguageCache|PagedLanguageCache](m: LanguageModelLayer;
+    ids: TokenIds; caches: openArray[C]): Tensor =
+  ## Group prompts of equal append length; no padded or synthetic tokens.
+  m.cachedAppendBatch(ids,caches)
 
 # `generate` / `GenerationSession` live in `generation.nim` (re-exported by
 # `transformer_models`) so the public decode path can select paged vs contiguous KV.

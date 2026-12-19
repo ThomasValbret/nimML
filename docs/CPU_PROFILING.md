@@ -249,3 +249,49 @@ The new session recommendations varied by workload: for INT4 paged
 prefill 8 threads, decode 4; for INT4 contiguous prefill 8, decode 1;
 for INT8 paged prefill 4, decode 1 (5% tolerance). This illustrates why
 one uniform cap is not optimal and why recalibration is required.
+
+## Whole-generation multi-session batching (lot 6)
+
+`nimble benchGenerationBatching` or run the compiled benchmark:
+
+```sh
+taskset -c 0-3 ./build/bench_generation_batching --threads=4 --reps=3 --width=256 --vocab=2048 --prompt=64 --decode=8
+```
+
+Local measurement: AMD EPYC 9V74, Nim 2.4.0, runtime AVX512/FMA, affinity
+CPUs 0–3, four provisioned workers, release. Synthetic two-layer RMS/SwiGLU
+GQA model, width 256, 8 query/2 KV heads, vocab 2048, RoPE, prompt 64
+(uniform or ragged), eight generated tokens per session, greedy decoding,
+compact weights for INT8/INT4. Identical request sets, seed and memory policy
+per comparison. Three paired rounds alternating serial/batched order;
+raw samples and medians are in
+[CSV](benchmarks/generation_batching_20261219_x86.csv).
+The same benchmark was compiled on the preceding revision
+`caa333d1375fba26a8e0c9131db230557dbab750` with `--serial-only`.
+Every pair checks exact greedy token sequence, equal KV allocation and
+zero materializations. Timing includes creation/prefill or sampling+decode,
+not model creation.
+
+Decode throughput ratio (batch / same-revision sequential sessions at the
+same CPU budget; range over uniform/ragged and contiguous/paged):
+
+| Weights | 1 session | 2 sessions | 4 sessions | 8 sessions |
+|---|---:|---:|---:|---:|
+| F32 | 0.98–1.01× | 2.44–2.93× | 3.91–4.34× | 4.52–4.87× |
+| INT8 | 0.97–1.03× | 1.41–1.47× | 1.71–1.99× | 2.27–2.42× |
+| INT4 | 0.78–1.31× | 1.26–1.31× | 1.56–1.90× | 1.85–2.18× |
+
+For eight sessions, prefill ratios were F32 1.19–1.51×, INT8 0.99–1.33×,
+INT4 0.98–1.29×. Ragged prompts are grouped by length, not padded, so
+prefill benefits vary; some cases are slower. The separate previous
+revision serial run gives median ratios (current / previous, across each
+precision's 16 cases) for prefill/decode of 1.05/1.02 (F32), 0.95/1.02
+(INT8), 1.01/0.95 (INT4). This non-interleaved baseline and the spread of
+singleton measurements indicate timing noise; there is no claim of
+universal acceleration or proof of zero performance regression. Token
+and KV parity are checked separately. No production-weight or ARM64
+performance measurements yet. Timings are not CI pass/fail gates.
+
+Calibrate the whole batch with `generationBatchCpuProbeFactory` instead
+of assuming a single-request recommendation holds at every batch size.
+See [GENERATION_SESSION.md](GENERATION_SESSION.md).
