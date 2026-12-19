@@ -14,3 +14,7 @@ when defined(amd64) or defined(i386):
                            w: ptr UncheckedArray[int8];
                            scales, bias: ptr UncheckedArray[float32];
                            inF, outF: int64; xScale: float32) {.importc, cdecl.}
+
+  proc nml_int8_pair_f32*(y0,y1,x0,x1: ptr UncheckedArray[float32];
+      w: ptr UncheckedArray[int8]; scales,bias: ptr UncheckedArray[float32];
+      inF,outF: int64) {.importc, cdecl.}

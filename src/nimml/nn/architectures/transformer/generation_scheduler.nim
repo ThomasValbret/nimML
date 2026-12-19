@@ -10,6 +10,7 @@ type
     kvBudgetBytes*: int       ## Strict reserved KV payload limit (positive).
     maxActive*, maxPending*, maxQueuedPromptTokens*: int
     maxBatchSize*, maxDecodeRows*, maxPrefillRequests*, maxPrefillTokens*: int
+    prefillChunkSize*: int    ## 0 retains whole-prompt admission; positive opt-in
   GenerationAdmissionStatus* = enum
     gasAccepted, gasQueueFull, gasQueuedTokenLimit, gasKvBudgetExceeded,
     gasPrefillTooLong
@@ -33,8 +34,11 @@ type
   GenerationRequestStatus* = object
     state*: GenerationRequestState
     generated*, reservedBytes*, allocatedBytes*: int
+    prefilledTokens*, promptTokens*: int
+    prefillInProgress*: bool
   GenerationSchedulerStats* = object
     active*, pending*, queuedPromptTokens*: int
+    prefilling*: int          ## subset of active, not yet decoding
     kvReservedBytes*, kvAllocatedBytes*: int
     peakKvReservedBytes*, peakKvAllocatedBytes*: int
     accepted*, completed*, failed*, cancelled*: uint64
@@ -47,29 +51,33 @@ type
     id: uint64
     request: GenerationRequest
     session: GenerationSession
+    prefill: GenerationPrefill
     kind: GenerationCacheKind
     reservation, generated: int
   GenerationScheduler* = ref object
     model: LanguageModelLayer
     revision: uint64
     limits: GenerationSchedulerConfig
-    pending, active: Deque[ScheduledRequest]
+    pending, active, prefilling: Deque[ScheduledRequest]
     counters: GenerationSchedulerStats
 
 proc checkLimits(c: GenerationSchedulerConfig) =
   trCheck(c.kvBudgetBytes > 0 and c.maxActive > 0 and c.maxPending > 0 and
     c.maxQueuedPromptTokens > 0 and c.maxBatchSize > 0 and c.maxDecodeRows > 0 and
-    c.maxPrefillRequests > 0 and c.maxPrefillTokens > 0,
-    "generation scheduler limits must be positive")
+    c.maxPrefillRequests > 0 and c.maxPrefillTokens > 0 and
+    c.prefillChunkSize >= 0 and c.prefillChunkSize <= c.maxPrefillTokens,
+    "scheduler limits must be positive; chunk size must be in 0..maxPrefillTokens")
 
 proc generationSchedulerConfig*(kvBudgetBytes: int; maxActive = 16;
     maxPending = 128; maxQueuedPromptTokens = 65536; maxBatchSize = 8;
-    maxDecodeRows = 16; maxPrefillRequests = 8; maxPrefillTokens = 4096):
+    maxDecodeRows = 16; maxPrefillRequests = 8; maxPrefillTokens = 4096;
+    prefillChunkSize = 0):
     GenerationSchedulerConfig =
   result = GenerationSchedulerConfig(kvBudgetBytes: kvBudgetBytes,
     maxActive: maxActive,maxPending: maxPending,maxQueuedPromptTokens: maxQueuedPromptTokens,
     maxBatchSize: maxBatchSize,maxDecodeRows: maxDecodeRows,
-    maxPrefillRequests: maxPrefillRequests,maxPrefillTokens: maxPrefillTokens)
+    maxPrefillRequests: maxPrefillRequests,maxPrefillTokens: maxPrefillTokens,
+    prefillChunkSize: prefillChunkSize)
   checkLimits(result)
 
 proc newGenerationScheduler*(m: LanguageModelLayer; config: GenerationSchedulerConfig):
@@ -77,7 +85,8 @@ proc newGenerationScheduler*(m: LanguageModelLayer; config: GenerationSchedulerC
   trCheck(m != nil,"nil scheduler model")
   checkLimits(config)
   GenerationScheduler(model: m,revision: m.revision,limits: config,
-    pending: initDeque[ScheduledRequest](),active: initDeque[ScheduledRequest]())
+    pending: initDeque[ScheduledRequest](),active: initDeque[ScheduledRequest](),
+    prefilling: initDeque[ScheduledRequest]())
 
 proc checkModel(s: GenerationScheduler) =
   trCheck(s != nil and s.model != nil and s.model.revision == s.revision,
@@ -88,31 +97,48 @@ proc config*(s: GenerationScheduler): GenerationSchedulerConfig =
 
 proc stats*(s: GenerationScheduler): GenerationSchedulerStats =
   result = s.counters
-  result.active = s.active.len
+  result.active = s.active.len+s.prefilling.len
+  result.prefilling = s.prefilling.len
   result.pending = s.pending.len
 
 proc requestStatus*(s: GenerationScheduler; id: uint64): GenerationRequestStatus =
   ## Snapshot, not a mutable session reference; terminal IDs are unknown.
   for job in s.pending.items:
     if job.id == id:
-      return GenerationRequestStatus(state: grsQueued,reservedBytes: job.reservation)
+      return GenerationRequestStatus(state: grsQueued,reservedBytes: job.reservation,
+        promptTokens: job.request.prompt.len)
   for job in s.active.items:
     if job.id == id:
       return GenerationRequestStatus(state: grsActive,generated: job.generated,
-        reservedBytes: job.reservation,allocatedBytes: job.session.kvStorageBytes)
+        reservedBytes: job.reservation,allocatedBytes: job.session.kvStorageBytes,
+        prefilledTokens: job.session.promptLen,promptTokens: job.session.promptLen)
+  for job in s.prefilling.items:
+    if job.id == id:
+      let progress = job.prefill.prefillProgress
+      return GenerationRequestStatus(state: grsActive,reservedBytes: job.reservation,
+        allocatedBytes: job.prefill.kvStorageBytes,prefillInProgress: true,
+        prefilledTokens: progress.consumed,promptTokens: progress.total)
 
 proc isIdle*(s: GenerationScheduler): bool =
-  s.pending.len == 0 and s.active.len == 0
+  s.pending.len == 0 and s.active.len == 0 and s.prefilling.len == 0
+
+proc jobBytes(job: ScheduledRequest): int =
+  if job.prefill != nil: job.prefill.kvStorageBytes else: job.session.kvStorageBytes
+
+proc addPayload(s: GenerationScheduler; job: ScheduledRequest; allocated: var int) =
+  let bytes = job.jobBytes
+  trCheck(bytes >= 0 and bytes <= job.reservation and
+    bytes <= s.counters.kvReservedBytes-allocated,"scheduler KV accounting")
+  allocated += bytes
+
+proc livePayload(s: GenerationScheduler): int =
+  for job in s.active.items: s.addPayload(job,result)
+  for job in s.prefilling.items: s.addPayload(job,result)
 
 proc observe(s: GenerationScheduler) =
   ## Only live, scheduler-owned cache payload. Temporary model activations,
   ## alignment, weights, host metadata and caller-owned allocations are not KV.
-  var allocated = 0
-  for job in s.active.items:
-    let bytes = job.session.kvStorageBytes
-    trCheck(bytes >= 0 and bytes <= job.reservation and
-      bytes <= s.counters.kvReservedBytes-allocated,"scheduler KV accounting")
-    allocated += bytes
+  let allocated = s.livePayload()
   s.counters.kvAllocatedBytes = allocated
   s.counters.peakKvAllocatedBytes = max(s.counters.peakKvAllocatedBytes,allocated)
   s.counters.peakKvReservedBytes = max(s.counters.peakKvReservedBytes,s.counters.kvReservedBytes)
@@ -130,7 +156,7 @@ proc submit*(s: GenerationScheduler; request: GenerationRequest): GenerationAdmi
   result.reservedBytes = bytes
   if bytes > s.limits.kvBudgetBytes:
     result.status = gasKvBudgetExceeded
-  elif request.prompt.len > s.limits.maxPrefillTokens or
+  elif (s.limits.prefillChunkSize == 0 and request.prompt.len > s.limits.maxPrefillTokens) or
       request.prompt.len > s.limits.maxQueuedPromptTokens:
     result.status = gasPrefillTooLong
   elif s.pending.len >= s.limits.maxPending:
@@ -159,6 +185,7 @@ proc release(s: GenerationScheduler; job: ScheduledRequest) =
   trCheck(job.reservation <= s.counters.kvReservedBytes,"scheduler release accounting")
   s.counters.kvReservedBytes -= job.reservation
   job.session = nil
+  job.prefill = nil
 
 proc fail(s: GenerationScheduler; job: ScheduledRequest; report: var GenerationTick;
           msg: string) =
@@ -198,6 +225,17 @@ proc cancel*(s: GenerationScheduler; id: uint64): bool =
       inc s.counters.cancelled
       s.observe()
       return true
+  for i in 0..<s.prefilling.len:
+    if s.prefilling[i].id == id:
+      let job = s.prefilling[i]
+      s.release(job)
+      var keep = initDeque[ScheduledRequest]()
+      for j in 0..<s.prefilling.len:
+        if j != i: keep.addLast(s.prefilling[j])
+      s.prefilling = move(keep)
+      inc s.counters.cancelled
+      s.observe()
+      return true
 
 proc cancelAll*(s: GenerationScheduler): seq[GenerationEvent] =
   ## Explicit bulk shutdown/cancellation; the scheduler is reusable if the
@@ -210,6 +248,11 @@ proc cancelAll*(s: GenerationScheduler): seq[GenerationEvent] =
   s.counters.queuedPromptTokens = 0
   while s.active.len > 0:
     let job = s.active.popFirst()
+    s.release(job)
+    inc s.counters.cancelled
+    result.add(event(job,gekCancelled,reason=gsrCancelled))
+  while s.prefilling.len > 0:
+    let job = s.prefilling.popFirst()
     s.release(job)
     inc s.counters.cancelled
     result.add(event(job,gekCancelled,reason=gsrCancelled))
@@ -325,11 +368,82 @@ proc admitRound(s: GenerationScheduler; report: var GenerationTick) =
       s.active.addLast(job)
   s.observe()
 
+proc chunkRound(s: GenerationScheduler; report: var GenerationTick) =
+  ## Old prefill jobs rotate just like decode jobs. Only one append per row
+  ## per tick; total prompt work and requests remain bounded. Admission is
+  ## FIFO with the same full-lifetime reservation as whole-prompt admission.
+  var jobs: seq[ScheduledRequest]
+  var groups = initOrderedTable[BatchKey,seq[int]]()
+  template selectJob(job: ScheduledRequest) =
+    let progress = job.prefill.prefillProgress
+    let count = min(progress.total-progress.consumed,
+                    min(s.limits.prefillChunkSize,s.limits.maxPrefillTokens-report.prefillTokens))
+    let key: BatchKey = (job.kind,job.request.profiles.generationThreadBudgets.prefill,count)
+    groups.mgetOrPut(key,@[]).add(jobs.len)
+    jobs.add(job)
+    report.prefillTokens += count
+    inc report.prefillRequests
+  while s.prefilling.len > 0 and report.prefillRequests < s.limits.maxPrefillRequests and
+      report.prefillTokens < s.limits.maxPrefillTokens:
+    let job = s.prefilling.popFirst()
+    selectJob(job)
+  while s.pending.len > 0 and report.prefillRequests < s.limits.maxPrefillRequests and
+      report.prefillTokens < s.limits.maxPrefillTokens and
+      jobs.len < s.limits.maxActive-s.active.len-s.prefilling.len:
+    let job = s.pending.peekFirst()
+    if job.reservation > s.limits.kvBudgetBytes-s.counters.kvReservedBytes:
+      report.blockedByKvBudget = true
+      break
+    discard s.pending.popFirst()
+    s.counters.queuedPromptTokens -= job.request.prompt.len
+    s.counters.kvReservedBytes += job.reservation
+    s.counters.peakKvReservedBytes = max(s.counters.peakKvReservedBytes,s.counters.kvReservedBytes)
+    try:
+      job.prefill = beginGenerationPrefill(s.model,job.request)
+    except CatchableError as err:
+      s.fail(job,report,err.msg)
+      inc report.prefillRequests # bound even unsuccessful admission attempts
+      continue
+    job.request.prompt = @[] # handle now owns its private prompt
+    selectJob(job)
+  for key,indices in groups.pairs:
+    var start = 0
+    while start < indices.len:
+      let n = min(s.limits.maxBatchSize,indices.len-start)
+      var handles = newSeq[GenerationPrefill](n)
+      for j in 0..<n: handles[j] = jobs[indices[start+j]].prefill
+      try:
+        advanceGenerationPrefillBatch(handles,key.length)
+      except CatchableError as err:
+        for j in 0..<n: s.fail(jobs[indices[start+j]],report,err.msg)
+      start += n
+  var live = s.livePayload()
+  for job in jobs:
+    if job.prefill != nil: s.addPayload(job,live)
+  s.counters.peakKvAllocatedBytes = max(s.counters.peakKvAllocatedBytes,live)
+  for job in jobs:
+    if job.prefill == nil: continue
+    let progress = job.prefill.prefillProgress
+    if progress.consumed == progress.total:
+      try:
+        job.session = finishGenerationPrefill(job.prefill)
+      except CatchableError as err:
+        s.fail(job,report,err.msg)
+        continue
+      job.prefill = nil
+      report.events.add(event(job,gekAdmitted))
+      if job.session.finished: s.complete(job,report,gsrCapacity)
+      else: s.active.addLast(job)
+    else:
+      s.prefilling.addLast(job)
+  s.observe()
+
 proc tick*(s: GenerationScheduler): GenerationTick =
   ## Decode first (one token for each selected old active row), then admit.
   ## Never starts decode on a newly admitted row until a subsequent tick.
   ## Per-tick work is bounded by row/prompt-token limits; no wall-time SLA.
   checkModel(s)
   s.decodeRound(result)
-  s.admitRound(result)
+  if s.limits.prefillChunkSize == 0: s.admitRound(result)
+  else: s.chunkRound(result)
   result.stats = s.stats()

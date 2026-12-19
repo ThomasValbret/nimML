@@ -13,6 +13,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_generation_profiles tests/test_generation_profiles.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_generation_batching tests/test_generation_batching.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_generation_scheduler tests/test_generation_scheduler.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_chunked_prefill_quant tests/test_chunked_prefill_quant.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t2 tests/test_t2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_t3 tests/test_t3.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_tensor_safety tests/test_tensor_safety.nim"
@@ -96,6 +97,7 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_generation_profiles tests/test_generation_profiles.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_generation_batching tests/test_generation_batching.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_generation_scheduler tests/test_generation_scheduler.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_chunked_prefill_quant tests/test_chunked_prefill_quant.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_t2 tests/test_t2.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_t3 tests/test_t3.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_tensor_safety tests/test_tensor_safety.nim"
@@ -230,6 +232,8 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
        " -o:build/test_generation_batching_asan tests/test_generation_batching.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_generation_scheduler_asan tests/test_generation_scheduler.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_chunked_prefill_quant_asan tests/test_chunked_prefill_quant.nim"
 
 # M8r: bornes runtime (pas de -d:release ni -d:danger).
 task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
@@ -289,6 +293,8 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_generation_batching_bounds tests/test_generation_batching.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_generation_scheduler_bounds tests/test_generation_scheduler.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_chunked_prefill_quant_bounds tests/test_chunked_prefill_quant.nim"
 
 task testPoolStress, "Stress répété du pool de threads (M8r, alternative TSan)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm " &
@@ -351,3 +357,9 @@ task benchGenerationBatching, "Compare serial and batch CPU generation throughpu
 
 task benchGenerationScheduler, "Compare serial, manual dynamic batching and the bounded scheduler":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_generation_scheduler tools/bench_generation_scheduler.nim"
+
+task benchQuantPairs, "Compare paired quantized projection kernels":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_quant_pairs tools/bench_quant_pairs.nim"
+
+task benchChunkedPrefill, "Measure chunked prefill responsiveness and throughput":
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_chunked_prefill tools/bench_chunked_prefill.nim"

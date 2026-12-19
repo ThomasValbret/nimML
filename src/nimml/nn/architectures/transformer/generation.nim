@@ -341,6 +341,87 @@ proc newGenerationSessions*(m: LanguageModelLayer; requests: openArray[Generatio
       result[i].copyLastLogits(z,j)
       result[i].finished = result[i].tokens.len >= result[i].capacity
 
+type GenerationPrefill* = ref object
+  ## Incomplete prompt state is deliberately NOT a GenerationSession.
+  ## The session is only exposed when the entire prompt has been processed.
+  session: GenerationSession
+  consumed,total: int
+  failed: bool
+
+proc beginGenerationPrefill*(m: LanguageModelLayer; r: GenerationRequest): GenerationPrefill =
+  ## Allocate independent cache state, but do not execute any prompt tokens.
+  ## Seed-only ownership is required; no mutable external RNG alias.
+  trCheck(r.rng == nil,"chunked prefill accepts seed-only requests")
+  discard validateGenerationRequest(m,r)
+  let session = prepareGenerationSession(m,r.prompt,r.capacity,r.cfg,r.policy,r.eos,
+    r.seed,nil,r.profiles)
+  GenerationPrefill(session: session,total: r.prompt.len)
+
+proc prefillProgress*(h: GenerationPrefill): tuple[consumed,total: int] =
+  trCheck(h != nil,"nil generation prefill")
+  (h.consumed,h.total)
+
+proc kvStorageBytes*(h: GenerationPrefill): int =
+  trCheck(h != nil and h.session != nil,"closed generation prefill")
+  h.session.kvStorageBytes
+
+proc advanceGenerationPrefillBatch*(handles: openArray[GenerationPrefill]; count: int) =
+  ## Uniform append length across one compatible microbatch; previous prompt
+  ## offsets may differ. No padding or RNG draws. Validate all handles before
+  ## writing; a catchable failure poisons the entire group and cannot be retried.
+  trCheck(handles.len > 0 and count > 0,"chunked prefill batch/count")
+  var seen = initHashSet[pointer]()
+  var sessions = newSeq[GenerationSession](handles.len)
+  var indices = newSeq[int](handles.len)
+  var rows = newSeq[seq[int]](handles.len)
+  for i,h in handles:
+    trCheck(h != nil and h.session != nil and not h.failed and
+      count <= h.total-h.consumed,"invalid/complete chunked prefill")
+    let id = cast[pointer](h)
+    trCheck(id notin seen,"duplicate chunked prefill")
+    seen.incl(id)
+    let ss = h.session
+    trCheck(ss.cacheUsed == h.consumed,"chunked prefill cursor mismatch")
+    checkProfiles(ss.threadProfiles)
+    if i > 0:
+      trCheck(ss.model == sessions[0].model and ss.cacheKind == sessions[0].cacheKind and
+        phaseBudget(ss,true) == phaseBudget(sessions[0],true),"incompatible chunked prefill batch")
+    case ss.cacheKind
+    of gckPaged: validateBatchAppend(ss.model,ss.paged,count)
+    of gckContiguous: validateBatchAppend(ss.model,ss.contig,count)
+    of gckAuto: trCheck(false,"unresolved chunked prefill cache")
+    sessions[i] = ss
+    indices[i] = i
+    rows[i] = ss.tokens[h.consumed..<h.consumed+count]
+  let ids = tokenIdsBatched(rows)
+  try:
+    let z = checkedLogits(batchForward(sessions,indices,ids,true),handles.len,sessions[0].vocabOf)
+    trCheck(z.shape[1] == count,"chunked prefill logits length")
+    # Only the last prompt token is needed for sampling. No intermediate
+    # logits are retained in a handle.
+    for i,h in handles:
+      if h.consumed+count == h.total: sessions[i].copyLastLogits(z,i)
+  except CatchableError:
+    for h in handles:
+      h.failed = true
+      h.session.invalidate()
+    raise
+  for h in handles:
+    h.consumed += count
+    if h.consumed == h.total:
+      h.session.finished = h.session.tokens.len >= h.session.capacity
+
+proc finishGenerationPrefill*(h: GenerationPrefill): GenerationSession =
+  ## Transfer the ready session exactly once. No new computation or cache copy.
+  trCheck(h != nil and h.session != nil and not h.failed and h.consumed == h.total,
+    "chunked prefill not ready or already taken")
+  let ss = h.session
+  let ready = if ss.cacheKind == gckPaged: languageCacheReady(ss.model,ss.paged)
+              else: languageCacheReady(ss.model,ss.contig)
+  trCheck(ready and ss.cacheUsed == h.total,"stale chunked prefill")
+  result = ss
+  h.session = nil
+
 proc checkActiveSession(s: GenerationSession; full: bool) =
   ## Also prevents single-session retry against a cache poisoned by batching.
   trCheck(s.model != nil and s.rng != nil and s.tokens.len > 0 and

@@ -128,6 +128,38 @@ proc forwardCodeRange(l: QuantLinearLayer; xRow, yRow, scales, bias: ptr Uncheck
   for j in 0..<count:
     yRow[first+j] = Scalar(sums[j]*float64(scales[first+j])+float64(bias[first+j]))
 
+proc forwardCodePair(l: QuantLinearLayer; x0,x1,y0,y1,scales,bias: ptr UncheckedArray[Scalar];
+                     first,last: int) =
+  ## Decode each code once for two independent rows. Each row accumulates
+  ## input channels in the same float64 order as forwardCodeRange.
+  var sums0,sums1: array[channelsPerTask,float64]
+  let count = last-first
+  for i in 0..<l.inF:
+    let base = i*l.outF+first
+    let a = float64(x0[i]); let b = float64(x1[i])
+    template addCode(j: int; code: float64) =
+      let w = code
+      sums0[j] += a*w
+      sums1[j] += b*w
+    if l.bits == 8:
+      for j in 0..<count: addCode(j,float64(int(l.codes[base+j])-127))
+    else:
+      var j = 0
+      if (base and 1) != 0:
+        addCode(0,float64(int(l.codes[base div 2] shr 4)-7))
+        inc j
+      while j+1 < count:
+        let code = l.codes[(base+j) div 2]
+        addCode(j,float64(int(code and 0x0F'u8)-7))
+        addCode(j+1,float64(int(code shr 4)-7))
+        j += 2
+      if j < count:
+        addCode(j,float64(int(l.codes[(base+j) div 2] and 0x0F'u8)-7))
+  for j in 0..<count:
+    let scale = float64(scales[first+j]); let b = float64(bias[first+j])
+    y0[first+j] = Scalar(sums0[j]*scale+b)
+    y1[first+j] = Scalar(sums1[j]*scale+b)
+
 proc forwardInt8Range(xRow, yRow: ptr UncheckedArray[Scalar];
                       packed: ptr UncheckedArray[int8];
                       scales, bias: ptr UncheckedArray[Scalar];
@@ -151,6 +183,32 @@ proc forwardInt8Range(xRow, yRow: ptr UncheckedArray[Scalar];
     for i in 0..<inF:
       sum += float64(xRow[i]) * float64(packed[base + i])
     yRow[j] = Scalar(sum * float64(scales[j]) + float64(bias[j]))
+
+proc forwardInt8Pair(x0,x1,y0,y1: ptr UncheckedArray[Scalar];
+                     packed: ptr UncheckedArray[int8];
+                     scales,bias: ptr UncheckedArray[Scalar];
+                     inF,first,last: int; useSimd: bool) =
+  when defined(amd64) or defined(i386):
+    if useSimd:
+      nml_int8_pair_f32(offsetPtr(y0,first),offsetPtr(y1,first),x0,x1,
+        offsetPtr(packed,first*inF),offsetPtr(scales,first),offsetPtr(bias,first),
+        inF.int64,(last-first).int64)
+      return
+  when defined(arm64) or defined(aarch64):
+    if useSimd:
+      nml_neon_int8_pair_f32(offsetPtr(y0,first),offsetPtr(y1,first),x0,x1,
+        offsetPtr(packed,first*inF),offsetPtr(scales,first),offsetPtr(bias,first),
+        inF.int64,(last-first).int64)
+      return
+  for j in first..<last:
+    var sum0,sum1 = 0.0
+    let base = j*inF
+    for i in 0..<inF:
+      let w = float64(packed[base+i])
+      sum0 += float64(x0[i])*w
+      sum1 += float64(x1[i])*w
+    y0[j] = Scalar(sum0*float64(scales[j])+float64(bias[j]))
+    y1[j] = Scalar(sum1*float64(scales[j])+float64(bias[j]))
 
 method forward*(l: QuantLinearLayer, x: Tensor): Tensor =
   trCheck(not l.training and x.shape.len in {2, 3} and x.shape[^1] == l.inF,
@@ -176,15 +234,29 @@ method forward*(l: QuantLinearLayer, x: Tensor): Tensor =
   let useSimd = (isa == isaAvx512Fma and hardwareAvx512Fma()) or
                 (isa == isaNeon and hardwareNeon())
   let tiles = (outF - 1) div channelsPerTask + 1
-  parallelForWork(rows * tiles, float64(rows)*float64(inF)*float64(outF),
+  # Pair only when there is enough projection work and enough tiles remain
+  # to occupy the current pool. Singletons and tiny/skinny matrices keep
+  # the previous row kernel. Packed SIMD needs larger matrices to amortize
+  # the second row: keep the old SIMD path below 256x256. No persistent unpack.
+  let pairRows = rows div 2 + rows mod 2
+  let paired = rows >= 2 and inF >= 64 and outF >= 64 and
+    pairRows*tiles >= parallelCapacity() and
+    (not (hasPacked and useSimd) or (inF >= 256 and outF >= 256))
+  let rowTasks = if paired: pairRows else: rows
+  parallelForWork(rowTasks * tiles, float64(rows)*float64(inF)*float64(outF),
     proc(t0, t1: int) {.gcsafe.} =
       for task in t0..<t1:
-        let r = task div tiles
+        let r = if paired: 2*(task div tiles) else: task div tiles
         let first = (task mod tiles) * channelsPerTask
         let last = min(outF, first + channelsPerTask)
         let xRow = offsetPtr(px, r * inF)
         let yRow = offsetPtr(py, r * outF)
-        if hasPacked:
+        if paired and r+1 < rows:
+          let x1 = offsetPtr(px,(r+1)*inF)
+          let y1 = offsetPtr(py,(r+1)*outF)
+          if hasPacked: forwardInt8Pair(xRow,x1,yRow,y1,pw,ps,pb,inF,first,last,useSimd)
+          else: forwardCodePair(l,xRow,x1,yRow,y1,ps,pb,first,last)
+        elif hasPacked:
           forwardInt8Range(xRow, yRow, pw, ps, pb, inF, first, last, useSimd)
         else:
           forwardCodeRange(l, xRow, yRow, ps, pb, first, last)

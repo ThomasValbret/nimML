@@ -34,8 +34,9 @@ state. See [CPU profiling](docs/CPU_PROFILING.md) and [multicore](docs/MULTICORE
 ## Multi-session generation
 
 Use the opt-in [generation scheduler](docs/GENERATION_SCHEDULER.md) for
-bounded FIFO KV admission, round-robin decoding, and independent request
-completion/cancellation on a shared model. Existing single-session and
+bounded FIFO KV admission, round-robin decoding, optional chunked prefill
+(`prefillChunkSize`), and independent request completion/cancellation on a
+shared model. Existing single-session and
 explicit batch APIs remain unchanged.
 
 ## Scope

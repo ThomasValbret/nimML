@@ -114,3 +114,16 @@ starts and incomplete tiles are handled explicitly. The serialized layout,
 scales, persistent storage, packed INT8 SIMD dispatch and quantization
 scheme are unchanged. Only a fixed-size stack accumulator is added per
 job; no unpacked persistent copy of INT4 weights is introduced.
+
+
+The multi-row path also processes pairs of input rows using a single
+weight/code traversal. Every row retains its own accumulators and the
+same summation order; the odd final row uses the original kernel.
+Dispatch requires at least two rows, dimensions >= 64 and enough output
+tiles to occupy the current scoped worker capacity. Packed INT8 has
+dedicated AVX512 and NEON pairs with the original lane reductions and
+scalar tails; for packed SIMD both dimensions must be >= 256 (smaller
+projections retain the established GEMV). Scalar packed INT8 and code-only
+INT8 use float64 accumulation. The storage and serialization contracts
+are unchanged. See [CPU profiling](CPU_PROFILING.md) for measurements and
+limitations.
