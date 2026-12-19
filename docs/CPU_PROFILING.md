@@ -702,3 +702,50 @@ case/budget checksums were rechecked on the corrected code and match that
 candidate exactly; the follow-up run overlapped test compilation and is
 not used for speed claims. A dedicated later-pivot/multi-RHS and inverse
 oracle was added, and the complete local suite rerun.
+
+## Classical workflows and CSR (2026-12-19)
+
+`tools/bench_classic_workflows.nim` compares existing dataset transform
+fitting against direct matrix fitting; and existing dense GEMM against
+the new opt-in CSR×dense kernel. AMD EPYC 9V45 x86-64, Nim 2.4.0, GCC,
+release -O3, atomic ARC, affinity CPUs 0–3, runtime auto ISA. Budgets 1
+and 4. One warmup, seven alternating-order timed pairs per shape/density
+and budget; full output checksum included in each measurement. CSR
+conversion is deliberately outside timing (preexisting reusable sparse
+matrix). Integer/binary-fraction test values allow exact comparisons.
+Raw samples (including the pilot before the sparse multi-RHS locality
+optimization) [CSV](benchmarks/classic_workflows_20261219_x86.csv).
+All 42 case/budget checksums match across paths, both campaigns, and every
+repeat.
+
+| Workload, 4 threads | Existing dense/dataset ms | CSR/matrix ms | Speedup |
+| --- | ---: | ---: | ---: |
+| Standardize fit N128 D8 | 0.042 | 0.002 | 18.81x |
+| Standardize fit N2048 D32 | 0.795 | 0.129 | 6.16x |
+| Standardize fit N8192 D128 | 4.775 | 1.935 | 2.47x |
+| Min-max fit N8192 D128 | 5.631 | 1.949 | 2.89x |
+| CSR 4096x512, 0.1%, K8 | 0.677 | 0.073 | 9.22x |
+| CSR 4096x512, 2%, K32 | 1.241 | 0.480 | 2.58x |
+| CSR 4096x512, 10%, K32 | 1.055 | 1.005 | 1.05x |
+| CSR 4096x512, 50%, K32 | 1.169 | 4.194 | 0.28x |
+
+At 1% or below, sparsity reduces work dramatically (K1 at 0.1%: ~128x
+at four threads, ~419x single-thread; very short durations/older kernel
+are sensitive to overhead and host noise). At 2%, K8 ~5.04x and K32
+~2.58x four threads. At 50%, K8/K32 are slower than dense GEMM despite
+the multi-RHS locality change improving the pilot's 50% K32 time
+from 10.0 to 4.19 ms (not a formal isolated optimization benchmark).
+At 10% K32 approximately break-even; no automatic density dispatch
+or general sparse speed claim. In the 0.1% case N4096 D512 with 2073
+nonzeros CSR payload 57,652 bytes vs 8,388,608 bytes dense (~145x less);
+at 50% CSR payload exceeds dense. No conversion/total RSS measurement.
+Choose the representation and thread budget based on repeated target
+workloads. These are synthetic x86 results, not ARM64 hardware numbers.
+
+For transform fits the gain is eliminating per-row Dataset copies, not
+multicore acceleration. Both APIs retain exactly the same numerical
+statistics; final benchmark speedups range 2.34–19.52x. Absolute times
+for small shapes are very short, so compare real workloads. No change
+to the existing fit or dense GEMM path. No dataset-scale NB quality or
+training throughput benchmark is claimed; analytical and deterministic
+tests cover the new model.

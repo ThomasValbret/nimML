@@ -110,3 +110,42 @@ proc standardizeTransform*(p: StandardizeParams): TransformFn =
 
 proc minMaxTransform*(p: MinMaxParams): TransformFn =
   result = proc(x: Tensor): Tensor {.gcsafe.} = applyMinMax(x, p)
+
+# Dense matrix fit paths: same statistics and order, no get(i) tensor copies.
+proc fitStandardizeMatrix*(x:Tensor):StandardizeParams =
+  if x==nil or x.shape.len!=2 or x.shape[0]<=0 or x.shape[1]<=0:
+    raise newException(ValueError,"standardize: expected nonempty matrix")
+  let x=x.contiguous
+  let n=x.shape[0]; let d=x.shape[1]
+  result.mean=empty([d]); result.std=empty([d])
+  result.preciseMean=zerosOf[float64]([d])
+  let m2=zerosOf[float64]([d])
+  let pm=result.preciseMean.basePtr; let pv=m2.basePtr; let px=x.basePtr
+  for i in 0..<n:
+    for j in 0..<d:
+      let v=float64(px[i*d+j])
+      if not finite(v): raise newException(ValueError,"standardize: non-finite value")
+      let delta=v-pm[j]
+      pm[j]+=delta/float64(i+1)
+      pv[j]+=delta*(v-pm[j])
+  for j in 0..<d:
+    result.mean.basePtr[j]=Scalar(pm[j])
+    let sd=sqrt(max(0.0,pv[j])/float64(n))
+    result.std.basePtr[j]=if sd<1e-7: 1'f32 else: Scalar(sd)
+
+proc fitMinMaxMatrix*(x:Tensor):MinMaxParams =
+  if x==nil or x.shape.len!=2 or x.shape[0]<=0 or x.shape[1]<=0:
+    raise newException(ValueError,"minmax: expected nonempty matrix")
+  let x=x.contiguous
+  let n=x.shape[0]; let d=x.shape[1]
+  result.lo=empty([d]); result.hi=empty([d])
+  let lo=result.lo.basePtr; let hi=result.hi.basePtr; let px=x.basePtr
+  for j in 0..<d: lo[j]=Inf; hi[j]= -Inf
+  for i in 0..<n:
+    for j in 0..<d:
+      let v=px[i*d+j]
+      if not finite(v): raise newException(ValueError,"minmax: non-finite value")
+      if v<lo[j]: lo[j]=v
+      if v>hi[j]: hi[j]=v
+  for j in 0..<d:
+    if float64(hi[j])-float64(lo[j])<1e-7: hi[j]=lo[j]+1'f32
