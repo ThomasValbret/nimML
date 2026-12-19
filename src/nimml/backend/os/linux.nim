@@ -10,6 +10,21 @@ type LinuxCpuSet {.importc: "cpu_set_t", header: "<sched.h>".} = object
 
 proc linuxCpuZero(set: var LinuxCpuSet) {.importc: "CPU_ZERO", header: "<sched.h>".}
 proc linuxCpuSetBit(cpu: cint; set: var LinuxCpuSet) {.importc: "CPU_SET", header: "<sched.h>".}
+proc pthread_getaffinity_np(thread: Pthread; cpusetsize: csize_t;
+                            cpuset: ptr LinuxCpuSet): cint {.
+  importc: "pthread_getaffinity_np", header: "<pthread.h>".}
+proc linuxCpuCount(set: var LinuxCpuSet): cint {.importc: "CPU_COUNT", header: "<sched.h>".}
+
+proc availableLogicalCpus*(): int =
+  ## Current thread's allowed CPUs, inherited by a newly created pool.
+  ## Fall back to the OS count if the fixed-size Linux mask is unavailable.
+  var mask: LinuxCpuSet
+  linuxCpuZero(mask)
+  if pthread_getaffinity_np(pthread_self(), csize_t(sizeof(mask)), addr mask) == 0:
+    let count = int(linuxCpuCount(mask))
+    if count > 0: return count
+  max(1, countProcessors())
+
 proc pthread_setaffinity_np(thread: Pthread; cpusetsize: csize_t;
                             cpuset: ptr LinuxCpuSet): cint {.
   importc: "pthread_setaffinity_np", header: "<pthread.h>".}

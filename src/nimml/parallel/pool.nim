@@ -43,6 +43,31 @@ type
     id: int
 
 var inWorker {.threadvar.}: bool
+var tlBudget {.threadvar.}: int ## 0 = full configured pool, otherwise a ceiling.
+
+proc threadBudgetLimit*(): int {.inline.} =
+  ## Scoped ceiling on total participating threads; 0 means no extra limit.
+  tlBudget
+
+proc enterThreadBudget(threads: int): int =
+  ## A scope may narrow, never widen, an enclosing scope. Returns previous cap.
+  if threads < 1:
+    raise newException(ValueError, "thread budget must be positive")
+  result = tlBudget
+  tlBudget = if tlBudget == 0: threads else: min(tlBudget, threads)
+
+proc leaveThreadBudget(previous: int) =
+  ## Restore only the value returned by enterThreadBudget.
+  tlBudget = previous
+
+template withThreadBudget*(threads: int; body: untyped): untyped =
+  ## Limit participants on this caller without replacing its pool, context,
+  ## RNG or memory account. Other callers are unaffected.
+  block:
+    let previous = enterThreadBudget(threads)
+    try: body
+    finally: leaveThreadBudget(previous)
+
 ## Override TLS : `ExecutionContext` / `withContext` (évite le pool défaut process).
 var tlPoolOverride {.threadvar.}: ThreadPool
 var
@@ -186,11 +211,11 @@ proc parallelForChunks*(p: ThreadPool, nTasks: int, fn: JobFn) {.gcsafe.} =
   if inWorker:
     fn(0,nTasks)
     return
-  if nTasks==1:
+  if nTasks == 1 or tlBudget == 1:
     # Explicit pool submissions remain serialized with shutdown/other callers.
     acquire(p.submitLock)
     inWorker=true
-    try: fn(0,1)
+    try: fn(0,nTasks)
     finally:
       inWorker=false
       release(p.submitLock)
@@ -205,7 +230,9 @@ proc parallelForChunks*(p: ThreadPool, nTasks: int, fn: JobFn) {.gcsafe.} =
       finally: inWorker = false
       return
     {.cast(gcsafe).}:
-      let activeWorkers = min(p.gN,nTasks-1)
+      let activeWorkers =
+        if tlBudget > 0: min(min(p.gN,nTasks-1),tlBudget-1)
+        else: min(p.gN,nTasks-1)
       let total = activeWorkers + 1
       let q = nTasks div total
       let r = nTasks mod total
@@ -290,12 +317,17 @@ proc parallelForChunks*(nTasks: int, fn: JobFn) {.gcsafe.} =
 proc parallelFor*(n: int, fn: JobFn) {.gcsafe.} =
   parallelFor(resolvePool(), n, fn)
 
+proc insidePoolJob*(): bool {.inline.} =
+  ## True for workers and for the caller while it executes a pool job.
+  inWorker
+
 proc parallelCapacity*(): int {.gcsafe.} =
   ## Configured budget without starting worker threads. Nested calls serialize.
   if inWorker: return 1
   let p = resolvePool()
-  if p.targetWorkers >= 0: 1 + min(p.targetWorkers, MaxWorkers)
-  else: min(countProcessors(), MaxWorkers + 1)
+  let configured = if p.targetWorkers >= 0: 1 + min(p.targetWorkers, MaxWorkers)
+                   else: min(max(1,countProcessors()), MaxWorkers + 1)
+  if tlBudget > 0: min(configured,tlBudget) else: configured
 
 proc parallelForWork*(nTasks: int, estimatedWork: float64, fn: JobFn) {.gcsafe.} =
   ## Independent tasks with an estimate of scalar work, not just task count.
