@@ -189,3 +189,37 @@ sufficient free slots for every timed cached step. Use `decodeTokens = 0`
 for prefill. As for single-session profiling, adoption is explicit; calibrate
 the expected group size and workload and use compatible budgets on sessions
 that should share a microbatch. See [CPU_PROFILING.md](CPU_PROFILING.md).
+
+
+## Resumable prefill (optional)
+
+Most callers should use the scheduler with `prefillChunkSize`, or the
+existing whole-prompt constructors. For a custom controller:
+
+```nim
+let h = beginGenerationPrefill(model,
+  generationRequest([1, 2, 3, 4, 5], 64, seed = 42))
+advanceGenerationPrefillBatch([h], 2)
+echo h.prefillProgress() # (consumed: 2, total: 5)
+advanceGenerationPrefillBatch([h], 3)
+let session = finishGenerationPrefill(h)
+echo session.generateN(4)
+```
+
+- A handle owns independent, seed-only cache state and the prompt; no
+  prompt execution at construction. Only the complete handle can transfer
+  its ready session once; no RNG draw or KV copy during prefill.
+- Each advance executes a common positive append length, with independent
+  prior offsets, for handles of the same model, resolved cache kind and
+  adopted prefill thread budget. Duplicate, stale or completed handles,
+  oversized counts and incompatible groups fail preflight. The controller
+  chooses grouping and row/token limits; the low-level API does not impose
+  a scheduler quota.
+- Only final prompt logits are retained. A catchable computation error
+  invalidates every cache in the executing microbatch. Never retry a
+  poisoned handle; discard it. Abandoning a handle releases its cache
+  when the last reference is dropped. Use `kvStorageBytes(h)` to observe
+  the currently allocated payload. Same model ownership rules as sessions.
+- Results agree within the existing evaluation tolerance, with exact
+  seeded token parity checked on fixtures; arbitrary batch-size/ISA
+  trajectories are not promised bit-identical.

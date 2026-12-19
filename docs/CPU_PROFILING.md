@@ -357,3 +357,114 @@ token:
 [Sampling CSV](benchmarks/greedy_sampling_20261219_x86.csv). This is
 sampler-only, not a 20× LM inference claim. Timings are local observations
 not CI pass/fail gates or a cross-machine performance guarantee.
+
+## Paired quantized projections and optional chunked prefill (lot 8)
+
+Base: `5f08eda95c7bfbc53b1ea7d8c37b0f1a7444b870`. Same Nim 2.4.0
+release build on AMD EPYC 9V74, CPUs 0–3, four worker budget,
+hardware AVX512/FMA. Two ABBA campaigns: the pilot paired packed SIMD
+at dimensions >=64, the qualified candidate retains that kernel only
+at dimensions >=256 in both axes; all other pairing still requires
+dimensions >=64 and sufficient output tiles to occupy the current pool.
+No permanent weight unpacking. The benchmark checks each result against
+the same layer's singleton projection (2e-6 relative/absolute mixture).
+Run the same source on the base and candidate:
+
+```sh
+nimble benchQuantPairs
+taskset -c 0-3 ./build/bench_quant_pairs 3 4
+taskset -c 0-3 ./build/bench_chunked_prefill 4 5
+```
+
+[Direct results, all raw samples, pilot and qualified](benchmarks/quant_pairs_20261219_x86.csv).
+Shapes 65x97, 256x256, 512x1024, 1024x4096; rows 1/2/4/8/17,
+scalar and auto, packed and code-only INT8, INT4 codes. Repeated calls
+per sample chosen to target 16M multiply-adds (1..100 calls);
+three timed samples per case per round. Each speedup is base median /
+candidate median, then median across rows >=2 and shapes. For packed
+SIMD the 65x97 shape is excluded from the paired-kernel comparison
+because the qualified candidate deliberately retains the original
+kernel there. The combined column uses both campaigns only for
+configurations whose dispatch was unchanged between candidates.
+
+| Projection | Qualified median speedup | Combined median | Combined range |
+|---|---:|---:|---:|
+| INT4 scalar | 1.65x | 1.62x | 1.31–2.60x |
+| INT4 auto | 1.47x | 1.42x | 1.10–2.90x |
+| INT8 code-only scalar | 1.73x | 1.71x | 1.25–2.38x |
+| INT8 code-only auto | 1.24x | 1.49x | 1.12–2.13x |
+| INT8 packed scalar | 1.45x | 1.59x | 1.05–2.64x |
+| INT8 packed auto (>=256x256) | 0.97x | 1.14x | 0.97–1.32x |
+
+The packed-auto result is **uncertain**, not evidence of universal gain:
+the qualified-only campaign gave a 0.83–1.16x range; its combined
+result benefits from faster pilot and second-round measurements of
+the same large-shape kernel. A singleton (which never pairs) comparison
+itself had median 0.94x in that qualified campaign, indicative of host
+variation. For example, code-only INT8 auto 1024x4096 with 8 rows
+gave 28.23 then 5.37 ms on the candidate and 8.10/8.08 on the base.
+Raw samples are preserved; no performance CI thresholds or broad
+universal acceleration claim. On this evidence packed SIMD is restricted
+to larger shapes, where the combined measurements show a modest gain;
+ARM64 timings remain unmeasured.
+
+### Chunked prefill responsiveness
+
+[Raw samples](benchmarks/chunked_prefill_20261219_x86.csv).
+Same candidate code, same two-layer GQA RMS/SwiGLU synthetic LM width
+256/vocab 2048, 24 decode tokens from a short eight-token prompt already
+active, then a 128-token prompt with another eight decode tokens.
+Both capacity reservations fit quota, page size 16, greedy, fixed seed.
+Compare chunk size 0 (whole prompt), 16 or 32 (one slice of the long
+prompt per tick). Five rotating trials each; exact emitted tokens match
+the whole-prompt oracle in all trials. Median of total time, longest
+tick, gap between delivered short-request tokens (including first gap),
+and time until the long prompt is ready, all milliseconds.
+
+| Precision | Chunk | Longest tick | Total | Long prompt ready |
+|---|---:|---:|---:|---:|
+| F32 | off | 18.29 | 58.54 | 18.29 |
+| F32 | 16 | 5.57 | 67.64 | 41.84 |
+| F32 | 32 | 7.93 | 62.54 | 28.90 |
+| INT4 | off | 54.57 | 91.55 | 54.57 |
+| INT4 | 16 | 12.29 | 115.11 | 86.31 |
+| INT4 | 32 | 22.75 | 109.93 | 80.41 |
+| INT8 | off | 15.15 | 32.70 | 15.15 |
+| INT8 | 16 | 3.58 | 37.94 | 25.25 |
+| INT8 | 32 | 5.46 | 34.69 | 19.47 |
+
+The 16-token mode reduced the maximum tick by 3.28–4.44x,
+but total work took 15.6–25.7% longer, and prompt readiness was
+delayed; the maximum short-token delivery gap closely matched the tick
+measurement. Observed peak KV payload 163,840 bytes off versus 180,224
+bytes chunked, due to different lifetime overlap (not a smaller KV
+reservation). Explicit QoS/throughput tradeoff, not a latency SLA:
+work per tick is bounded in tokens and rows rather than wall time.
+No auto-enable or change to the original scheduler's default.
+
+### End-to-end multi-session quantized generation
+
+[All raw samples](benchmarks/quant_generation_20261219_x86.csv).
+Same `bench_generation_batching` executable source on both revisions,
+width 256, vocab 2048, prompt 64, 8 decode tokens, paged KV, batches
+1/2/4/8 with uniform and ragged prompts, four pinned CPUs, three rotated
+samples in each of two ABBA rounds on the qualified code. The pilot
+measurements are separately labelled in the CSV. Same seeded greedy
+tokens as the serial oracle within each run; same KV payload across
+revisions. Ratios are base median / qualified median of six samples,
+then median across eight workload/batch cases per mode.
+
+| Precision | Mode | Prefill | Decode |
+|---|---|---:|---:|
+| INT4 | sequential sessions | 1.58x | 0.94x |
+| INT4 | explicit batch | 1.37x | 1.23x |
+| INT8 | sequential sessions | 0.94x | 0.94x |
+| INT8 | explicit batch | 0.97x | 0.97x |
+
+In INT4, the prefill gain is clear and multi-session decode benefits
+when B>=2 (1.15–1.68x); singleton decode cannot use the paired kernel.
+The INT8 end-to-end numbers do **not** establish a speedup: batch
+prefill 0.87–1.35x and decode 0.89–1.07x, while serial baselines also
+varied. This is consistent with the mixed packed SIMD isolated data;
+do not generalize to real weights or ARM64. The scheduler's chunk
+option was off throughout this comparison.

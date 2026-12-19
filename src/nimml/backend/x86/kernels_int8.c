@@ -32,6 +32,35 @@ void nml_int8_gemv_f32(float* y, const float* x, const int8_t* w,
   }
 }
 
+/* Two independent GEMV rows, same reductions and tails as the single row. */
+void nml_int8_pair_f32(float* y0, float* y1, const float* x0, const float* x1,
+                        const int8_t* w, const float* scales, const float* bias,
+                        long long inF, long long outF) {
+  for (long long j = 0; j < outF; ++j) {
+    const int8_t* wrow = w + j * inF;
+    long long i = 0;
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, b0 = a0, b1 = a0;
+    for (; i + 32 <= inF; i += 32) {
+      __m512 wf = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
+          _mm_loadu_si128((const __m128i*)(wrow+i))));
+      __m512 wg = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
+          _mm_loadu_si128((const __m128i*)(wrow+i+16))));
+      a0 = _mm512_fmadd_ps(_mm512_loadu_ps(x0+i),wf,a0);
+      a1 = _mm512_fmadd_ps(_mm512_loadu_ps(x0+i+16),wg,a1);
+      b0 = _mm512_fmadd_ps(_mm512_loadu_ps(x1+i),wf,b0);
+      b1 = _mm512_fmadd_ps(_mm512_loadu_ps(x1+i+16),wg,b1);
+    }
+    float a = _mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+    float b = _mm512_reduce_add_ps(_mm512_add_ps(b0,b1));
+    for (; i < inF; ++i) {
+      a += x0[i]*(float)wrow[i];
+      b += x1[i]*(float)wrow[i];
+    }
+    y0[j] = a*scales[j]+bias[j];
+    y1[j] = b*scales[j]+bias[j];
+  }
+}
+
 void nml_vnni_gemv_u8i8(float* y, const uint8_t* x_u8, const int8_t* w,
                         const float* scales, const float* bias,
                         long long inF, long long outF, float xScale) {
