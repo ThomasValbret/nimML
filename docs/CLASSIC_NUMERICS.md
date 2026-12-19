@@ -31,7 +31,7 @@ let xsv = leastSquares(a, b, lsSVD, rcond=1e-8)
   choose `lsSVD`; directions below the internal FP64 relative floor
   (about 1e-15 in singular-value ratio) are already treated as zero.
   Explicit `lsQR` rejects a detected rank deficiency.
-- `solve` and `luSolve` also accept matrix RHS; LU retains its original
+- `solve` and `luSolve` also accept matrix RHS and apply the full pivot permutation before forward substitution; LU retains its original
   pivot threshold. `eigh` uses a relative Frobenius off-diagonal tolerance
   and checks symmetry. Neither Jacobi implementation returns silently
   unconverged factors. Results outside finite Float32 are rejected by

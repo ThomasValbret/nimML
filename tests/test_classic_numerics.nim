@@ -105,6 +105,12 @@ for ctx in [mono,multi,auto]:
     let a=data([2,2],[0'f32,2,1,3])
     let rhs=data([2,2],[4'f32,8,7,15])
     close(solve(a,rhs),data([2,2],[1'f32,3,2,4]))
+    # A later pivot swaps already-computed L entries: all swaps must
+    # precede forward substitution. Historical interleaving is incorrect.
+    let laterPivot=data([3,3],[4'f32,1,1,1,0,1,2,4,0])
+    let twoRhs=data([3,2],[9'f32,17,4,6,10,4])
+    close(solve(laterPivot,twoRhs),data([3,2],[1'f32,4,2,-1,3,2]),absTol=1e-6)
+    close(mult(laterPivot,inv(laterPivot)),eye(3),absTol=1e-6)
     let ar=data([3,2],[1'f32,1,2,2,3,3])
     close(leastSquares(ar,data([3],[2'f32,4,6])),data([2],[1'f32,1]))
     var rejected=false

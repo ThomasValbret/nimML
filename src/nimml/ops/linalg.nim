@@ -66,9 +66,12 @@ proc luSolve*(x, LU: Tensor, pivot: seq[int]) =
   for k in 0..<n:
     if pivot[k] < k or pivot[k] >= n or pl[k*n+k] == 0:
       raise newException(ValueError,"luSolve: invalid pivot or singular LU")
+  # lu swaps complete rows, including the already computed columns of L.
+  # Apply the complete permutation P before forward substitution with L.
   for k in 0..<n:
     if pivot[k] != k:
       for c in 0..<nr: swap(px[k*nr+c],px[pivot[k]*nr+c])
+  for k in 0..<n:
     for c in 0..<nr:
       let yk=px[k*nr+c]
       if yk != 0:

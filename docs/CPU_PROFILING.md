@@ -694,3 +694,11 @@ general-purpose LAPACK substitute.
 These are synthetic local measurements, not guaranteed speedups, and not
 hardware results on ARM64. Do not select a global thread count from this
 table alone.
+
+Follow-up LU correctness fix: the timing campaign above used commit
+`0528afe48598e5c326a53d9b37e4d55260c48425`, before correcting the
+application of successive pivot swaps in LU forward substitution. All 56
+case/budget checksums were rechecked on the corrected code and match that
+candidate exactly; the follow-up run overlapped test compilation and is
+not used for speed claims. A dedicated later-pivot/multi-RHS and inverse
+oracle was added, and the complete local suite rerun.
