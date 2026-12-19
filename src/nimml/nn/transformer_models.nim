@@ -2,4 +2,5 @@
 import ./architectures/transformer/models
 import ./architectures/transformer/objectives
 import ./architectures/transformer/generation
-export models, objectives, generation
+import ./architectures/transformer/generation_scheduler
+export models, objectives, generation, generation_scheduler

@@ -31,6 +31,13 @@ Use `profileCpuThreads` and `withProfiledThreads` to choose workload-specific
 thread budgets without changing the default behaviour or recreating a model's
 state. See [CPU profiling](docs/CPU_PROFILING.md) and [multicore](docs/MULTICORE.md).
 
+## Multi-session generation
+
+Use the opt-in [generation scheduler](docs/GENERATION_SCHEDULER.md) for
+bounded FIFO KV admission, round-robin decoding, and independent request
+completion/cancellation on a shared model. Existing single-session and
+explicit batch APIs remain unchanged.
+
 ## Scope
 
 Float32 tensors with a safe public view API and an explicit expert path (`docs/TENSOR_SAFETY.md`), strided views, GEMM and linear algebra, dynamic autograd, conventional neural layers (including BatchNorm1D and classic Embedding), optimizers, data loaders, metrics and classical ML. High-level training in the core (`configure`, `fit` / `evaluate` / `predict`, callbacks, interchangeable metrics, model save/load) with direct access to layers, gradients and kernels. Transformer sequence layers, MHA/GQA/MQA, RoPE/ALiBi, GPT-like, encoder classifier and encoder-decoder, KV caching, BPE/WordPiece, reference INT4/INT8 projections, local F32 SafeTensors subset.

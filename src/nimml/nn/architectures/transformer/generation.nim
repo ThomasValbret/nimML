@@ -77,11 +77,14 @@ proc setGenerationThreadProfiles*(s: GenerationSession;
   checkProfiles(profiles)
   s.threadProfiles = profiles
 
-proc generationThreadBudgets*(s: GenerationSession): tuple[prefill, decode: int] =
+proc generationThreadBudgets*(profiles: GenerationThreadProfiles): tuple[prefill, decode: int] =
   ## (0, 0) means no session-specific caps.
-  if s.threadProfiles.enabled:
-    (s.threadProfiles.prefill.recommendedThreads, s.threadProfiles.decode.recommendedThreads)
+  if profiles.enabled:
+    (profiles.prefill.recommendedThreads, profiles.decode.recommendedThreads)
   else: (0, 0)
+
+proc generationThreadBudgets*(s: GenerationSession): tuple[prefill, decode: int] =
+  generationThreadBudgets(s.threadProfiles)
 
 template withGenerationBudget(s: GenerationSession; phase: untyped; body: untyped) =
   ## The public entry point validates before any session mutation.
@@ -221,6 +224,33 @@ proc generationRequest*(prompt: openArray[int]; capacity: int;
                         profiles = GenerationThreadProfiles()): GenerationRequest =
   GenerationRequest(prompt: @prompt,capacity: capacity,cfg: cfg,policy: policy,
     eos: eos,seed: seed,rng: rng,profiles: profiles)
+
+proc validateGenerationRequest*(m: LanguageModelLayer; r: GenerationRequest):
+    GenerationCacheKind =
+  ## Allocation-free validation for admission controllers. Match the ordinary
+  ## session's resolved cache and check sampler/profile metadata up front.
+  trCheck(m != nil and r.prompt.len > 0 and r.capacity >= r.prompt.len and
+    r.capacity <= m.backbone.position.maxLen and r.eos >= -1 and
+    r.eos < m.backbone.embedding.vocab and r.policy.pageSize > 0,
+    "generation request dimensions/eos")
+  for id in r.prompt:
+    trCheck(id >= 0 and id < m.backbone.embedding.vocab, "prompt token")
+  discard samplingConfig(r.cfg.temperature,r.cfg.topK,r.cfg.topP,r.cfg.minP,
+    r.cfg.repetitionPenalty,r.cfg.frequencyPenalty,r.cfg.presencePenalty,r.cfg.typicalP)
+  checkProfiles(r.profiles)
+  let est = estimateContiguousLanguageCacheBytes(m,1,r.capacity)
+  result = resolveCacheKind(r.policy,r.capacity,est)
+  if result == gckPaged:
+    trCheck(r.policy.pageSize <= r.capacity,"pageSize larger than capacity")
+
+proc estimateGenerationKVBytes*(m: LanguageModelLayer; r: GenerationRequest): int =
+  ## Full-lifetime KV payload reservation, conservatively including even the
+  ## final slot which may not be written when generation stops on EOS/capacity.
+  let kind = validateGenerationRequest(m,r)
+  if kind == gckPaged:
+    estimatePagedLanguageCacheBytes(m,1,r.capacity,r.policy.pageSize)
+  else:
+    estimateContiguousLanguageCacheBytes(m,1,r.capacity)
 
 const DefaultGenerationBatchSize* = 8
 

@@ -18,13 +18,14 @@ type
     width: int
     ring*: bool ## when true, overwrite oldest slots once capacity is full
     pages: seq[KvPage]
+    allocatedPages: int ## committed K/V pairs; O(1) accounting
     ## Ring absolute write cursor (monotone); logical length capped at capacity.
     absPos*: int
     ## Compteur de `materialize` (tests M-ATTN : doit rester 0 sur le chemin chaud).
     materializeCalls*: int
 
 proc pageCountFor(capacity, pageSize: int): int =
-  (capacity + pageSize - 1) div pageSize
+  1 + (capacity - 1) div pageSize
 
 proc newPagedKVCache*(l: AttentionLayer; batch, capacity: int;
                       pageSize = 16; revision = 0'u64;
@@ -42,13 +43,13 @@ proc reset*(c: PagedKVCache, revision: uint64) =
   c.absPos = 0
   c.revision = revision
   c.materializeCalls = 0
+  c.allocatedPages = 0
   for i in 0..<c.pages.len:
     c.pages[i].keys = nil
     c.pages[i].values = nil
 
 proc pagesAllocated*(c: PagedKVCache): int =
-  for p in c.pages:
-    if p.keys != nil: inc result
+  c.allocatedPages
 
 proc pagedKVStorageBytes*(c: PagedKVCache): int =
   ## Bytes actually held by allocated pages (not the unused capacity).
@@ -58,8 +59,12 @@ proc pagedKVStorageBytes*(c: PagedKVCache): int =
 proc ensurePage(c: PagedKVCache, pageIdx: int) =
   trCheck(pageIdx >= 0 and pageIdx < c.pages.len, "page index")
   if c.pages[pageIdx].keys != nil: return
-  c.pages[pageIdx].keys = zeros([c.batch, c.pageSize, c.width])
-  c.pages[pageIdx].values = zeros([c.batch, c.pageSize, c.width])
+  # Publish a page only once BOTH allocations have succeeded. A memory
+  # limit error between them must not leave a half-page visible on retry.
+  let keys = zeros([c.batch,c.pageSize,c.width])
+  let values = zeros([c.batch,c.pageSize,c.width])
+  c.pages[pageIdx] = KvPage(keys: keys,values: values)
+  inc c.allocatedPages
 
 proc logicalIndex(c: PagedKVCache, absIndex: int): int =
   ## Map absolute write index to a slot in [0, capacity).

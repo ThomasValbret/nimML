@@ -295,3 +295,65 @@ performance measurements yet. Timings are not CI pass/fail gates.
 Calibrate the whole batch with `generationBatchCpuProbeFactory` instead
 of assuming a single-request recommendation holds at every batch size.
 See [GENERATION_SESSION.md](GENERATION_SESSION.md).
+
+## Dynamic scheduler and greedy sampling (lot 7)
+
+`nimble benchGenerationScheduler` runs the enclosed benchmark; for the
+measurement below we built the same source on the preceding revision
+`f88e991f726ff13cd4b37b7e901132928674689b` and this lot:
+
+```sh
+taskset -c 0-3 ./build/bench_generation_scheduler --threads=4 --reps=3 --width=128 --vocab=2048 --requests=16
+taskset -c 0 ./build/bench_generation_scheduler --sampling --reps=5
+```
+
+AMD EPYC 9V74, Nim 2.4.0, runtime AVX512/FMA, release, four pinned CPUs
+(one for sampling). Synthetic 2-layer RMS/SwiGLU GQA model, width 128,
+vocab 2048, 16 independent queued requests, 32/39/46-token prompts and
+4/8/12/16 new tokens (160 total), page size 8, greedy, compact INT8/INT4.
+Compare serial generation, a manual caller-managed dynamic batch loop,
+and the new scheduler (same maximum active count 4 or 8, no artificial
+budget blockage). Model construction outside timing. Three rotated trial
+orders on each version, baseline run before candidate; all trials verify
+the exact same generated tokens as the serial oracle. The raw per-trial
+samples are in [scheduler CSV](benchmarks/generation_scheduler_20261219_x86.csv).
+
+Wall time includes admission, prefill, decode and collection (milliseconds,
+lower is better). Ratios compare same-revision sequential and manual
+paths with the scheduler.
+
+| Precision | Active cap | Previous manual | Current serial | Current manual | Scheduler | Serial / scheduler |
+|---|---:|---:|---:|---:|---:|---:|
+| F32 | 4 | 138.64 | 141.22 | 99.42 | 97.04 | 1.46× |
+| F32 | 8 | 115.26 | 137.07 | 75.52 | 74.63 | 1.84× |
+| INT8 | 4 | 115.10 | 93.54 | 71.32 | 71.96 | 1.30× |
+| INT8 | 8 | 102.27 | 94.64 | 60.54 | 60.02 | 1.58× |
+| INT4 | 4 | 252.07 | 271.71 | 222.16 | 200.65 | 1.35× |
+| INT4 | 8 | 240.22 | 276.28 | 199.81 | 190.93 | 1.45× |
+
+Current manual/scheduler ratio 0.99–1.11×: no material overhead apparent
+in this small workload, **not** evidence that the controller alone makes
+model kernels faster. Previous manual/scheduler 1.26–1.70× includes the
+greedy sampling improvement and page bookkeeping changes; the previous
+revision was run separately, so noise matters. Measured peak allocated KV
+payload was identical for the current manual and scheduler cases (114,688
+or 204,800 bytes, respectively; reservations are larger). Policy and
+budget enforcement are qualified in functional tests, not inferred from
+timings. No real-weight or ARM64 measurements yet.
+
+The no-penalty greedy path now selects the finite maximum in one scan
+rather than allocating ranking arrays and sorting all logits. Tie-break
+still selects the smallest token index, every logit is checked for
+finiteness, RNG is unchanged; history penalties and non-greedy paths
+retain the previous ranking code. The isolated benchmark executes 32
+selections per sample, five samples, identical seeded logits and expected
+token:
+
+| Vocab | Previous ms | Current ms | Speedup |
+|---:|---:|---:|---:|
+| 32,000 | 72.409 | 3.591 | 20.16× |
+| 128,000 | 348.301 | 14.277 | 24.40× |
+
+[Sampling CSV](benchmarks/greedy_sampling_20261219_x86.csv). This is
+sampler-only, not a 20× LM inference claim. Timings are local observations
+not CI pass/fail gates or a cross-machine performance guarantee.

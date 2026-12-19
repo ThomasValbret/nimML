@@ -156,9 +156,10 @@ shutdown(ctx)
 - `maxBatchSize` (default 8) caps rows per model execution, **not** total
   session memory. Each session's capacity and policy still apply; choose
   the microbatch size according to workspace memory and throughput needs.
-  No global admission controller, background scheduler, or async server
-  is supplied. Do not execute simultaneous calls on the same mutable model
-  or sessions, including from the callback.
+  For bounded automatic admission and round-robin service, use the separate
+  [generation scheduler](GENERATION_SCHEDULER.md). No background request
+  thread or async server is supplied. Do not execute simultaneous calls on
+  the same mutable model or sessions, including from the callback.
 - Return values follow input order; `stepBatch` returns -1 for previously
   finished sessions. EOS or reaching capacity terminates only that row.
   `generateBatchN` and `streamBatch` emit no padding or inactive tokens.
