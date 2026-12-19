@@ -4,6 +4,7 @@
 import std/[math, algorithm]
 import ../core/[alloc, tensor]
 import ../data/rng
+import ../parallel/pool
 
 const MaxTreeDepth* = 64
 
@@ -113,62 +114,88 @@ proc chooseSplit(t: DecisionTree, X, y: Tensor, idx: seq[int],
     shuffle(t.rng, order)
     feats = order[0 ..< t.maxFeatures]
 
-  var bestGain = 1e-10
-  var bestFeat = -1
-  var bestThr: float32 = 0
-  var bestPos = -1
-  var bestSorted: seq[int] = @[]
-
-  let nClass = classVals.len
-  for feat in feats:
-    let f = feat
-    var sortedIdx = idx
-    sort(sortedIdx, proc(a, b: int): int =
-      cmp(px[a * D + f], px[b * D + f]))
-    var countsL = newSeq[int](nClass)
-    var sumL: float64 = 0
-    var sumL2: float64 = 0
-    for pos in 0..<sortedIdx.len - 1:
-      let i = sortedIdx[pos]
-      if t.kind == tkClassify:
-        let k = findClass(classVals, int(py[i * strideY]))
-        doAssert k >= 0
-        inc countsL[k]
-      else:
-        let v = float64(py[i * strideY])
-        sumL += v
-        sumL2 += v * v
-      let nxt = sortedIdx[pos + 1]
-      if px[i * D + f] == px[nxt * D + f]: continue
-      let nL = pos + 1
-      let nR = sortedIdx.len - nL
-      var gain: float64
-      if t.kind == tkClassify:
+  # Each feature can be sorted/scanned independently. The caller selected
+  # the feature subset in historical RNG order; reduce worker winners by
+  # range start, preserving first-feature/first-threshold ties.
+  type Winner = object
+    gain: float64
+    feat,pos: int
+    thr: Scalar
+    sorted: seq[int]
+  let nClass=classVals.len
+  let kind=t.kind
+  var winners=newSeq[Winner](feats.len)
+  if feats.len==0: return
+  let pw=cast[ptr UncheckedArray[Winner]](addr winners[0])
+  parallelForWork(feats.len,float64(feats.len)*float64(idx.len)*8.0,
+    proc(first,last:int) {.gcsafe.} =
+      var bestGain=1e-10
+      var bestFeat = -1
+      var bestPos = -1
+      var bestThr: Scalar=0
+      var bestSorted: seq[int]
+      for featureIndex in first..<last:
+        let f = feats[featureIndex]
+        var sortedIdx = idx
+        sort(sortedIdx, proc(a, b: int): int =
+          cmp(px[a * D + f], px[b * D + f]))
+        var countsL = newSeq[int](nClass)
         var countsR = newSeq[int](nClass)
-        for c in 0..<nClass: countsR[c] = classTot[c] - countsL[c]
-        let gL = gini(countsL, nL)
-        let gR = gini(countsR, nR)
-        let nLf = float64(nL)
-        let nRf = float64(nR)
-        let nT = nLf + nRf
-        gain = curImp - (nLf / nT) * gL - (nRf / nT) * gR
-      else:
-        let nLf = float64(nL)
-        let nRf = float64(nR)
-        let nT = nLf + nRf
-        let sumR = sumAll - sumL
-        let sumR2 = sum2All - sumL2
-        let mL = sumL / nLf
-        let mR = sumR / nRf
-        let vL = sumL2 / nLf - mL * mL
-        let vR = sumR2 / nRf - mR * mR
-        gain = curImp - (nLf / nT) * vL - (nRf / nT) * vR
-      if gain > bestGain:
-        bestGain = gain
-        bestFeat = f
-        bestThr = px[i * D + f]
-        bestPos = pos
-        bestSorted = sortedIdx
+        var bestOnFeature = false
+        var sumL: float64 = 0
+        var sumL2: float64 = 0
+        for pos in 0..<sortedIdx.len - 1:
+          let i = sortedIdx[pos]
+          if kind == tkClassify:
+            let k = findClass(classVals, int(py[i * strideY]))
+            doAssert k >= 0
+            inc countsL[k]
+          else:
+            let v = float64(py[i * strideY])
+            sumL += v
+            sumL2 += v * v
+          let nxt = sortedIdx[pos + 1]
+          if px[i * D + f] == px[nxt * D + f]: continue
+          let nL = pos + 1
+          let nR = sortedIdx.len - nL
+          var gain: float64
+          if kind == tkClassify:
+            for c in 0..<nClass: countsR[c] = classTot[c] - countsL[c]
+            let gL = gini(countsL, nL)
+            let gR = gini(countsR, nR)
+            let nLf = float64(nL)
+            let nRf = float64(nR)
+            let nT = nLf + nRf
+            gain = curImp - (nLf / nT) * gL - (nRf / nT) * gR
+          else:
+            let nLf = float64(nL)
+            let nRf = float64(nR)
+            let nT = nLf + nRf
+            let sumR = sumAll - sumL
+            let sumR2 = sum2All - sumL2
+            let mL = sumL / nLf
+            let mR = sumR / nRf
+            let vL = sumL2 / nLf - mL * mL
+            let vR = sumR2 / nRf - mR * mR
+            gain = curImp - (nLf / nT) * vL - (nRf / nT) * vR
+          if gain > bestGain:
+            bestGain = gain
+            bestFeat = f
+            bestThr = px[i * D + f]
+            bestPos = pos
+            bestOnFeature = true
+        if bestOnFeature: bestSorted = move(sortedIdx)
+      pw[first]=Winner(gain:bestGain,feat:bestFeat,pos:bestPos,thr:bestThr,sorted:move(bestSorted)))
+  var bestGain=1e-10
+  var bestFeat = -1
+  var bestPos = -1
+  var bestThr: Scalar=0
+  var bestSorted: seq[int]
+  for winner in winners.mitems:
+    if winner.gain>bestGain:
+      bestGain=winner.gain
+      bestFeat=winner.feat; bestPos=winner.pos; bestThr=winner.thr
+      bestSorted=move(winner.sorted)
 
   if bestFeat < 0 or bestPos < 0:
     return
@@ -209,6 +236,11 @@ proc buildTree(t: DecisionTree, X, y: Tensor, idx: seq[int]): Node =
 proc fitDecisionTree*(X, y: Tensor, kind: TreeKind,
                       maxDepth = 8, minSamples = 2,
                       maxFeatures = 0, rng: Rng = nil): DecisionTree =
+  if X==nil or y==nil or X.shape.len!=2 or y.shape.len<1 or
+     X.shape[0]<=0 or y.shape[0]!=X.shape[0] or y.numel div X.shape[0]<1:
+    raise newException(ValueError,"tree: incompatible data dimensions")
+  let X=X.contiguous
+  let y=y.contiguous
   if maxDepth < 0 or maxDepth > MaxTreeDepth:
     raise newException(ValueError, "maxDepth out of range 0.." & $MaxTreeDepth)
   if minSamples < 1:
@@ -222,20 +254,26 @@ proc fitDecisionTree*(X, y: Tensor, kind: TreeKind,
   result.root = buildTree(result, X, y, idx)
 
 proc treePredictOne*(n: Node, x: ptr UncheckedArray[Scalar], D: int): float32 =
-  discard D
-  var cur = n
-  while not cur.leaf:
-    cur = if x[cur.feat] <= cur.thr: cur.left else: cur.right
-  cur.value
+  # Borrow raw node pointers: the owning root/tree stays alive for the
+  # whole traversal. Avoid refcount contention on shared roots across cores.
+  var cur=cast[ptr typeof(n[])](n)
+  while cur!=nil:
+    if cur[].leaf: return cur[].value
+    let f=cur[].feat
+    if f<0 or f>=D: raise newException(ValueError,"tree: incompatible feature index")
+    cur=if x[f]<=cur[].thr: cast[ptr typeof(n[])](cur[].left)
+        else: cast[ptr typeof(n[])](cur[].right)
+  raise newException(ValueError,"tree: missing node")
 
 proc predictTree*(t: DecisionTree, X: Tensor): Tensor =
-  let N = X.shape[0]
-  let D = X.shape[1]
-  result = zeros([N, 1])
-  let px = X.basePtr
-  let pr = result.basePtr
-  for i in 0..<N:
-    pr[i] = treePredictOne(t.root, offsetPtr(px, i * D), D)
+  if t==nil or X==nil or X.shape.len!=2: raise newException(ValueError,"tree prediction: invalid inputs")
+  let X=X.contiguous
+  let N=X.shape[0]; let D=X.shape[1]
+  result=empty([N,1])
+  let px=X.basePtr; let pr=result.basePtr
+  let root=t.root
+  parallelForWork(N,float64(N)*float64(max(1,t.maxDepth)),proc(t0,t1:int) {.gcsafe.} =
+    for i in t0..<t1: pr[i]=treePredictOne(root,offsetPtr(px,i*D),D))
 
 proc strideOf(y: Tensor): int =
   y.numel div y.shape[0]
@@ -243,48 +281,72 @@ proc strideOf(y: Tensor): int =
 proc fitRandomForest*(X, y: Tensor, kind: TreeKind, nTrees = 20,
                       maxDepth = 8, minSamples = 2,
                       rng: Rng = nil): RandomForest =
-  let N = X.shape[0]
-  let D = X.shape[1]
-  let r = if not rng.isNil: rng else: globalRng()
-  result.kind = kind
-  let nFeat = max(1, int(sqrt(float64(D))))
-  let sy = strideOf(y)
-  for _ in 0..<nTrees:
-    var idx = newSeq[int](N)
-    for i in 0..<N: idx[i] = r.choice(N)
-    var Xt = zeros([N, D])
-    var yt = zeros(y.shape)
-    for i in 0..<N:
-      for j in 0..<D:
-        Xt.basePtr[i * D + j] = X.basePtr[idx[i] * D + j]
-      yt.basePtr[i * sy] = y.basePtr[idx[i] * sy]
-    let tree = fitDecisionTree(Xt, yt, kind, maxDepth, minSamples,
-                               nFeat, newRng(r.nextU32()))
-    result.trees.add(tree)
+  if X==nil or y==nil or X.shape.len!=2 or y.shape.len<1 or
+     X.shape[0]<=0 or y.shape[0]!=X.shape[0] or nTrees<0 or
+     maxDepth<0 or maxDepth>MaxTreeDepth or minSamples<1 or
+     y.numel div X.shape[0]<1:
+    raise newException(ValueError,"forest: invalid data or configuration")
+  let X=X.contiguous
+  let y=y.contiguous
+  let N=X.shape[0]; let D=X.shape[1]
+  let r=if not rng.isNil: rng else: globalRng()
+  result.kind=kind
+  let nFeat=max(1,int(sqrt(float64(D))))
+  result.trees=newSeq[DecisionTree](nTrees)
+  if nTrees==0: return
+  let pt=cast[ptr UncheckedArray[DecisionTree]](addr result.trees[0])
+  # Draw bootstrap and each tree seed in the original sequential order.
+  # Bound plans to a wave so memory is O(N*workers), not O(N*nTrees).
+  let width=if float64(N)*float64(nFeat)*float64(nTrees)*8.0>=65536.0:
+              min(nTrees,max(1,parallelCapacity()))
+            else: 1
+  var first=0
+  while first<nTrees:
+    let count=min(width,nTrees-first)
+    var plans=newSeq[seq[int]](count)
+    var seeds=newSeq[uint64](count)
+    for j in 0..<count:
+      plans[j]=newSeq[int](N)
+      for i in 0..<N: plans[j][i]=r.choice(N)
+      seeds[j]=uint64(r.nextU32())
+    let start=first
+    parallelForWork(count,float64(N)*float64(nFeat)*float64(count)*8.0,
+      proc(t0,t1:int) {.gcsafe.} =
+        for j in t0..<t1:
+          let tree=DecisionTree(kind:kind,maxDepth:maxDepth,minSamples:minSamples,
+                                maxFeatures:nFeat,rng:newRng(seeds[j]))
+          # Bootstrap indices (including duplicates) carry exactly the old
+          # order. Build directly against original rows, no Xt/yt copies.
+          tree.root=buildTree(tree,X,y,plans[j])
+          pt[start+j]=tree)
+    first+=count
 
 proc predictForest*(rf: RandomForest, X: Tensor): Tensor =
-  let N = X.shape[0]
-  result = zeros([N, 1])
-  let pr = result.basePtr
-  var perTree = newSeq[Tensor](rf.trees.len)
-  for t, tree in rf.trees:
-    perTree[t] = predictTree(tree, X)
-  if rf.kind == tkRegress:
-    for i in 0..<N:
-      var s: float64 = 0
-      for t in 0..<rf.trees.len: s += float64(perTree[t].basePtr[i])
-      pr[i] = Scalar(s / float64(rf.trees.len))
-  else:
-    for i in 0..<N:
-      var vals: seq[int] = @[]
-      var counts: seq[int] = @[]
-      for t in 0..<rf.trees.len:
-        let v = int(perTree[t].basePtr[i])
-        let k = classIndex(vals, v)
-        if k == counts.len: counts.add(1)
-        else: inc counts[k]
-      var best = 0
-      var bc = -1
-      for k in 0..<vals.len:
-        if counts[k] > bc: bc = counts[k]; best = vals[k]
-      pr[i] = Scalar(best)
+  if X==nil or X.shape.len!=2 or rf.trees.len==0:
+    raise newException(ValueError,"forest prediction: matrix and nonempty forest required")
+  let X=X.contiguous
+  let N=X.shape[0]; let D=X.shape[1]
+  result=empty([N,1])
+  let px=X.basePtr; let pr=result.basePtr
+  let trees=rf.trees
+  let kind=rf.kind
+  parallelForWork(N,float64(N)*float64(trees.len)*8.0,proc(t0,t1:int) {.gcsafe.} =
+    var vals: seq[int]
+    var counts: seq[int]
+    for i in t0..<t1:
+      let row=offsetPtr(px,i*D)
+      if kind==tkRegress:
+        var s=0.0
+        for tree in trees: s+=float64(treePredictOne(tree.root,row,D))
+        pr[i]=Scalar(s/float64(trees.len))
+      else:
+        vals.setLen(0); counts.setLen(0)
+        for tree in trees:
+          let v=int(treePredictOne(tree.root,row,D))
+          let k=classIndex(vals,v)
+          if k==counts.len: counts.add(1)
+          else: inc counts[k]
+        var best=0; var bc = -1
+        for k in 0..<vals.len:
+          if counts[k]>bc: bc=counts[k]; best=vals[k]
+        pr[i]=Scalar(best))

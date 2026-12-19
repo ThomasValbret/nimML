@@ -642,3 +642,55 @@ all hardware, real datasets, ARM64 or every model shape; no absolute
 non-regression guarantee or timing-based CI gate. The multi-core
 optimization is retained for its net benefit; the single-core
 observations are explicitly recorded for follow-up profiling.
+
+## Classical numerics and multicore trees (2026-12-19)
+
+Same benchmark source (`tools/bench_classic_numerics.nim`) copied to
+base commit `5c1c546093493330b0d840d57b90ae6a556c7e62` and candidate.
+Nim 2.4.0, GCC, release -O3, atomic ARC, AMD EPYC 9V74 x86-64,
+CPU affinity 0–3, runtime auto ISA. For each thread budget (1, 4),
+ABBA (base/candidate/candidate/base) with one warmup and three measured
+samples per binary invocation. Table uses median of all six samples per
+revision/case; fit+predict and the checksum are inside timing. Forest-only
+prediction constructs its model outside the measured interval. All 48
+non-PCA case/budget combinations produce identical output checksums
+between revisions (including the regressions); PCA factors can change
+sign/basis and are verified by reconstruction, orthogonality and analytic
+variance tests instead. Raw samples: [CSV](benchmarks/classic_numerics_20261219_x86.csv).
+
+| Workload (4 threads) | Base ms | Candidate ms | Base / candidate |
+| --- | ---: | ---: | ---: |
+| tree classify N4096 D48 | 107.831 | 37.368 | 2.89x |
+| tree regress N4096 D48 | 115.986 | 50.088 | 2.32x |
+| forest classify N4096 D48 20 trees | 391.184 | 111.446 | 3.51x |
+| forest regress N4096 D48 20 trees | 313.693 | 84.336 | 3.72x |
+| forest classify predict N4096 D48 | 3.396 | 0.719 | 4.72x |
+| forest regress predict N4096 D48 | 3.123 | 0.721 | 4.33x |
+| logistic N2048 D32 20 epochs | 6.349 | 5.283 | 1.20x |
+| linear ridge N4096 D64 | 3.425 | 4.409 | 0.78x |
+| PCA N4096 D64 k8 | 5.166 | 5.814 | 0.89x |
+| PCA N32 D128 k8 | 24.808 | 1.197 | 20.72x |
+
+The small trees/forests range from 0.89–1.10x for fit+predict at four
+threads, and large forest predictions from 1.31–1.66x at one thread.
+The new guarded default linear solver costs about 20–35% on these ordinary
+single-thread cases; the explicit legacy solver remains available.
+Tall PCA is 22–56% slower at one thread (absolute cost ~6 microseconds
+for the smallest case). Logistic regression is about 4–5% slower on the
+two larger one-thread cases and faster with four threads here. The
+numerical checks are intentional, not pure speed optimizations.
+
+Independent same-data checks: for the exactly representable near-collinear
+design used in the regression test (x2 = x1 +/- 1/4096, y = 3*x1 - 2*x2 +
+0.125), the base default raises a singular-matrix error; the new default
+returns weights [3,-2,0.125] with max absolute training prediction error 0.
+On four rows with symmetric sign combinations of features 2*s and s,
+base covariance PCA reports zero explained ratios/variance at s=1e-30
+and 1e30; the candidate gives [0.8,0.2] and sample variances approximately
+6.66667e-60 and 6.66667e60 respectively. This is the reason to accept the
+measured overhead. Direct SVD is reference quality, not an accelerated
+general-purpose LAPACK substitute.
+
+These are synthetic local measurements, not guaranteed speedups, and not
+hardware results on ARM64. Do not select a global thread count from this
+table alone.

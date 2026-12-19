@@ -1,4 +1,5 @@
 ## Interface dataset + implémentations concrètes.
+import std/math
 import ../core/tensor
 import ./rng
 
@@ -120,6 +121,8 @@ method copySampleInto*(ds: MappedDataset, i: int, xDst, yDst: Tensor) =
 # -------------------------------------------------------- Split
 proc trainTestSplit*(ds: Dataset, testFrac: float32,
                      rng: Rng = nil): tuple[train, test: Subset] =
+  if ds==nil or classify(testFrac) in {fcNan,fcInf,fcNegInf} or testFrac<0 or testFrac>1:
+    raise newException(ValueError,"trainTestSplit: fraction must be in [0,1]")
   var idx = newSeq[int](ds.len)
   for i in 0..<idx.len: idx[i] = i
   if not rng.isNil: shuffle(rng, idx)
@@ -127,6 +130,24 @@ proc trainTestSplit*(ds: Dataset, testFrac: float32,
   let testI = idx[0 ..< nTest]
   let trainI = idx[nTest .. ^1]
   (subset(ds, trainI), subset(ds, testI))
+
+iterator kFoldSplits*(ds: Dataset,k:int; rng:Rng=nil): tuple[train,test:Subset] =
+  ## One balanced partition, optional explicit RNG; every sample is held out
+  ## exactly once. Subsets store indices, not copies of sample tensors.
+  if ds==nil or k<2 or k>ds.len:
+    raise newException(ValueError,"kFoldSplits: expected 2 <= k <= dataset length")
+  let n=ds.len
+  var idx=newSeq[int](n)
+  for i in 0..<n: idx[i]=i
+  if rng!=nil: shuffle(rng,idx)
+  var start=0
+  for fold in 0..<k:
+    let count=n div k+(if fold<n mod k: 1 else: 0)
+    var train=newSeqOfCap[int](n-count)
+    for i in 0..<start: train.add(idx[i])
+    for i in start+count..<n: train.add(idx[i])
+    yield (subset(ds,train),subset(ds,idx[start..<start+count]))
+    start+=count
 
 # -------------------------------------------------------- class counts
 proc classCounts*(ds: Dataset): seq[int] =

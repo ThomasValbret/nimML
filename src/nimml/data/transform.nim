@@ -6,66 +6,104 @@ import ./dataset
 type
   StandardizeParams* = object
     mean*, std*: Tensor        # shape = [D] (par feature), broadcastable
+    preciseMean: TensorOf[float64]
 
   MinMaxParams* = object
     lo*, hi*: Tensor
 
+proc sample(x:Tensor,d:int):Tensor =
+  if x==nil or x.numel!=d:
+    raise newException(ValueError,"transform fit: inconsistent sample size")
+  result=x.contiguous
+
+proc finite(v:float64):bool {.inline.} =
+  classify(v) notin {fcNan,fcInf,fcNegInf}
+
+proc checkWidth(x,a,b:Tensor):int =
+  if x==nil or a==nil or b==nil or a.numel==0 or a.shape!=b.shape or
+      x.numel mod a.numel!=0:
+    raise newException(ValueError,"transform: incompatible tensor dimensions")
+  a.numel
+
 # ------- standardize
 proc fitStandardize*(ds: Dataset): StandardizeParams =
-  doAssert ds.len > 0
+  if ds==nil or ds.len<=0: raise newException(ValueError,"standardize: empty dataset")
   let (x0, _) = ds.get(0)
   let D = x0.numel
-  result.mean = zeros([D])
-  result.std = zeros([D])
+  if D<=0: raise newException(ValueError,"standardize: empty sample")
+  result.mean=empty([D])
+  result.std=empty([D])
+  result.preciseMean=zerosOf[float64]([D])
+  let m2=zerosOf[float64]([D])
+  let pm=result.preciseMean.basePtr
+  let pv=m2.basePtr
   for i in 0..<ds.len:
-    let (x, _) = ds.get(i)
-    for j in 0..<D: result.mean.basePtr[j] += x.basePtr[j]
-  for j in 0..<D: result.mean.basePtr[j] /= Scalar(ds.len)
-  for i in 0..<ds.len:
-    let (x, _) = ds.get(i)
+    let x=if i==0: sample(x0,D) else: sample(ds.get(i).x,D)
     for j in 0..<D:
-      let d = x.basePtr[j] - result.mean.basePtr[j]
-      result.std.basePtr[j] += d * d
+      let v=float64(x.basePtr[j])
+      if not finite(v): raise newException(ValueError,"standardize: non-finite value")
+      let delta=v-pm[j]
+      pm[j]+=delta/float64(i+1)
+      pv[j]+=delta*(v-pm[j])
   for j in 0..<D:
-    result.std.basePtr[j] = Scalar(sqrt(float64(result.std.basePtr[j]) / float64(ds.len)))
-    if result.std.basePtr[j] < 1e-7'f32: result.std.basePtr[j] = 1.0'f32
+    result.mean.basePtr[j]=Scalar(pm[j])
+    let sd=sqrt(max(0.0,pv[j])/float64(ds.len))
+    result.std.basePtr[j]=if sd<1e-7: 1'f32 else: Scalar(sd)
 
 proc applyStandardize*(x: Tensor, p: StandardizeParams): Tensor =
-  let D = p.mean.numel
-  result = empty(x.shape)
-  doAssert x.numel mod D == 0
-  let n = x.numel div D
-  for i in 0..<n:
+  let D=checkWidth(x,p.mean,p.std)
+  let x=x.contiguous
+  let mean=p.mean.contiguous
+  let sd=p.std.contiguous
+  let mu=emptyOf[float64]([D])
+  for j in 0..<D:
+    if not finite(sd.basePtr[j]) or sd.basePtr[j]<=0:
+      raise newException(ValueError,"standardize: invalid scale")
+    mu.basePtr[j]=if p.preciseMean!=nil and p.preciseMean.shape==mean.shape and
+       Scalar(p.preciseMean.basePtr[j])==mean.basePtr[j]: p.preciseMean.basePtr[j]
+       else: float64(mean.basePtr[j])
+  result=empty(x.shape)
+  for i in 0..<x.numel div D:
     for j in 0..<D:
-      result.basePtr[i*D + j] = (x.basePtr[i*D + j] - p.mean.basePtr[j]) / p.std.basePtr[j]
+      result.basePtr[i*D+j]=Scalar((float64(x.basePtr[i*D+j])-mu.basePtr[j])/float64(sd.basePtr[j]))
 
 # ------- minmax
 proc fitMinMax*(ds: Dataset): MinMaxParams =
+  if ds==nil or ds.len<=0: raise newException(ValueError,"minmax: empty dataset")
   let (x0, _) = ds.get(0)
-  let D = x0.numel
-  result.lo = empty([D])
-  result.hi = empty([D])
+  let D=x0.numel
+  if D<=0: raise newException(ValueError,"minmax: empty sample")
+  result.lo=empty([D])
+  result.hi=empty([D])
   for j in 0..<D:
-    result.lo.basePtr[j] = Inf
-    result.hi.basePtr[j] = -Inf
+    result.lo.basePtr[j]=Inf
+    result.hi.basePtr[j]= -Inf
   for i in 0..<ds.len:
-    let (x, _) = ds.get(i)
+    let x=if i==0: sample(x0,D) else: sample(ds.get(i).x,D)
     for j in 0..<D:
-      let v = x.basePtr[j]
-      if v < result.lo.basePtr[j]: result.lo.basePtr[j] = v
-      if v > result.hi.basePtr[j]: result.hi.basePtr[j] = v
+      let v=x.basePtr[j]
+      if not finite(v): raise newException(ValueError,"minmax: non-finite value")
+      if v<result.lo.basePtr[j]: result.lo.basePtr[j]=v
+      if v>result.hi.basePtr[j]: result.hi.basePtr[j]=v
   for j in 0..<D:
-    if result.hi.basePtr[j] - result.lo.basePtr[j] < 1e-7'f32:
-      result.hi.basePtr[j] = result.lo.basePtr[j] + 1.0'f32
+    if float64(result.hi.basePtr[j])-float64(result.lo.basePtr[j])<1e-7:
+      result.hi.basePtr[j]=result.lo.basePtr[j]+1'f32
 
 proc applyMinMax*(x: Tensor, p: MinMaxParams): Tensor =
-  let D = p.lo.numel
-  result = empty(x.shape)
-  let n = x.numel div D
-  for i in 0..<n:
+  let D=checkWidth(x,p.lo,p.hi)
+  let x=x.contiguous
+  let lo=p.lo.contiguous
+  let hi=p.hi.contiguous
+  let denom=emptyOf[float64]([D])
+  for j in 0..<D:
+    let span=float64(hi.basePtr[j])-float64(lo.basePtr[j])
+    if not finite(span) or span<0: raise newException(ValueError,"minmax: invalid range")
+    # At high offsets lo+1 can round to lo; constant features still map to zero.
+    denom.basePtr[j]=if span<1e-7: 1.0 else: span
+  result=empty(x.shape)
+  for i in 0..<x.numel div D:
     for j in 0..<D:
-      result.basePtr[i*D + j] =
-        (x.basePtr[i*D + j] - p.lo.basePtr[j]) / (p.hi.basePtr[j] - p.lo.basePtr[j])
+      result.basePtr[i*D+j]=Scalar((float64(x.basePtr[i*D+j])-float64(lo.basePtr[j]))/denom.basePtr[j])
 
 proc standardizeTransform*(p: StandardizeParams): TransformFn =
   result = proc(x: Tensor): Tensor {.gcsafe.} = applyStandardize(x, p)
