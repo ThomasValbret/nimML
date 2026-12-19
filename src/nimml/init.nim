@@ -2,27 +2,27 @@
 ## `experimental/` n'est pas réexporté ici (ML de recherche : import explicite).
 import nimml/core/[alloc, dtype, tensor, autograd, broadcast, token_ids]
 import nimml/ops/[simd, elementwise, reduce, gemm, linalg, functional,
-                  nn_layers, losses]
+                  nn_layers, losses, sparse]
 import nimml/optim/[optimizer, schedulers]
-import nimml/data/[rng, dataset, dataloader, transform]
+import nimml/data/[rng, dataset, dataloader, transform, validation]
 import nimml/nn/model
 import nimml/nn/[transformer_ops, attention, transformer, transformer_models, rnn, mlp, moe]
 import nimml/nn/layers/[lora, rope, qlora]
 import nimml/nn/architectures/cnn
 import nimml/nn/architectures/ssm
 import nimml/nn/architectures/vae
-import nimml/train/[metrics, loss, configure, callbacks, fit, lm_eval, lm_fit]
-import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca]
+import nimml/train/[metrics, loss, configure, callbacks, fit, lm_eval, lm_fit, classic_metrics]
+import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca, multinomial_nb, pipeline]
 import nimml/parallel/pool
 import nimml/runtime/[execution_context, cpu_profile]
 import nimml/nlp/[tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokenizer]
 import nimml/backend/[quantization, dispatch, os]
 import nimml/io/[safetensors, checkpoint, hf_map, gpt2, llama, compact_inference, onnx]
 export alloc, dtype, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
-       gemm, linalg, functional, nn_layers, losses,
-       optimizer, schedulers, rng, dataset, dataloader, transform,
+       gemm, linalg, functional, nn_layers, losses, sparse,
+       optimizer, schedulers, rng, dataset, dataloader, transform, validation,
        model, transformer_ops, attention, transformer, transformer_models, rnn, mlp, moe, lora,
-       rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit,
-       linear, kmeans, knn, naivebayes, tree, pca, pool, execution_context, cpu_profile,
+       rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit, classic_metrics,
+       linear, kmeans, knn, naivebayes, tree, pca, multinomial_nb, pipeline, pool, execution_context, cpu_profile,
        tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokenizer, quantization,
        dispatch, os, safetensors, checkpoint, hf_map, gpt2, llama, compact_inference, onnx
