@@ -29,19 +29,34 @@ proc accuracy*(pred, yb: Tensor): float =
   float(ok) / float(N)
 
 # ------------------------------------------------- confusion
-proc confusionMatrix*(pred, yb: Tensor, nClasses: int): Tensor =
-  doAssert pred.shape.len == 2 and pred.shape[1] == nClasses
-  result = zeros([nClasses, nClasses])
-  let N = pred.shape[0]
-  let stride = yb.numel div N
-  for i in 0..<N:
-    var best = 0
-    var bv = pred.basePtr[i * nClasses]
-    for j in 1..<nClasses:
-      let v = pred.basePtr[i * nClasses + j]
-      if v > bv: bv = v; best = j
-    let tk = int(yb.basePtr[i * stride])
-    result.basePtr[tk * nClasses + best] += 1.0
+iterator confusionPairs(pred,yb:Tensor;nClasses:int):tuple[truth,guess:int] =
+  if pred==nil or yb==nil or nClasses<=0 or pred.shape.len!=2 or
+     pred.shape[1]!=nClasses or yb.shape.len<1 or yb.shape[0]!=pred.shape[0]:
+    raise newException(ValueError,"confusion matrix: incompatible inputs")
+  let n=pred.shape[0]
+  if n>0:
+    if yb.numel div n<1:
+      raise newException(ValueError,"confusion matrix: missing labels")
+    let stride=yb.numel div n
+    let pred=pred.contiguous
+    let yb=yb.contiguous
+    for i in 0..<n:
+      var best=0
+      var bv=pred.basePtr[i*nClasses]
+      for j in 1..<nClasses:
+        let v=pred.basePtr[i*nClasses+j]
+        if v>bv: bv=v; best=j
+      let label=float64(yb.basePtr[i*stride])
+      if classify(label) in {fcNan,fcInf,fcNegInf} or
+         label<0 or label>=float64(nClasses) or label!=floor(label):
+        raise newException(ValueError,"confusion matrix: invalid class label")
+      yield (int(label),best)
+
+proc confusionMatrix*(pred,yb:Tensor,nClasses:int):Tensor =
+  if nClasses<=0: raise newException(ValueError,"confusion matrix: invalid class count")
+  result=zeros([nClasses,nClasses])
+  for (truth,guess) in confusionPairs(pred,yb,nClasses):
+    result.basePtr[truth*nClasses+guess]+=1.0
 
 proc printConfusion*(cm: Tensor) =
   let n = cm.shape[0]
@@ -71,22 +86,34 @@ proc precisionRecallF1*(pred, yb: Tensor): (float, float, float) =
   (prec, rec, f1)
 
 # ------------------------------------------------- R²
-proc r2score*(pred, yb: Tensor): float =
-  doAssert pred.shape == yb.shape
-  var mean: float64 = 0
-  for i in 0..<yb.numel: mean += float64(yb.basePtr[i])
-  mean /= float64(yb.numel)
-  var ssTot: float64 = 0
-  var ssRes: float64 = 0
+type R2Stats = object
+  n:int
+  mean,m2,sse:float64
+
+proc accumulate(s:var R2Stats;pred,yb:Tensor) =
+  if pred==nil or yb==nil or pred.shape!=yb.shape:
+    raise newException(ValueError,"r2: incompatible targets")
+  let pred=pred.contiguous
+  let yb=yb.contiguous
   for i in 0..<yb.numel:
-    let yi = float64(yb.basePtr[i])
-    let pi = float64(pred.basePtr[i])
-    ssTot += (yi - mean) * (yi - mean)
-    ssRes += (yi - pi) * (yi - pi)
-  if ssTot == 0.0:
-    if ssRes == 0.0: 1.0 else: 0.0
-  else:
-    1.0 - ssRes / ssTot
+    let y=float64(yb.basePtr[i])
+    let e=y-float64(pred.basePtr[i])
+    inc s.n
+    let d=y-s.mean
+    s.mean+=d/float64(s.n)
+    s.m2+=d*(y-s.mean)
+    s.sse+=e*e
+
+proc r2Value(s:R2Stats):float =
+  if s.n==0: 0.0
+  elif s.m2<=0: (if s.sse==0: 1.0 else: 0.0)
+  else: 1.0-s.sse/s.m2
+
+proc r2score*(pred,yb:Tensor):float =
+  var s:R2Stats
+  s.accumulate(pred,yb)
+  if s.n==0: raise newException(ValueError,"r2: empty tensors")
+  r2Value(s)
 
 # ------------------------------------------------- Metric objects
 type
@@ -144,8 +171,23 @@ method update*(m: MeanMetric, pred, yb: Tensor, weight: int = 1) =
 method result*(m: MeanMetric): float32 =
   if m.total <= 0: 0.0'f32 else: float32(m.sum / m.total)
 
-proc metricR2*(name = "r2"): MeanMetric =
-  metricMean(name, proc(pred, yb: Tensor): float {.gcsafe.} = r2score(pred, yb))
+type R2Metric* = ref object of MeanMetric
+  ## Global score, not a weighted average of batch scores.
+  stats:R2Stats
+
+proc metricR2*(name="r2"): MeanMetric =
+  # Keep the historical return type for source compatibility.
+  R2Metric(name:name,score:proc(pred,yb:Tensor):float {.gcsafe.}=r2score(pred,yb))
+
+method reset*(m:R2Metric) =
+  m.stats=R2Stats()
+
+method update*(m:R2Metric,pred,yb:Tensor,weight:int=1) =
+  ## Every tensor element is one observation; generic batch weight is ignored.
+  m.stats.accumulate(pred,yb)
+
+method result*(m:R2Metric):float32 =
+  float32(r2Value(m.stats))
 
 # ------------------------------------------------- précision jetons (LM)
 proc tokenAccuracy*(pred, yb: Tensor; ignoreId = -100): float =
@@ -282,19 +324,9 @@ method reset*(m: MacroF1Metric) =
   for i in 0..<m.counts.len: m.counts[i] = 0
 
 method update*(m: MacroF1Metric, pred, yb: Tensor, weight: int = 1) =
-  doAssert pred.shape.len == 2 and pred.shape[1] == m.nClasses
-  let N = pred.shape[0]
-  let stride = yb.numel div N
-  let C = m.nClasses
-  for i in 0..<N:
-    var best = 0
-    var bv = pred.basePtr[i * C]
-    for j in 1..<C:
-      let v = pred.basePtr[i * C + j]
-      if v > bv: bv = v; best = j
-    let tk = int(yb.basePtr[i * stride])
-    doAssert tk >= 0 and tk < C
-    m.counts[tk * C + best] += 1.0
+  let C=m.nClasses
+  for (truth,guess) in confusionPairs(pred,yb,C):
+    m.counts[truth*C+guess]+=1.0
 
 method result*(m: MacroF1Metric): float32 =
   let C = m.nClasses
