@@ -4,6 +4,7 @@ import ../core/[alloc,tensor]
 import ../data/class_labels
 import ../ops/sparse
 import ../parallel/pool
+import ./persist_codec
 
 type MultinomialNB* = ref object
   classList:seq[int]
@@ -96,3 +97,21 @@ proc predictMultinomialNB*(m:MultinomialNB;x:Tensor):Tensor =
   predictMultinomialNB(m,toCSR(x))
 proc predictMultinomialProba*(m:MultinomialNB;x:Tensor):Tensor =
   predictMultinomialProba(m,toCSR(x))
+
+proc classicWidth*(m:MultinomialNB):int =
+  codecCheck(m!=nil and m.width>0,"invalid multinomial NB model")
+  checkIds(m.classList)
+  checkedShape(m.logProb,[m.classList.len,m.width])
+  checkedShape(m.logPrior,[m.classList.len])
+  m.width
+proc encodeClassicPayload*(w:var ClassicWriter;m:MultinomialNB) =
+  w.putInt(classicWidth(m)); w.putIds(m.classList)
+  w.putTensor(m.logProb); w.putTensor(m.logPrior)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[MultinomialNB]):MultinomialNB =
+  result=MultinomialNB(width:r.getInt(),classList:r.getIds())
+  result.logProb=r.getTensor(float64); result.logPrior=r.getTensor(float64)
+  discard classicWidth(result)
+  for i in 0..<result.logPrior.numel: codecCheck(result.logPrior.basePtr[i]<=0,"invalid NB prior")
+  # Log probabilities may be a tiny positive value due to FP64 roundoff
+  # in a one-feature vocabulary; do not reject valid trained models.
+  for i in 0..<result.logProb.numel: codecCheck(result.logProb.basePtr[i]<=1e-12,"invalid NB probability")

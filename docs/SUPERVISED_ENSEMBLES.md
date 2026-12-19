@@ -135,5 +135,5 @@ dense; native CSR is a direct linear SVM API.
 
 The new analytical test is in portable, SIMD, strict bounds and ASan/UBSan
 tasks. `nimble benchSupervisedEnsembles` runs the deterministic synthetic
-benchmark. No persistence format for these fitted models or pipeline
-closures is introduced in this lot.
+benchmark. Fitted estimator and built-in pipeline persistence is now documented in
+[classic persistence](CLASSIC_PERSISTENCE.md); arbitrary closures are not serialized.

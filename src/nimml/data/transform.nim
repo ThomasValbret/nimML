@@ -2,6 +2,7 @@
 import std/math
 import ../core/[alloc, tensor]
 import ./dataset
+import ../classic/persist_codec
 
 type
   StandardizeParams* = object
@@ -149,3 +150,32 @@ proc fitMinMaxMatrix*(x:Tensor):MinMaxParams =
       if v>hi[j]: hi[j]=v
   for j in 0..<d:
     if float64(hi[j])-float64(lo[j])<1e-7: hi[j]=lo[j]+1'f32
+
+proc classicWidth*(p:StandardizeParams):int =
+  result=vectorWidth(p.mean)
+  checkedShape(p.std,[result])
+  if p.preciseMean!=nil: checkedShape(p.preciseMean,[result])
+  let s=p.std.contiguous
+  for i in 0..<s.numel: codecCheck(finiteNumber(s.basePtr[i]) and s.basePtr[i]>0,"invalid standardize scale")
+proc encodeClassicPayload*(w:var ClassicWriter;p:StandardizeParams) =
+  discard classicWidth(p)
+  w.putTensor(p.mean); w.putTensor(p.std)
+  w.putBool(p.preciseMean!=nil)
+  if p.preciseMean!=nil: w.putTensor(p.preciseMean)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[StandardizeParams]):StandardizeParams =
+  result.mean=r.getTensor(float32); result.std=r.getTensor(float32)
+  if r.getBool(): result.preciseMean=r.getTensor(float64)
+  discard classicWidth(result)
+proc classicWidth*(p:MinMaxParams):int =
+  result=vectorWidth(p.lo)
+  checkedShape(p.hi,[result])
+  let lo=p.lo.contiguous; let hi=p.hi.contiguous
+  for i in 0..<result:
+    codecCheck(finiteNumber(lo.basePtr[i]) and finiteNumber(hi.basePtr[i]) and
+      lo.basePtr[i]<=hi.basePtr[i],"invalid min-max bounds")
+proc encodeClassicPayload*(w:var ClassicWriter;p:MinMaxParams) =
+  discard classicWidth(p)
+  w.putTensor(p.lo); w.putTensor(p.hi)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[MinMaxParams]):MinMaxParams =
+  result.lo=r.getTensor(float32); result.hi=r.getTensor(float32)
+  discard classicWidth(result)

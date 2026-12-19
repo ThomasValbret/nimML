@@ -1,10 +1,12 @@
 ## CART (gini / variance) + RandomForest (bootstrap + features aléatoires).
 ## Build is iterative (bounded stack depth) and split search is O(D·N·C)
 ## via running left counts / sufficient statistics (no O(N²) right scans).
-import std/[math, algorithm]
+import std/[math, algorithm, sets]
 import ../core/[alloc, tensor]
 import ../data/rng
 import ../parallel/pool
+import ../data/class_labels
+import ./persist_codec
 
 const MaxTreeDepth* = 64
 
@@ -23,6 +25,7 @@ type
     kind*: TreeKind
     maxDepth*, minSamples*, maxFeatures*: int
     rng*: Rng
+    width: int # fitted input width (needed for validated persistence)
 
   RandomForest* = object
     trees*: seq[DecisionTree]
@@ -249,7 +252,7 @@ proc fitDecisionTree*(X, y: Tensor, kind: TreeKind,
   var idx = newSeq[int](N)
   for i in 0..<N: idx[i] = i
   result = DecisionTree(kind: kind, maxDepth: maxDepth,
-                        minSamples: minSamples, maxFeatures: maxFeatures,
+                        minSamples: minSamples, maxFeatures: maxFeatures,width: X.shape[1],
                         rng: (if not rng.isNil: rng else: globalRng()))
   result.root = buildTree(result, X, y, idx)
 
@@ -266,7 +269,8 @@ proc treePredictOne*(n: Node, x: ptr UncheckedArray[Scalar], D: int): float32 =
   raise newException(ValueError,"tree: missing node")
 
 proc predictTree*(t: DecisionTree, X: Tensor): Tensor =
-  if t==nil or X==nil or X.shape.len!=2: raise newException(ValueError,"tree prediction: invalid inputs")
+  if t==nil or X==nil or X.shape.len!=2 or (t.width>0 and X.shape[1]!=t.width):
+    raise newException(ValueError,"tree prediction: invalid inputs")
   let X=X.contiguous
   let N=X.shape[0]; let D=X.shape[1]
   result=empty([N,1])
@@ -314,7 +318,7 @@ proc fitRandomForest*(X, y: Tensor, kind: TreeKind, nTrees = 20,
       proc(t0,t1:int) {.gcsafe.} =
         for j in t0..<t1:
           let tree=DecisionTree(kind:kind,maxDepth:maxDepth,minSamples:minSamples,
-                                maxFeatures:nFeat,rng:newRng(seeds[j]))
+                                maxFeatures:nFeat,width:D,rng:newRng(seeds[j]))
           # Bootstrap indices (including duplicates) carry exactly the old
           # order. Build directly against original rows, no Xt/yt copies.
           tree.root=buildTree(tree,X,y,plans[j])
@@ -324,6 +328,9 @@ proc fitRandomForest*(X, y: Tensor, kind: TreeKind, nTrees = 20,
 proc predictForest*(rf: RandomForest, X: Tensor): Tensor =
   if X==nil or X.shape.len!=2 or rf.trees.len==0:
     raise newException(ValueError,"forest prediction: matrix and nonempty forest required")
+  for t in rf.trees:
+    if t==nil or (t.width>0 and X.shape[1]!=t.width):
+      raise newException(ValueError,"forest prediction: incompatible features")
   let X=X.contiguous
   let N=X.shape[0]; let D=X.shape[1]
   result=empty([N,1])
@@ -350,3 +357,78 @@ proc predictForest*(rf: RandomForest, X: Tensor): Tensor =
         for k in 0..<vals.len:
           if counts[k]>bc: bc=counts[k]; best=vals[k]
         pr[i]=Scalar(best))
+
+proc classicWidth*(t:DecisionTree):int =
+  codecCheck(t!=nil and t.root!=nil and t.width>0 and t.maxDepth in 0..MaxTreeDepth and
+    t.minSamples>=1,"invalid or manually assembled decision tree")
+  t.width
+proc validateLeaf(v:Scalar;kind:TreeKind) =
+  codecCheck(finiteNumber(v),"invalid tree leaf")
+  if kind==tkClassify: discard checkedClassId(float64(v))
+
+proc writeNode(w:var ClassicWriter;n:Node;d,depth,maxDepth:int;kind:TreeKind;
+               seen:var HashSet[pointer]) =
+  codecCheck(n!=nil and depth<=maxDepth,"invalid tree depth or missing node")
+  w.chargeNode()
+  let address=cast[pointer](n)
+  codecCheck(address notin seen,"shared/cyclic tree node")
+  seen.incl(address)
+  w.putBool(n.leaf)
+  if n.leaf:
+    codecCheck(n.left==nil and n.right==nil,"leaf has children")
+    validateLeaf(n.value,kind)
+    w.putF32(n.value)
+  else:
+    codecCheck(depth<maxDepth and n.feat>=0 and n.feat<d,"invalid tree branch")
+    w.putInt(n.feat); w.putF32(n.thr)
+    writeNode(w,n.left,d,depth+1,maxDepth,kind,seen)
+    writeNode(w,n.right,d,depth+1,maxDepth,kind,seen)
+
+proc readNode(r:var ClassicReader;d,depth,maxDepth:int;kind:TreeKind):Node =
+  codecCheck(depth<=maxDepth,"invalid tree depth")
+  r.chargeNode()
+  let leaf=r.getBool()
+  if leaf:
+    let v=r.getF32()
+    validateLeaf(v,kind)
+    return Node(leaf:true,value:v)
+  codecCheck(depth<maxDepth,"branch exceeds maximum tree depth")
+  let feat=r.getInt()
+  codecCheck(feat>=0 and feat<d,"tree feature outside input width")
+  let thr=r.getF32()
+  result=Node(leaf:false,feat:feat,thr:thr)
+  result.left=readNode(r,d,depth+1,maxDepth,kind)
+  result.right=readNode(r,d,depth+1,maxDepth,kind)
+
+proc putKind(w:var ClassicWriter;kind:TreeKind) = w.putBool(kind==tkRegress)
+proc getKind(r:var ClassicReader):TreeKind =
+  if r.getBool(): tkRegress else: tkClassify
+
+proc encodeClassicPayload*(w:var ClassicWriter;t:DecisionTree) =
+  w.putInt(classicWidth(t)); w.putKind(t.kind)
+  w.putInt(t.maxDepth); w.putInt(t.minSamples); w.putInt(t.maxFeatures)
+  var seen=initHashSet[pointer]()
+  writeNode(w,t.root,t.width,0,t.maxDepth,t.kind,seen)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[DecisionTree]):DecisionTree =
+  let width=r.getInt(); let kind=r.getKind()
+  let depth=r.getInt(); let samples=r.getInt(); let features=r.getInt()
+  codecCheck(width>0 and depth in 0..MaxTreeDepth and samples>=1,"invalid tree metadata")
+  result=DecisionTree(kind:kind,width:width,maxDepth:depth,minSamples:samples,maxFeatures:features)
+  result.root=readNode(r,width,0,depth,kind)
+  discard classicWidth(result)
+
+proc classicWidth*(m:RandomForest):int =
+  codecCheck(m.trees.len>0,"empty forest")
+  result=classicWidth(m.trees[0])
+  for t in m.trees:
+    codecCheck(classicWidth(t)==result and t.kind==m.kind,"incompatible forest tree")
+proc encodeClassicPayload*(w:var ClassicWriter;m:RandomForest) =
+  discard classicWidth(m)
+  w.putKind(m.kind); w.putCount(m.trees.len)
+  for t in m.trees: w.encodeClassicPayload(t)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[RandomForest]):RandomForest =
+  result.kind=r.getKind()
+  let n=r.getCount(38)
+  codecCheck(n>0,"empty forest")
+  for i in 0..<n: result.trees.add(r.decodeClassicPayload(DecisionTree))
+  discard classicWidth(result)

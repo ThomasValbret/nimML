@@ -160,3 +160,7 @@ let z = csrMatmul(sparse, ones([1000, 3]))  # [4,3]
 Run `nimble benchClassicWorkflows` for the CPU benchmark; see
 [method and limitations](CPU_PROFILING.md). The workflow test is registered
 in portable, SIMD, bounds and sanitizer tasks.
+
+For versioned fitted models and opt-in persistent pipelines, see
+[classic persistence](CLASSIC_PERSISTENCE.md). Existing custom callback
+pipelines remain closure-only.

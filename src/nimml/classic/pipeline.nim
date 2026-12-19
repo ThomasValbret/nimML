@@ -3,12 +3,20 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
   EstimatorFactory* = proc(x,y:Tensor; rng:Rng):PredictFn {.closure.}
   ScoreFn* = proc(pred,truth:Tensor):float64 {.closure.}
+  BuiltinEncoder = proc(w:var ClassicWriter) {.closure.}
+  FittedBuiltin = object
+    kind:ClassicModelTag
+    width:int
+    mode:bool # logistic probability vs label; KNN class vs regression
+    predictor:PredictFn
+    encoder:BuiltinEncoder
+  PersistentEstimatorFactory* = proc(x,y:Tensor;rng:Rng):FittedBuiltin {.closure.}
   PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA
   PreprocessSpec* = object
     kind*:PreprocessKind
@@ -17,6 +25,7 @@ type
   PipelineSpec* = object
     steps*:seq[PreprocessSpec]
     estimator*:EstimatorFactory
+    persistent:PersistentEstimatorFactory
   FittedStep = object
     case kind:PreprocessKind
     of ppStandardize: standard:StandardizeParams
@@ -27,6 +36,7 @@ type
     transformedWidth:int
     steps:seq[FittedStep]
     predictor:PredictFn
+    builtin:FittedBuiltin
   CrossValidationMode* = enum cvKFold,cvStratified,cvGrouped
   CrossValidationResult* = object
     foldScores*:seq[float64]
@@ -42,6 +52,12 @@ proc pcaStep*(components:int;solver=pcaAuto):PreprocessSpec =
 proc pipeline*(steps:openArray[PreprocessSpec]; estimator:EstimatorFactory):PipelineSpec =
   if estimator==nil: raise newException(ValueError,"pipeline requires an estimator factory")
   PipelineSpec(steps: @steps,estimator:estimator)
+
+proc persistentPipeline*(steps:openArray[PreprocessSpec];estimator:PersistentEstimatorFactory):PipelineSpec =
+  ## Opt-in alternative to closure-only pipelines. Existing factory and
+  ## Predictor contracts are unchanged; only the data of built-ins is saved.
+  if estimator==nil: raise newException(ValueError,"pipeline requires a persistent estimator")
+  PipelineSpec(steps: @steps,persistent:estimator)
 
 proc checkXY(x,y:Tensor) =
   if x==nil or y==nil or x.shape.len!=2 or x.shape[0]<=0 or x.shape[1]<=0 or
@@ -60,7 +76,8 @@ proc apply(s:FittedStep;x:Tensor):Tensor =
   of ppPCA: pcaTransform(s.pca,x)
 
 proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline =
-  if spec.estimator==nil: raise newException(ValueError,"missing estimator")
+  if (spec.estimator==nil)==(spec.persistent==nil):
+    raise newException(ValueError,"pipeline requires exactly one estimator")
   var features=x
   result=FittedPipeline(inputWidth:x.shape[1])
   for step in spec.steps:
@@ -71,7 +88,14 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
     features=fitted.apply(features)
     result.steps.add(fitted)
   result.transformedWidth=features.shape[1]
-  result.predictor=spec.estimator(features,target,if rng==nil: newRng(0) else: rng)
+  let r=if rng==nil: newRng(0) else: rng
+  if spec.persistent!=nil:
+    result.builtin=spec.persistent(features,target,r)
+    if result.builtin.width!=result.transformedWidth or result.builtin.encoder==nil:
+      raise newException(ValueError,"persistent estimator returned incompatible state")
+    result.predictor=result.builtin.predictor
+  else:
+    result.predictor=spec.estimator(features,target,r)
   if result.predictor==nil: raise newException(ValueError,"estimator returned no predictor")
 
 proc fitPipeline*(spec:PipelineSpec;x,y:Tensor; rng:Rng=nil):FittedPipeline =
@@ -228,3 +252,175 @@ proc gradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
   result=proc(x,y:Tensor;rng:Rng):PredictFn =
     let model=fitGradientBoostClassifier(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng)
     result=proc(z:Tensor):Tensor=predictGradientBoostClassifier(model,z)
+
+# --- Serializable built-in factories are deliberately opt-in. The fitted
+# object retains typed model state in a local encoder; the wire contains
+# only tagged data, and the trusted decoder reconstructs the predictor.
+proc builtin[T](m:T;mode=false):FittedBuiltin =
+  result.width=classicWidth(m)
+  result.mode=mode
+  when T is LinearRegression:
+    result.kind=cmLinear
+    result.predictor=proc(x:Tensor):Tensor=predictLinearRegression(m,x)
+  elif T is LogisticRegression:
+    result.kind=cmLogistic
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictLogisticProba(m,x) else: predictLogistic(m,x)
+  elif T is KNN:
+    result.kind=cmKNN
+    if mode: discard classIds(m.y)
+    result.predictor=proc(x:Tensor):Tensor=knnPredict(m,x,mode)
+  elif T is DecisionTree:
+    result.kind=cmTree
+    result.predictor=proc(x:Tensor):Tensor=predictTree(m,x)
+  elif T is RandomForest:
+    result.kind=cmForest
+    result.predictor=proc(x:Tensor):Tensor=predictForest(m,x)
+  elif T is GaussianNB:
+    result.kind=cmGaussianNB
+    result.predictor=proc(x:Tensor):Tensor=predictGaussianNB(m,x)
+  elif T is MultinomialNB:
+    result.kind=cmMultinomialNB
+    result.predictor=proc(x:Tensor):Tensor=predictMultinomialNB(m,x)
+  elif T is LinearSVM:
+    result.kind=cmLinearSVM
+    result.predictor=proc(x:Tensor):Tensor=predictLinearSVM(m,x)
+  elif T is KernelSVM:
+    result.kind=cmKernelSVM
+    result.predictor=proc(x:Tensor):Tensor=predictKernelSVM(m,x)
+  elif T is GradientBoostRegressor:
+    result.kind=cmBoostRegressor
+    result.predictor=proc(x:Tensor):Tensor=predictGradientBoostRegressor(m,x)
+  elif T is GradientBoostClassifier:
+    result.kind=cmBoostClassifier
+    result.predictor=proc(x:Tensor):Tensor=predictGradientBoostClassifier(m,x)
+  else:
+    {.error:"unsupported persistent pipeline model".}
+  result.encoder=proc(w:var ClassicWriter) = w.encodeClassicPayload(m)
+
+proc persistentLinearEstimator*(ridge=0'f32;solver=lrAuto;rcond=1e-10):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitLinearRegression(x,y,ridge,solver,rcond))
+
+proc persistentLogisticEstimator*(epochs=400;lr=0.1'f32;l2=0'f32;probabilities=false):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    for c in classIds(y):
+      if c notin [0,1]: raise newException(ValueError,"logistic expects binary labels")
+    builtin(fitLogisticRegression(x,y,epochs,lr,l2),probabilities)
+
+proc persistentKNNEstimator*(k:int;classify=true):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    if k<1 or k>x.shape[0]: raise newException(ValueError,"invalid KNN k")
+    builtin(fitKNN(x,y,k),classify)
+
+proc persistentTreeEstimator*(kind:TreeKind;maxDepth=8;minSamples=2;maxFeatures=0):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    if kind==tkClassify: discard classIds(y)
+    builtin(fitDecisionTree(x,y,kind,maxDepth,minSamples,maxFeatures,rng))
+
+proc persistentForestEstimator*(kind:TreeKind;nTrees=20;maxDepth=8;minSamples=2):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    if nTrees<1: raise newException(ValueError,"empty forest")
+    if kind==tkClassify: discard classIds(y)
+    builtin(fitRandomForest(x,y,kind,nTrees,maxDepth,minSamples,rng))
+
+proc persistentGaussianNBEstimator*(smoothing=1e-9'f32):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    discard classIds(y)
+    if not finiteNumber(smoothing) or smoothing<=0: raise newException(ValueError,"invalid NB smoothing")
+    builtin(fitGaussianNB(x,y,smoothing))
+
+proc persistentMultinomialNBEstimator*(alpha=1.0):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitMultinomialNB(x,y,alpha))
+
+proc persistentLinearSVMEstimator*(cost=1.0;maxEpochs=1000;tol=1e-4;biasScale=1.0):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitLinearSVM(x,y,cost,maxEpochs,tol,biasScale,rng))
+
+proc persistentKernelSVMEstimator*(cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;
+                                   biasScale=1.0;maxKernelBytes=128*1024*1024):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitKernelSVM(x,y,cost,gamma,maxEpochs,tol,biasScale,maxKernelBytes,rng))
+
+proc persistentGradientBoostRegressorEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
+                                                learningRate=0.1;maxFeatures=0):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitGradientBoostRegressor(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng))
+
+proc persistentGradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
+                                                 learningRate=0.1;maxFeatures=0):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitGradientBoostClassifier(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng))
+
+proc isPersistable*(p:FittedPipeline):bool =
+  p!=nil and p.builtin.encoder!=nil
+
+proc stepWidth(s:FittedStep;width:int):int =
+  case s.kind
+  of ppStandardize:
+    codecCheck(classicWidth(s.standard)==width,"standardize pipeline width mismatch")
+    width
+  of ppMinMax:
+    codecCheck(classicWidth(s.minmax)==width,"min-max pipeline width mismatch")
+    width
+  of ppPCA:
+    codecCheck(classicWidth(s.pca)==width,"PCA pipeline width mismatch")
+    s.pca.components.shape[1]
+
+proc classicWidth*(p:FittedPipeline):int =
+  codecCheck(p.isPersistable and p.inputWidth>0 and p.transformedWidth>0,
+    "only explicitly persistent built-in pipelines can be saved")
+  var width=p.inputWidth
+  for s in p.steps: width=stepWidth(s,width)
+  codecCheck(width==p.transformedWidth and width==p.builtin.width,"pipeline estimator width mismatch")
+  p.inputWidth
+
+proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
+  w.putInt(classicWidth(p)); w.putInt(p.transformedWidth); w.putCount(p.steps.len)
+  for s in p.steps:
+    case s.kind
+    of ppStandardize:
+      w.writeTag(cmStandardize); w.encodeClassicPayload(s.standard)
+    of ppMinMax:
+      w.writeTag(cmMinMax); w.encodeClassicPayload(s.minmax)
+    of ppPCA:
+      w.writeTag(cmPCA); w.encodeClassicPayload(s.pca)
+  w.writeTag(p.builtin.kind); w.putBool(p.builtin.mode)
+  p.builtin.encoder(w)
+
+proc readBuiltin(r:var ClassicReader):FittedBuiltin =
+  let kind=r.readTag(); let mode=r.getBool()
+  codecCheck(not mode or kind in [cmLogistic,cmKNN],"invalid pipeline estimator mode")
+  case kind
+  of cmLinear: builtin(r.decodeClassicPayload(LinearRegression))
+  of cmLogistic: builtin(r.decodeClassicPayload(LogisticRegression),mode)
+  of cmKNN: builtin(r.decodeClassicPayload(KNN),mode)
+  of cmTree: builtin(r.decodeClassicPayload(DecisionTree))
+  of cmForest: builtin(r.decodeClassicPayload(RandomForest))
+  of cmGaussianNB: builtin(r.decodeClassicPayload(GaussianNB))
+  of cmMultinomialNB: builtin(r.decodeClassicPayload(MultinomialNB))
+  of cmLinearSVM: builtin(r.decodeClassicPayload(LinearSVM))
+  of cmKernelSVM: builtin(r.decodeClassicPayload(KernelSVM))
+  of cmBoostRegressor: builtin(r.decodeClassicPayload(GradientBoostRegressor))
+  of cmBoostClassifier: builtin(r.decodeClassicPayload(GradientBoostClassifier))
+  else: raise newException(ClassicFormatError,"unsupported pipeline estimator kind")
+
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):FittedPipeline =
+  let input=r.getInt(); let transformed=r.getInt()
+  codecCheck(input>0 and transformed>0,"invalid pipeline dimensions")
+  result=FittedPipeline(inputWidth:input,transformedWidth:transformed)
+  let n=r.getCount(4)
+  var width=input
+  for i in 0..<n:
+    let step=case r.readTag()
+      of cmStandardize: FittedStep(kind:ppStandardize,standard:r.decodeClassicPayload(StandardizeParams))
+      of cmMinMax: FittedStep(kind:ppMinMax,minmax:r.decodeClassicPayload(MinMaxParams))
+      of cmPCA: FittedStep(kind:ppPCA,pca:r.decodeClassicPayload(PCA))
+      else: raise newException(ClassicFormatError,"unsupported pipeline transform")
+    width=stepWidth(step,width)
+    result.steps.add(step)
+  codecCheck(width==transformed,"invalid pipeline transformed width")
+  result.builtin=r.readBuiltin()
+  codecCheck(result.builtin.width==width,"invalid pipeline estimator width")
+  result.predictor=result.builtin.predictor
