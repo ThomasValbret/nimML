@@ -52,6 +52,7 @@ task test, "Run all NimML tests (portable baseline)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_classic_persistence tests/test_classic_persistence.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_model_evaluation_selection tests/test_model_evaluation_selection.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_unsupervised_clustering tests/test_unsupervised_clustering.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_anomaly_feature_selection tests/test_anomaly_feature_selection.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_reversible tests/test_quant_reversible.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_compact tests/test_quant_compact.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm  -o:build/test_quant_compact_io tests/test_quant_compact_io.nim"
@@ -144,6 +145,7 @@ task testSimd, "Run all NimML tests (x86 AVX2/FMA CPU; runtime ISA dispatch)":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_classic_persistence tests/test_classic_persistence.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_model_evaluation_selection tests/test_model_evaluation_selection.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_unsupervised_clustering tests/test_unsupervised_clustering.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_anomaly_feature_selection tests/test_anomaly_feature_selection.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_quant_reversible tests/test_quant_reversible.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_quant_compact tests/test_quant_compact.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_quant_compact_io tests/test_quant_compact_io.nim"
@@ -241,6 +243,8 @@ task testSanitize, "Suite ciblée sous AddressSanitizer + UndefinedBehaviorSanit
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_unsupervised_clustering_asan tests/test_unsupervised_clustering.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
+       " -o:build/test_anomaly_feature_selection_asan tests/test_anomaly_feature_selection.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_os_linux_asan tests/test_os_linux.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm " & san &
        " -o:build/test_parameter_accum_asan tests/test_parameter_accum.nim"
@@ -317,6 +321,8 @@ task testBounds, "Suite ciblée avec contrôles de bornes Nim (debug)":
        "-o:build/test_model_evaluation_selection_bounds tests/test_model_evaluation_selection.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_unsupervised_clustering_bounds tests/test_unsupervised_clustering.nim"
+  exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
+       "-o:build/test_anomaly_feature_selection_bounds tests/test_anomaly_feature_selection.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &
        "-o:build/test_os_linux_bounds tests/test_os_linux.nim"
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm " &

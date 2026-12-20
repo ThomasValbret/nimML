@@ -33,6 +33,9 @@ use a new version, not reinterpret v1 fields.
 | KMeans | Centers, k, inertia, iterations |
 | DBSCAN | Radius, density threshold, fit labels, core indices and copied core features (tag 20) |
 | Agglomerative | Sample count, linkage and validated dendrogram (tag 21) |
+| IsolationForest | Validated flat isolation trees and harmonic correction parameters (tag 22) |
+| LocalOutlierFactor | Copied fit features, k, k-distances, local reachability densities, fit scores (tag 23) |
+| FeatureSelector | Original width, selection kind, selected IDs and per-column scores (tag 24) |
 | KNN | Training feature and target tensors, k |
 | GaussianNB, MultinomialNB | Classes, means/variances or FP64 log probabilities, priors |
 | DecisionTree, RandomForest | Fitted feature width, tree kind, depth and split metadata, ordered nodes/trees |

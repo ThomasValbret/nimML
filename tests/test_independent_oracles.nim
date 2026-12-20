@@ -252,13 +252,46 @@ proc clusteringCase(c:JsonNode) =
     near(adjustedRandIndex(h.cutTree(3),ints(e["cut3"])),1,1e-12,1e-12)
     check(decodeClassicModel(encodeClassicModel(h),Agglomerative).merges==h.merges,"hierarchy codec")
 
+proc anomalySelectionCase(c:JsonNode) =
+  let x=tensor(c["x"])
+  if c["kind"].getStr=="anomaly":
+    let q=tensor(c["q"]); let k=c["k"].getInt
+    let m=fitLocalOutlierFactor(x,k)
+    for i,v in m.lofTrainingScores: near(v,c["lof_train"][i].getFloat,1e-8,1e-8)
+    for i,v in m.lofScores(q): near(v,c["lof_query"][i].getFloat,1e-8,1e-8)
+    let restored=decodeClassicModel(encodeClassicModel(m),LocalOutlierFactor)
+    check(restored.lofScores(q)==m.lofScores(q),"LOF persistence")
+    let forest=fitIsolationForest(x,128,64,33)
+    let values=forest.isolationScores(q)
+    # Exact AUC as fraction of ordered positive/negative pairs.
+    var wins,pairs:float64
+    let truth=ints(c["truth"])
+    for i,a in truth:
+      if a==1:
+        for j,b in truth:
+          if b==0:
+            pairs+=1
+            if values[i]>values[j]: wins+=1
+            elif values[i]==values[j]: wins+=0.5
+    check(wins/pairs>=c["iso_min_auc"].getFloat and c["iso_reference_auc"].getFloat>=c["iso_min_auc"].getFloat,"independent forest ranking")
+    check(decodeClassicModel(encodeClassicModel(forest),IsolationForest).isolationScores(q)==values,"isolation persistence")
+  else:
+    let y=tensor(c["y"]); let labels=tensor(c["labels"]); let k=c["k"].getInt
+    for i,v in varianceFeatureScores(x): near(v,c["variance"][i].getFloat,1e-10,1e-10)
+    let reg=fitRegressionSelector(x,y,k); let clf=fitClassificationSelector(x,labels,k)
+    for i,v in reg.featureScores: near(v,c["r2"][i].getFloat,1e-10,1e-10)
+    for i,v in clf.featureScores: near(v,c["eta"][i].getFloat,1e-10,1e-10)
+    check(reg.selectedFeatures==ints(c["reg_indices"]),"regression feature ranking")
+    check(clf.selectedFeatures==ints(c["class_indices"]),"classification feature ranking")
+    check(decodeClassicModel(encodeClassicModel(reg),FeatureSelector).selectedFeatures==reg.selectedFeatures,"selector persistence")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -270,6 +303,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "estimators": estimatorCase(c)
         of "neural": neuralCase(c)
         of "clustering": clusteringCase(c)
+        of "anomaly_selection": anomalySelectionCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)
