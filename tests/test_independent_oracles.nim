@@ -408,13 +408,34 @@ proc onlineCase(c:JsonNode) =
     check(m.predictMiniBatchKMeans(q)==ints(c["pred"]),"cluster labels")
     near(m.miniBatchInertia(q),c["inertia"].getFloat,1e-6,1e-8)
 
+proc regularizedCase(c:JsonNode) =
+  let x=tensor(c["x"]); let y=tensor(c["y"]); let q=tensor(c["q"])
+  let alpha=c["alpha"].getFloat; let ratio=c["ratio"].getFloat
+  let m=fitElasticNet(x,y,alpha,ratio,c["intercept"].getBool,maxSweeps=10000,tolerance=1e-11)
+  check(m.regularizedConverged,"KKT convergence")
+  check(m.regularizedRelativeKkt<=1e-11,"normalized KKT bound")
+  let w=m.regularizedCoefficients
+  for i,v in w: near(v,c["weights"][i].getFloat,2e-8,2e-8)
+  near(m.regularizedIntercept,c["bias"].getFloat,2e-8,2e-8)
+  near(m.regularizedObjective,c["objective"].getFloat,1e-9,1e-9)
+  check(m.regularizedSelectedFeatures==ints(c["selected"]),"exact sparse support")
+  compare(m.regularizedPredict(q),c["pred"],atol=2e-6,rtol=2e-6)
+  let restored=decodeClassicModel(encodeClassicModel(m),RegularizedRegression)
+  check(encodeClassicModel(restored)==encodeClassicModel(m),"exact model round trip")
+  compare(restored.regularizedPredict(q),c["pred"],atol=2e-6,rtol=2e-6)
+  if ratio>0 and c["intercept"].getBool and m.regularizedSelectedFeatures.len>0:
+    let selector=fitElasticNetSelector(x,y,alpha,ratio,maxSweeps=10000,tolerance=1e-11)
+    check(selector.selectedFeatures==ints(c["selected"]),"selector support")
+    let rec=decodeClassicModel(encodeClassicModel(selector),FeatureSelector)
+    check(rec.selectedFeatures==selector.selectedFeatures,"selector round trip")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -431,6 +452,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "multivariate_selection": multivariateCase(c)
         of "scalable_projections": scalableCase(c)
         of "online_learning": onlineCase(c)
+        of "regularized_regression": regularizedCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)
