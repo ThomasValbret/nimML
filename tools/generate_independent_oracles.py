@@ -279,3 +279,55 @@ out("clustering.json",[
     unsupervised_case("three_blobs_noise",np.vstack([groups,[[9,8,7]]]),np.r_[np.repeat([7,42,-8],15),99],.45,3),
     unsupervised_case("irregular_1d",np.array([0,.13,.31,.52,3.8,4.14,4.42,4.51,9.3])[:,None],
                       [9,9,9,9,-7,-7,-7,-7,123],.4,2)])
+
+# LOF numerical parity with sklearn, including novelty scoring. Isolation
+# Forest random streams differ: compare independent ranking on easy labelled
+# anomalies, not exact scores, and use analytic path tests in the direct suite.
+from sklearn.neighbors import LocalOutlierFactor
+from sklearn.ensemble import IsolationForest
+from sklearn.feature_selection import f_classif, f_regression
+def anomaly_case(name,train,query,truth,k):
+    x=f32(train); q=f32(query); truth=np.asarray(truth,dtype=int)
+    lof=LocalOutlierFactor(n_neighbors=k,novelty=True,algorithm="brute").fit(x)
+    forest=IsolationForest(n_estimators=128,max_samples=min(64,len(x)),random_state=33).fit(x)
+    iso=-forest.score_samples(q)
+    return dict(name=name,kind="anomaly",x=x,q=q,truth=truth,k=k,
+        lof_train=-lof.negative_outlier_factor_,lof_query=-lof.score_samples(q),
+        iso_reference_auc=metrics.roc_auc_score(truth,iso),
+        # Query anomaly separation is intentionally strong. Independent
+        # random forests need not use the exact same partitions or scaling.
+        iso_min_auc=.95)
+normal=rng.normal(size=(64,2))*.25
+query=np.vstack([rng.normal(size=(24,2))*.15,[[7,7],[-8,6],[9,-8],[-7,-9]]])
+multi=np.vstack([rng.normal(size=(35,2))*.12+[-3,0],rng.normal(size=(35,2))*.35+[3,0]])
+multiq=np.vstack([rng.normal(size=(10,2))*.1+[-3,0],rng.normal(size=(10,2))*.1+[3,0],
+                 [[0,7],[0,-9],[-10,9],[10,-9]]])
+def selection_case(name,x,y,labels):
+    x=f32(x); y=f32(y); labels=f32(labels)
+    n,d=x.shape
+    # Algebraically convert independent scipy/sklearn test statistics to
+    # bounded effect sizes; handle constant and perfect separation explicitly.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        fr=f_regression(x,y,force_finite=False)[0]
+        fc=f_classif(x,labels)[0]
+    with np.errstate(divide="ignore",invalid="ignore"):
+        r2=np.where(np.isposinf(fr),1,fr/(fr+n-2))
+        df=len(np.unique(labels))-1
+        eta=np.where(np.isposinf(fc),1,fc*df/(fc*df+n-df-1))
+    r2=np.where(np.isfinite(r2),np.clip(r2,0,1),0)
+    eta=np.where(np.isfinite(eta),np.clip(eta,0,1),0)
+    # No exact rank expectations for numerically tied near-zero columns.
+    def top(scores,k): return sorted(sorted(range(d),key=lambda j:(-scores[j],j))[:k])
+    return dict(name=name,kind="selection",x=x,y=y,labels=labels,variance=x.var(axis=0),
+                r2=r2,eta=eta,k=2,reg_indices=top(r2,2),class_indices=top(eta,2))
+sx=rng.normal(size=(48,5)); y=3*sx[:,0]+.8*sx[:,2]+rng.normal(size=48)*.2
+labs=np.where(sx[:,1]>.6,19,np.where(sx[:,1]<-.6,-9,4))
+sx[:,4]=7
+sx2=rng.integers(-20,21,size=(36,5)).astype(float); y2=sx2[:,0]+sx2[:,3]*2
+labs2=np.where(sx2[:,2]<-5,-8,np.where(sx2[:,2]>5,27,3)); sx2[:,4]=1
+out("anomaly_selection.json",[
+    anomaly_case("single_blob_novelty",normal,query,np.r_[np.zeros(24),np.ones(4)],5),
+    anomaly_case("two_densities_novelty",multi,multiq,np.r_[np.zeros(20),np.ones(4)],7),
+    selection_case("multiclass_effect_sizes",sx,y,labs),
+    selection_case("integer_features",sx2,y2,labs2)])

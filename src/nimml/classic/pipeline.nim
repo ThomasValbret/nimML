@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -17,11 +17,13 @@ type
     predictor:PredictFn
     encoder:BuiltinEncoder
   PersistentEstimatorFactory* = proc(x,y:Tensor;rng:Rng):FittedBuiltin {.closure.}
-  PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA
+  PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA,ppFeatureSelect
   PreprocessSpec* = object
     kind*:PreprocessKind
     components*:int
     pcaSolver*:PcaSolver
+    selectionKind*:FeatureSelectionKind
+    varianceThreshold*:float64
   PipelineSpec* = object
     steps*:seq[PreprocessSpec]
     estimator*:EstimatorFactory
@@ -31,6 +33,7 @@ type
     of ppStandardize: standard:StandardizeParams
     of ppMinMax: minmax:MinMaxParams
     of ppPCA: pca:PCA
+    of ppFeatureSelect: selector:FeatureSelector
   FittedPipeline* = ref object
     inputWidth:int
     transformedWidth:int
@@ -48,6 +51,15 @@ proc minMaxStep*():PreprocessSpec = PreprocessSpec(kind:ppMinMax)
 proc pcaStep*(components:int;solver=pcaAuto):PreprocessSpec =
   if components<1: raise newException(ValueError,"PCA step needs positive component count")
   PreprocessSpec(kind:ppPCA,components:components,pcaSolver:solver)
+
+proc varianceSelectorStep*(threshold=0.0):PreprocessSpec =
+  PreprocessSpec(kind:ppFeatureSelect,selectionKind:fsVariance,varianceThreshold:threshold)
+proc regressionSelectorStep*(k:int):PreprocessSpec =
+  if k<1: raise newException(ValueError,"selector k must be positive")
+  PreprocessSpec(kind:ppFeatureSelect,selectionKind:fsRegression,components:k)
+proc classificationSelectorStep*(k:int):PreprocessSpec =
+  if k<1: raise newException(ValueError,"selector k must be positive")
+  PreprocessSpec(kind:ppFeatureSelect,selectionKind:fsClassification,components:k)
 
 proc pipeline*(steps:openArray[PreprocessSpec]; estimator:EstimatorFactory):PipelineSpec =
   if estimator==nil: raise newException(ValueError,"pipeline requires an estimator factory")
@@ -74,6 +86,7 @@ proc apply(s:FittedStep;x:Tensor):Tensor =
   of ppStandardize: applyStandardize(x,s.standard)
   of ppMinMax: applyMinMax(x,s.minmax)
   of ppPCA: pcaTransform(s.pca,x)
+  of ppFeatureSelect: selectFeatures(s.selector,x)
 
 proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline =
   if (spec.estimator==nil)==(spec.persistent==nil):
@@ -85,6 +98,12 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
       of ppStandardize: FittedStep(kind:ppStandardize,standard:fitStandardizeMatrix(features))
       of ppMinMax: FittedStep(kind:ppMinMax,minmax:fitMinMaxMatrix(features))
       of ppPCA: FittedStep(kind:ppPCA,pca:fitPCA(features,step.components,step.pcaSolver))
+      of ppFeatureSelect:
+        let selector=case step.selectionKind
+          of fsVariance: fitVarianceSelector(features,step.varianceThreshold)
+          of fsRegression: fitRegressionSelector(features,target,step.components)
+          of fsClassification: fitClassificationSelector(features,target,step.components)
+        FittedStep(kind:ppFeatureSelect,selector:selector)
     features=fitted.apply(features)
     result.steps.add(fitted)
   result.transformedWidth=features.shape[1]
@@ -440,6 +459,9 @@ proc stepWidth(s:FittedStep;width:int):int =
   of ppPCA:
     codecCheck(classicWidth(s.pca)==width,"PCA pipeline width mismatch")
     s.pca.components.shape[1]
+  of ppFeatureSelect:
+    codecCheck(s.selector.selectorWidth==width,"selector pipeline width mismatch")
+    s.selector.selectedFeatures.len
 
 proc classicWidth*(p:FittedPipeline):int =
   codecCheck(p.isPersistable and p.inputWidth>0 and p.transformedWidth>0,
@@ -459,6 +481,8 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
       w.writeTag(cmMinMax); w.encodeClassicPayload(s.minmax)
     of ppPCA:
       w.writeTag(cmPCA); w.encodeClassicPayload(s.pca)
+    of ppFeatureSelect:
+      w.writeTag(cmFeatureSelector); w.encodeClassicPayload(s.selector)
   w.writeTag(p.builtin.kind); w.putBool(p.builtin.mode)
   p.builtin.encoder(w)
 
@@ -490,6 +514,7 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):Fitte
       of cmStandardize: FittedStep(kind:ppStandardize,standard:r.decodeClassicPayload(StandardizeParams))
       of cmMinMax: FittedStep(kind:ppMinMax,minmax:r.decodeClassicPayload(MinMaxParams))
       of cmPCA: FittedStep(kind:ppPCA,pca:r.decodeClassicPayload(PCA))
+      of cmFeatureSelector: FittedStep(kind:ppFeatureSelect,selector:r.decodeClassicPayload(FeatureSelector))
       else: raise newException(ClassicFormatError,"unsupported pipeline transform")
     width=stepWidth(step,width)
     result.steps.add(step)
