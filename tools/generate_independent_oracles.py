@@ -439,3 +439,53 @@ out("scalable_projections.json",[
     nystrom_case("rbf_full_landmark_rank",sl,st,9,"rbf",.7),
     nystrom_case("rbf_truncated_rank",sl,st,4,"rbf",.7),
     nystrom_case("linear_truncated_rank",sl,st,2,"linear",1)])
+
+# Online methods: vectorized FP64 reference gradient and frozen-assignment
+# cluster means, independently of NimML's per-coefficient/per-row loops.
+orng=np.random.default_rng(SEED+21)
+def online_case(name,x,y,q,batch,epochs,rate,l2,decay,classes=None):
+    x,y,q=f32(x),f32(y),f32(q)
+    a=np.c_[x,np.ones(len(x))]; b=np.c_[q,np.ones(len(q))]
+    target=y[:,None] if classes is None else (y[:,None]==np.array(classes)[None,:]).astype(float)
+    w=np.zeros((a.shape[1],target.shape[1])); updates=0
+    for _ in range(epochs):
+        for start in range(0,len(a),batch):
+            ax=a[start:start+batch]; ty=target[start:start+batch]; score=ax@w
+            if classes is not None: score=np.exp(score-logsumexp(score,axis=1,keepdims=True))
+            grad=ax.T@(score-ty)/len(ax)
+            grad[:-1]+=l2*w[:-1]
+            w-=rate/np.sqrt(1+decay*updates)*grad
+            updates+=1
+    score=b@w
+    prob=None if classes is None else np.exp(score-logsumexp(score,axis=1,keepdims=True))
+    pred=score if classes is None else np.asarray(classes)[np.argmax(score,axis=1)]
+    return dict(name=name,kind="linear",x=x,y=y,q=q,batch=batch,epochs=epochs,
+                rate=rate,l2=l2,decay=decay,classes=[] if classes is None else classes,
+                weights=w,pred=pred,prob=prob,updates=updates)
+def minibatch_case(name,x,initial,q,batch,epochs):
+    x,centers,q=f32(x),f32(initial),f32(q)
+    counts=np.zeros(len(centers),dtype=int)
+    for _ in range(epochs):
+        for start in range(0,len(x),batch):
+            a=x[start:start+batch]
+            ids=np.argmin(((a[:,None,:]-centers[None,:,:])**2).sum(axis=2),axis=1)
+            for k in range(len(centers)):
+                assigned=a[ids==k]
+                if not len(assigned): continue
+                total=counts[k]+len(assigned)
+                centers[k]=(counts[k]*centers[k]+assigned.sum(axis=0))/total
+                counts[k]=total
+    ds=((q[:,None,:]-centers[None,:,:])**2).sum(axis=2)
+    return dict(name=name,kind="cluster",x=x,initial=f32(initial),q=q,batch=batch,
+                epochs=epochs,centers=centers,counts=counts,pred=np.argmin(ds,axis=1),
+                inertia=np.min(ds,axis=1).sum())
+ox=orng.normal(size=(31,4)); oq=orng.normal(size=(11,4))
+oy=ox@np.array([.5,-1,2,-.25])+0.75
+oc=np.array([-11,7,43])[np.argmax(ox[:,:3],axis=1)]
+out("online_learning.json",[
+    online_case("regression_uneven_decay_l2",ox,oy,oq,7,5,.12,.08,.2),
+    online_case("regression_singletons",ox,oy,oq,1,3,.04,0,0),
+    online_case("multiclass_noncontiguous_ids",ox,oc,oq,6,6,.2,.04,.05,[-11,7,43]),
+    online_case("multiclass_absent_vocabulary",ox,np.where(oc==43,7,oc),oq,11,4,.3,0,0,[-11,7,43]),
+    minibatch_case("cluster_uneven_empty",ox,[[0,0,0,0],[1,1,1,1],[100,100,100,100]],oq,7,3),
+    minibatch_case("cluster_large_offset",1e8+24*ox,1e8+24*ox[:4],1e8+24*oq,5,2)])

@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -406,7 +406,8 @@ proc gradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
 # object retains typed model state in a local encoder; the wire contains
 # only tagged data, and the trusted decoder reconstructs the predictor.
 proc builtin[T](m:T;mode=false):FittedBuiltin =
-  result.width=classicWidth(m)
+  when T is OnlineLinear: result.width=m.onlineWidth
+  else: result.width=classicWidth(m)
   result.mode=mode
   when T is LinearRegression:
     result.kind=cmLinear
@@ -443,6 +444,11 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
   elif T is GradientBoostClassifier:
     result.kind=cmBoostClassifier
     result.predictor=proc(x:Tensor):Tensor=predictGradientBoostClassifier(m,x)
+  elif T is OnlineLinear:
+    result.kind=cmOnlineLinear
+    codecCheck(not mode or m.onlineClassOrder.len>=2,"online probabilities require classification")
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: onlineProbabilities(m,x) else: onlinePredict(m,x)
   else:
     {.error:"unsupported persistent pipeline model".}
   result.encoder=proc(w:var ClassicWriter) = w.encodeClassicPayload(m)
@@ -565,7 +571,7 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
 
 proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   let kind=r.readTag(); let mode=r.getBool()
-  codecCheck(not mode or kind in [cmLogistic,cmKNN],"invalid pipeline estimator mode")
+  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear],"invalid pipeline estimator mode")
   case kind
   of cmLinear: builtin(r.decodeClassicPayload(LinearRegression))
   of cmLogistic: builtin(r.decodeClassicPayload(LogisticRegression),mode)
@@ -578,6 +584,7 @@ proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   of cmKernelSVM: builtin(r.decodeClassicPayload(KernelSVM))
   of cmBoostRegressor: builtin(r.decodeClassicPayload(GradientBoostRegressor))
   of cmBoostClassifier: builtin(r.decodeClassicPayload(GradientBoostClassifier))
+  of cmOnlineLinear: builtin(r.decodeClassicPayload(OnlineLinear),mode)
   else: raise newException(ClassicFormatError,"unsupported pipeline estimator kind")
 
 proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):FittedPipeline =
@@ -603,3 +610,31 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):Fitte
   result.builtin=r.readBuiltin()
   codecCheck(result.builtin.width==width,"invalid pipeline estimator width")
   result.predictor=result.builtin.predictor
+
+
+proc onlineRegressorEstimator*(batchSize=64;epochs=10;learningRate=0.01;l2=0.0;
+                               decay=0.0):EstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitOnlineRegressor(x,y,batchSize,epochs,learningRate,l2,decay)
+    result=proc(q:Tensor):Tensor=onlinePredict(model,q)
+
+proc onlineClassifierEstimator*(classes:openArray[int];batchSize=64;epochs=10;
+                                learningRate=0.1;l2=0.0;decay=0.0;
+                                probabilities=false):EstimatorFactory =
+  let ids= @classes
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitOnlineClassifier(x,y,ids,batchSize,epochs,learningRate,l2,decay)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: onlineProbabilities(model,q) else: onlinePredict(model,q)
+
+proc persistentOnlineRegressorEstimator*(batchSize=64;epochs=10;learningRate=0.01;
+                                         l2=0.0;decay=0.0):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitOnlineRegressor(x,y,batchSize,epochs,learningRate,l2,decay))
+
+proc persistentOnlineClassifierEstimator*(classes:openArray[int];batchSize=64;epochs=10;
+                                          learningRate=0.1;l2=0.0;decay=0.0;
+                                          probabilities=false):PersistentEstimatorFactory =
+  let ids= @classes
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitOnlineClassifier(x,y,ids,batchSize,epochs,learningRate,l2,decay),probabilities)

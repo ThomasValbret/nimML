@@ -368,13 +368,53 @@ proc scalableCase(c:JsonNode) =
       near(gramEntry(u,v,(if i<n:i else:i-n),(if j<n:j else:j-n)),
            c["gram"][i][j].getFloat,3e-7*scale,2e-6)
 
+proc onlineCase(c:JsonNode) =
+  let x=tensor(c["x"]); let q=tensor(c["q"])
+  let batch=c["batch"].getInt; let epochs=c["epochs"].getInt
+  if c["kind"].getStr=="linear":
+    let y=tensor(c["y"]); let ids=ints(c["classes"])
+    let rate=c["rate"].getFloat; let l2=c["l2"].getFloat; let decay=c["decay"].getFloat
+    var m=if ids.len==0: newOnlineRegressor(x.shape[1],rate,l2,decay)
+          else: newOnlineClassifier(x.shape[1],ids,rate,l2,decay)
+    for e in 0..<epochs:
+      var start=0
+      while start<x.shape[0]:
+        let stop=min(start+batch,x.shape[0])
+        m.partialFitOnline(x.slice(0,start,stop),y.slice(0,start,stop))
+        m=decodeClassicModel(encodeClassicModel(m),OnlineLinear)
+        start=stop
+    let w=m.onlineWeights
+    for i in 0..<w.shape[0]:
+      for j in 0..<w.shape[1]:
+        near(w.basePtr[i*w.shape[1]+j],c["weights"][i][j].getFloat,1e-12,1e-12)
+    check(m.onlineUpdates==c["updates"].getInt,"online update count")
+    check(m.onlineSampleCount==epochs*x.shape[0],"online sample count")
+    compare(m.onlinePredict(q),c["pred"])
+    if ids.len>0: compare(m.onlineProbabilities(q),c["prob"])
+  else:
+    var m=newMiniBatchKMeans(tensor(c["initial"]))
+    for e in 0..<epochs:
+      var start=0
+      while start<x.shape[0]:
+        let stop=min(start+batch,x.shape[0])
+        m.partialFitMiniBatchKMeans(x.slice(0,start,stop))
+        m=decodeClassicModel(encodeClassicModel(m),MiniBatchKMeans)
+        start=stop
+    let centers=m.miniBatchCenters
+    for i in 0..<centers.shape[0]:
+      for j in 0..<centers.shape[1]:
+        near(centers.basePtr[i*centers.shape[1]+j],c["centers"][i][j].getFloat,1e-7,1e-15)
+    check(m.miniBatchCounts==ints(c["counts"]),"cluster counts")
+    check(m.predictMiniBatchKMeans(q)==ints(c["pred"]),"cluster labels")
+    near(m.miniBatchInertia(q),c["inertia"].getFloat,1e-6,1e-8)
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -390,6 +430,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "projections": projectionCase(c)
         of "multivariate_selection": multivariateCase(c)
         of "scalable_projections": scalableCase(c)
+        of "online_learning": onlineCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)
