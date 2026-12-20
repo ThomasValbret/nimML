@@ -43,6 +43,9 @@ use a new version, not reinterpret v1 fields.
 | OnlineLinear | FP64 weights, class IDs, learning rate, L2, decay, updates and samples (tag 29; resumable) |
 | MiniBatchKMeans | FP64 centers, assignment counts, updates and samples (tag 30; resumable) |
 | RegularizedRegression | FP64 coefficients, feature/target anchors and offsets, penalty and convergence diagnostics (tag 31) |
+| IncrementalStandardizer | FP64 anchored population moments and count (tag 32; resumable) |
+| IncrementalGaussianNB | FP64 class-wise population moments and fixed vocabulary (tag 33; resumable) |
+| IncrementalMultinomialNB | FP64 class feature sums, counts, vocabulary (tag 34; resumable) |
 | KNN | Training feature and target tensors, k |
 | GaussianNB, MultinomialNB | Classes, means/variances or FP64 log probabilities, priors |
 | DecisionTree, RandomForest | Fitted feature width, tree kind, depth and split metadata, ordered nodes/trees |
@@ -63,7 +66,7 @@ Loaded tensors own independent storage, including KNN's training data.
 SVM and PCA/standardization FP64 parameters are not rounded to F32 during
 persistence. Restored tree RNGs are nil: the format stores **inference**
 state, not resumable tree training or random-generator state. The online linear
-and mini-batch K-means payloads are explicit exceptions: they preserve all
+mini-batch K-means and incremental statistics / Naive Bayes payloads are explicit exceptions: they preserve all
 state required for continuation with the same future batches. Manually assembled
 trees without a known fitted width and empty forests cannot be saved.
 Predictors now reject mismatched feature widths before accessing raw model
@@ -100,6 +103,7 @@ Supported factories take the same arguments as their original counterparts:
 - persistentKNNEstimator (classification or regression)
 - persistentTreeEstimator, persistentForestEstimator
 - persistentGaussianNBEstimator, persistentMultinomialNBEstimator
+- persistentIncrementalGaussianNBEstimator, persistentIncrementalMultinomialNBEstimator (label or probability output; optional fixed vocabulary)
 - persistentLinearSVMEstimator, persistentKernelSVMEstimator
 - persistentGradientBoostRegressorEstimator, persistentGradientBoostClassifierEstimator
 
@@ -189,7 +193,7 @@ count followed by elements. Counts are nonnegative. Ordered fields below:
 | 14 Boost regressor | I width, I depth, G rate, G initial, L(G) history, I tree count + tree payloads |
 | 15 Boost classifier | I width, I depth, G rate, L(I) classes, L(G) initial, L(G) history, I tree count + tree payloads |
 | 16 Temperature | I width, G temperature, G beforeNll, G afterNll |
-| 17 Pipeline | I inputWidth, I transformedWidth, I step count, repeated uint32 step tag + payload (9/10/11/24/25/26/27/28), uint32 estimator tag, B output mode, estimator payload |
+| 17 Pipeline | I inputWidth, I transformedWidth, I step count, repeated uint32 step tag + payload (9/10/11/24/25/26/27/28/32), uint32 estimator tag, B output mode, estimator payload |
 | 18 Platt | G center, G scale, G slope, G intercept, I iterations, B converged, G initialObjective, G finalObjective |
 | 19 Isotonic | I knot count, repeated G score + G probability |
 | 25 KernelPCA | uint32 kernel kind, G gamma, G grand mean, T32 training features, L(G) row means, L(G) eigenvalues, T64 normalized eigenvectors |
@@ -200,13 +204,21 @@ count followed by elements. Counts are nonnegative. Ordered fields below:
 | 30 MiniBatchKMeans | T64 centers, L(I) counts, I updates, I samples |
 | 31 RegularizedRegression | L(G) weights, L(G) anchors, L(G) offsets, G target anchor, G target offset, G alpha, G L1 ratio, G tolerance, B fit intercept, I sweeps, G objective, G absolute KKT, G relative KKT |
 
-Tags 25–31 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
+| 32 IncrementalStandardizer | G minScale, Moments |
+| 33 IncrementalGaussianNB | G smoothing, L(I) sorted classes, Moments |
+| 34 IncrementalMultinomialNB | I width, G alpha, L(I) sorted classes, L(I) counts, L(G) sums |
+
+Moments = I width, L(I) counts, L(G) anchors, L(G) offsets, L(G) M2.
+Class-group arrays are row-major. The standalone incremental states may
+be unfitted and resumable; fitted pipelines reject unfitted estimators.
+
+Tags 25–34 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
 
 Node = B leaf; when leaf, F value; otherwise I feature index, F threshold,
 then left and right node in preorder. Diagnostics = I count followed by
 (I epochs, G maxViolation, B converged). Pipeline output mode is true for
-logistic probability and KNN classification; false for other supported
-estimators (and KNN regression / logistic labels). Embedded payloads have
+logistic probability, KNN classification and incremental Naive Bayes
+probability output; false for their other modes and other supported estimators. Embedded payloads have
 no additional header or digest. Stable wire IDs must never be reassigned.
 These are format semantics, not a promise to accept arbitrary non-fitted
 or numerically invalid state.

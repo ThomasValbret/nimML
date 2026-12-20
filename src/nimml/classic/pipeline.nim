@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning,regularized_regression]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning,regularized_regression,incremental_statistics]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -17,13 +17,15 @@ type
     predictor:PredictFn
     encoder:BuiltinEncoder
   PersistentEstimatorFactory* = proc(x,y:Tensor;rng:Rng):FittedBuiltin {.closure.}
-  PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA,ppFeatureSelect,ppKernelPCA,ppRandomProjection,ppRandomFourierFeatures,ppNystrom
+  PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA,ppFeatureSelect,ppKernelPCA,ppRandomProjection,ppRandomFourierFeatures,ppNystrom,ppIncrementalStandardize
   PreprocessSpec* = object
     kind*:PreprocessKind
     components*:int
     pcaSolver*:PcaSolver
     pcaBatchSize*:int # zero selects the existing batch PCA
     landmarkCount*:int
+    standardizerBatchSize*:int
+    standardizerMinScale*:float64
     selectionKind*:FeatureSelectionKind
     varianceThreshold*:float64
     miBins*:int
@@ -49,6 +51,7 @@ type
     of ppRandomProjection: projection:RandomProjection
     of ppRandomFourierFeatures: fourier:RandomFourierFeatures
     of ppNystrom: nystrom:Nystrom
+    of ppIncrementalStandardize: onlineStandardizer:IncrementalStandardizer
   FittedPipeline* = ref object
     inputWidth:int
     transformedWidth:int
@@ -62,6 +65,12 @@ type
     mean*,stddev*:float64
 
 proc standardizeStep*():PreprocessSpec = PreprocessSpec(kind:ppStandardize)
+proc incrementalStandardizeStep*(batchSize=256;minScale=1e-7):PreprocessSpec =
+  if batchSize<=0 or not finiteNumber(minScale) or minScale<=0:
+    raise newException(ValueError,"invalid incremental standardize step")
+  PreprocessSpec(kind:ppIncrementalStandardize,standardizerBatchSize:batchSize,
+    standardizerMinScale:minScale)
+
 proc minMaxStep*():PreprocessSpec = PreprocessSpec(kind:ppMinMax)
 proc pcaStep*(components:int;solver=pcaAuto):PreprocessSpec =
   if components<1: raise newException(ValueError,"PCA step needs positive component count")
@@ -142,6 +151,7 @@ proc apply(s:FittedStep;x:Tensor):Tensor =
   of ppRandomProjection: randomProjectionTransform(s.projection,x)
   of ppRandomFourierFeatures: randomFourierTransform(s.fourier,x)
   of ppNystrom: nystromTransform(s.nystrom,x)
+  of ppIncrementalStandardize: incrementalStandardize(s.onlineStandardizer,x)
 
 proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline =
   if (spec.estimator==nil)==(spec.persistent==nil):
@@ -151,6 +161,7 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
   for step in spec.steps:
     let fitted=case step.kind
       of ppStandardize: FittedStep(kind:ppStandardize,standard:fitStandardizeMatrix(features))
+      of ppIncrementalStandardize: FittedStep(kind:ppIncrementalStandardize,onlineStandardizer:fitIncrementalStandardizer(features,step.standardizerBatchSize,step.standardizerMinScale))
       of ppMinMax: FittedStep(kind:ppMinMax,minmax:fitMinMaxMatrix(features))
       of ppPCA:
         if step.pcaBatchSize<0: raise newException(ValueError,"invalid PCA batch size")
@@ -423,6 +434,7 @@ proc gradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
 proc builtin[T](m:T;mode=false):FittedBuiltin =
   when T is OnlineLinear: result.width=m.onlineWidth
   elif T is RegularizedRegression: result.width=m.regularizedWidth
+  elif T is IncrementalGaussianNB or T is IncrementalMultinomialNB: result.width=m.incrementalWidth
   else: result.width=classicWidth(m)
   result.mode=mode
   when T is LinearRegression:
@@ -469,6 +481,16 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
     result.kind=cmRegularizedRegression
     codecCheck(m.regularizedConverged,"nonconverged regularized pipeline")
     result.predictor=proc(x:Tensor):Tensor=regularizedPredict(m,x)
+  elif T is IncrementalGaussianNB:
+    result.kind=cmIncrementalGaussianNB
+    codecCheck(m.incrementalSampleCount>0,"unfitted incremental Gaussian pipeline")
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictIncrementalGaussianProba(m,x) else: predictIncrementalGaussianNB(m,x)
+  elif T is IncrementalMultinomialNB:
+    result.kind=cmIncrementalMultinomialNB
+    codecCheck(m.incrementalSampleCount>0,"unfitted incremental multinomial pipeline")
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictIncrementalMultinomialProba(m,x) else: predictIncrementalMultinomialNB(m,x)
   else:
     {.error:"unsupported persistent pipeline model".}
   result.encoder=proc(w:var ClassicWriter) = w.encodeClassicPayload(m)
@@ -557,6 +579,9 @@ proc stepWidth(s:FittedStep;width:int):int =
   of ppNystrom:
     codecCheck(s.nystrom.nystromWidth==width,"Nyström pipeline width mismatch")
     s.nystrom.nystromComponents
+  of ppIncrementalStandardize:
+    codecCheck(s.onlineStandardizer.incrementalWidth==width and s.onlineStandardizer.incrementalSampleCount>0,"invalid incremental standardizer pipeline")
+    width
 
 proc classicWidth*(p:FittedPipeline):int =
   codecCheck(p.isPersistable and p.inputWidth>0 and p.transformedWidth>0,
@@ -586,12 +611,14 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
       w.writeTag(cmRandomFourierFeatures); w.encodeClassicPayload(s.fourier)
     of ppNystrom:
       w.writeTag(cmNystrom); w.encodeClassicPayload(s.nystrom)
+    of ppIncrementalStandardize:
+      w.writeTag(cmIncrementalStandardizer); w.encodeClassicPayload(s.onlineStandardizer)
   w.writeTag(p.builtin.kind); w.putBool(p.builtin.mode)
   p.builtin.encoder(w)
 
 proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   let kind=r.readTag(); let mode=r.getBool()
-  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear],"invalid pipeline estimator mode")
+  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB],"invalid pipeline estimator mode")
   case kind
   of cmLinear: builtin(r.decodeClassicPayload(LinearRegression))
   of cmLogistic: builtin(r.decodeClassicPayload(LogisticRegression),mode)
@@ -606,6 +633,8 @@ proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   of cmBoostClassifier: builtin(r.decodeClassicPayload(GradientBoostClassifier))
   of cmOnlineLinear: builtin(r.decodeClassicPayload(OnlineLinear),mode)
   of cmRegularizedRegression: builtin(r.decodeClassicPayload(RegularizedRegression))
+  of cmIncrementalGaussianNB: builtin(r.decodeClassicPayload(IncrementalGaussianNB),mode)
+  of cmIncrementalMultinomialNB: builtin(r.decodeClassicPayload(IncrementalMultinomialNB),mode)
   else: raise newException(ClassicFormatError,"unsupported pipeline estimator kind")
 
 proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):FittedPipeline =
@@ -624,6 +653,7 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):Fitte
       of cmRandomProjection: FittedStep(kind:ppRandomProjection,projection:r.decodeClassicPayload(RandomProjection))
       of cmRandomFourierFeatures: FittedStep(kind:ppRandomFourierFeatures,fourier:r.decodeClassicPayload(RandomFourierFeatures))
       of cmNystrom: FittedStep(kind:ppNystrom,nystrom:r.decodeClassicPayload(Nystrom))
+      of cmIncrementalStandardizer: FittedStep(kind:ppIncrementalStandardize,onlineStandardizer:r.decodeClassicPayload(IncrementalStandardizer))
       else: raise newException(ClassicFormatError,"unsupported pipeline transform")
     width=stepWidth(step,width)
     result.steps.add(step)
@@ -679,3 +709,32 @@ proc persistentElasticNetEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;
 proc persistentLassoEstimator*(alpha=0.1;fitIntercept=true;maxSweeps=1000;
                                 tolerance=1e-7):PersistentEstimatorFactory =
   persistentElasticNetEstimator(alpha,1.0,fitIntercept,maxSweeps,tolerance)
+
+
+proc incrementalGaussianNBEstimator*(batchSize=256;smoothing=1e-9;probabilities=false;
+                                      classes:seq[int]= @[]):EstimatorFactory =
+  let ids=classes
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitIncrementalGaussianNB(x,y,batchSize,smoothing,classes=ids)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: predictIncrementalGaussianProba(model,q) else: predictIncrementalGaussianNB(model,q)
+
+proc incrementalMultinomialNBEstimator*(batchSize=256;alpha=1.0;probabilities=false;
+                                         classes:seq[int]= @[]):EstimatorFactory =
+  let ids=classes
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitIncrementalMultinomialNB(x,y,batchSize,alpha,classes=ids)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: predictIncrementalMultinomialProba(model,q) else: predictIncrementalMultinomialNB(model,q)
+
+proc persistentIncrementalGaussianNBEstimator*(batchSize=256;smoothing=1e-9;probabilities=false;
+                                                classes:seq[int]= @[]):PersistentEstimatorFactory =
+  let ids=classes
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitIncrementalGaussianNB(x,y,batchSize,smoothing,classes=ids),probabilities)
+
+proc persistentIncrementalMultinomialNBEstimator*(batchSize=256;alpha=1.0;probabilities=false;
+                                                   classes:seq[int]= @[]):PersistentEstimatorFactory =
+  let ids=classes
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitIncrementalMultinomialNB(x,y,batchSize,alpha,classes=ids),probabilities)

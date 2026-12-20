@@ -5,7 +5,7 @@ import ./atomic_fs
 when defined(posix):
   from posix import fsync
 import ../classic/[persist_codec,public_model_codecs,linear,kmeans,knn,naivebayes,
-                   multinomial_nb,tree,pca,svm,boosting,calibration,binary_calibration,pipeline,clustering,anomaly,feature_selection,projections,nystrom,online_learning,regularized_regression]
+                   multinomial_nb,tree,pca,svm,boosting,calibration,binary_calibration,pipeline,clustering,anomaly,feature_selection,projections,nystrom,online_learning,regularized_regression,incremental_statistics]
 import ../data/transform
 
 export ClassicFormatError, ClassicModelLimits, classicLimits, ClassicModelVersion
@@ -42,6 +42,9 @@ template modelTag(T:typedesc):ClassicModelTag =
   elif T is OnlineLinear: cmOnlineLinear
   elif T is MiniBatchKMeans: cmMiniBatchKMeans
   elif T is RegularizedRegression: cmRegularizedRegression
+  elif T is IncrementalStandardizer: cmIncrementalStandardizer
+  elif T is IncrementalGaussianNB: cmIncrementalGaussianNB
+  elif T is IncrementalMultinomialNB: cmIncrementalMultinomialNB
   else: {.error:"unsupported classic model type".}
 
 proc encodeClassicModel*[T](m:T;limits=classicLimits()):string =
