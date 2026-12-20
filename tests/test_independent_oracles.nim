@@ -429,13 +429,70 @@ proc regularizedCase(c:JsonNode) =
     let rec=decodeClassicModel(encodeClassicModel(selector),FeatureSelector)
     check(rec.selectedFeatures==selector.selectedFeatures,"selector round trip")
 
+
+proc incrementalCase(c:JsonNode) =
+  let x=tensor(c["x"]); let q=tensor(c["q"]); let batch=c["batch"].getInt
+  let n=x.shape[0]; let d=x.shape[1]
+  if c["kind"].getStr=="standard":
+    var m=newIncrementalStandardizer(d)
+    var merged=newIncrementalStandardizer(d)
+    for start in countup(0,n-1,batch):
+      let chunk=x.slice(0,start,min(n,start+batch))
+      m.partialFitStandardizer(chunk)
+      m=decodeClassicModel(encodeClassicModel(m),IncrementalStandardizer)
+      merged.mergeStandardizers(fitIncrementalStandardizer(chunk))
+    for model in [m,merged]:
+      check(model.incrementalSampleCount==n,"sample count")
+      for j in 0..<d:
+        near(model.incrementalMean[j],c["mean"][j].getFloat,1e-7,1e-15)
+        near(model.incrementalVariance[j],c["var"][j].getFloat,1e-7,1e-10)
+      compare(model.incrementalStandardize(q),c["pred"])
+  else:
+    let y=tensor(c["y"]); let ids=ints(c["classes"]); let smooth=c["smoothing"].getFloat
+    if c["kind"].getStr=="gaussian":
+      var m=newIncrementalGaussianNB(d,ids,smooth)
+      var merged=newIncrementalGaussianNB(d,ids,smooth)
+      for start in countup(0,n-1,batch):
+        let stop=min(n,start+batch)
+        let xx=x.slice(0,start,stop); let yy=y.slice(0,start,stop)
+        m.partialFitGaussianNB(xx,yy)
+        m=decodeClassicModel(encodeClassicModel(m),IncrementalGaussianNB)
+        merged.mergeGaussianNB(fitIncrementalGaussianNB(xx,yy,smoothing=smooth,classes=ids))
+      for model in [m,merged]:
+        check(model.incrementalCounts==ints(c["counts"]),"Gaussian counts")
+        let mu=model.incrementalGaussianMeans; let v=model.incrementalGaussianVariances
+        for i in 0..<ids.len:
+          for j in 0..<d:
+            near(mu.basePtr[i*d+j],c["means"][i][j].getFloat,1e-7,1e-15)
+            near(v.basePtr[i*d+j],c["var"][i][j].getFloat,1e-7,1e-10)
+        compare(model.predictIncrementalGaussianProba(q),c["prob"])
+        compare(model.predictIncrementalGaussianNB(q),c["pred"])
+    else:
+      var m=newIncrementalMultinomialNB(d,ids,smooth)
+      var merged=newIncrementalMultinomialNB(d,ids,smooth)
+      for start in countup(0,n-1,batch):
+        let stop=min(n,start+batch)
+        let xx=x.slice(0,start,stop); let yy=y.slice(0,start,stop)
+        m.partialFitMultinomialNB(xx,yy)
+        m=decodeClassicModel(encodeClassicModel(m),IncrementalMultinomialNB)
+        merged.mergeMultinomialNB(fitIncrementalMultinomialNB(toCSR(xx),yy,alpha=smooth,classes=ids))
+      for model in [m,merged]:
+        check(model.incrementalCounts==ints(c["counts"]),"Multinomial counts")
+        let sums=model.incrementalFeatureCounts
+        for i in 0..<ids.len:
+          for j in 0..<d: near(sums.basePtr[i*d+j],c["sums"][i][j].getFloat,1e-10,1e-10)
+        compare(model.predictIncrementalMultinomialProba(q),c["prob"])
+        compare(model.predictIncrementalMultinomialProba(toCSR(q)),c["prob"])
+        compare(model.predictIncrementalMultinomialNB(q),c["pred"])
+        compare(model.predictIncrementalMultinomialNB(toCSR(q)),c["pred"])
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -453,6 +510,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "scalable_projections": scalableCase(c)
         of "online_learning": onlineCase(c)
         of "regularized_regression": regularizedCase(c)
+        of "incremental_statistics": incrementalCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)

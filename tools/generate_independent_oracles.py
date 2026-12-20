@@ -526,3 +526,43 @@ out("regularized_regression.json",[
     regularized_case("no_intercept",rx,ry,rq,.2,.8,False),
     regularized_case("zero_support",rx,ry,rq,20,1),
     regularized_case("large_offset",offsetx,offsety,offsetq,.2,.8)])
+
+# Incremental sufficient statistics: independent FP64 batch reductions and
+# log-domain posterior; sklearn's observed-class multinomial model.
+irng=np.random.default_rng(SEED+23)
+def incremental_standard(name,x,q,batch):
+    x,q=f32(x),f32(q)
+    mean=x.mean(axis=0); var=x.var(axis=0)
+    scale=np.where(np.sqrt(var)<1e-7,1.,np.sqrt(var))
+    return dict(name=name,kind="standard",x=x,q=q,batch=batch,mean=mean,var=var,
+                pred=(q-mean)/scale)
+def incremental_bayes(name,x,y,q,classes,batch,kind,smoothing):
+    x,q=f32(x),f32(q); y=np.asarray(y,dtype=int); classes=np.array(classes)
+    counts=np.array([(y==i).sum() for i in classes])
+    observed=counts>0
+    scores=np.full((len(q),len(classes)),-np.inf)
+    sums=np.array([x[y==i].sum(axis=0) for i in classes])
+    means=np.array([x[y==i].mean(axis=0) if n else np.zeros(x.shape[1]) for i,n in zip(classes,counts)])
+    var=np.array([x[y==i].var(axis=0) if n else np.zeros(x.shape[1]) for i,n in zip(classes,counts)])
+    if kind=="gaussian":
+        v=var[observed]+smoothing
+        scores[:,observed]=np.log(counts[observed]/len(x))-.5*np.sum(np.log(2*np.pi*v)+(q[:,None,:]-means[observed])**2/v,axis=2)
+        prob=np.exp(scores-logsumexp(scores,axis=1,keepdims=True))
+    else:
+        fit=MultinomialNB(alpha=smoothing).fit(x,y)
+        prob=np.zeros_like(scores); prob[:,observed]=fit.predict_proba(q)
+    return dict(name=name,kind=kind,x=x,q=q,y=y,classes=classes,batch=batch,
+                smoothing=smoothing,counts=counts,means=means,var=var,sums=sums,
+                prob=prob,pred=classes[np.argmax(prob,axis=1)])
+ix=irng.normal(size=(27,4)); iq=irng.normal(size=(9,4)); ix[:,-1]=2; iq[:,-1]=2
+iy=np.array([-7,3,18])[np.arange(len(ix))%3]
+mx=irng.integers(0,8,(23,5)).astype(float)/4; mx[::3,:]=0; mx[:,2]=0
+mq=irng.integers(0,5,(8,5)).astype(float)/4; mq[0,:]=0
+my=np.array([-9,4])[np.arange(len(mx))%2]
+out("incremental_statistics.json",[
+    incremental_standard("uneven_constant",ix,iq,5),
+    incremental_standard("large_offset_singletons",1e8+24*ix,1e8+24*iq,1),
+    incremental_bayes("gaussian_uneven_absent",ix,iy,iq,[-7,3,18,91],5,"gaussian",.2),
+    incremental_bayes("gaussian_offset_singleton",1e8+24*ix,np.where(np.arange(len(ix))==0,-7,3),1e8+24*iq,[-7,3,18],1,"gaussian",2.),
+    incremental_bayes("multinomial_fractional_empty",mx,my,mq,[-9,4,22],5,"multinomial",.4),
+    incremental_bayes("multinomial_balanced",mx[:22],my[:22],mq,[-9,4],1,"multinomial",2.)])
