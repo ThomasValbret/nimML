@@ -489,3 +489,40 @@ out("online_learning.json",[
     online_case("multiclass_absent_vocabulary",ox,np.where(oc==43,7,oc),oq,11,4,.3,0,0,[-11,7,43]),
     minibatch_case("cluster_uneven_empty",ox,[[0,0,0,0],[1,1,1,1],[100,100,100,100]],oq,7,3),
     minibatch_case("cluster_large_offset",1e8+24*ox,1e8+24*ox[:4],1e8+24*oq,5,2)])
+
+# Penalized linear regression: compare with sklearn's independently fitted
+# ElasticNet/Lasso and NumPy's direct ridge solve. Float32 inputs are frozen.
+from sklearn.linear_model import ElasticNet, Lasso
+rrng=np.random.default_rng(SEED+22)
+def regularized_case(name,x,y,q,alpha,ratio,intercept=True):
+    x,y,q=f32(x),f32(y),f32(q)
+    if ratio==0:
+        xm=x.mean(axis=0) if intercept else np.zeros(x.shape[1])
+        ym=y.mean() if intercept else 0.
+        xc=x-xm
+        w=np.linalg.solve(xc.T@xc+len(x)*alpha*np.eye(x.shape[1]),xc.T@(y-ym))
+        b=ym-xm@w
+    else:
+        cls=Lasso(alpha=alpha,fit_intercept=intercept,max_iter=100000,tol=1e-13) if ratio==1 else ElasticNet(
+            alpha=alpha,l1_ratio=ratio,fit_intercept=intercept,max_iter=100000,tol=1e-13)
+        cls.fit(x,y)
+        w,b=cls.coef_,cls.intercept_
+    err=y-(x@w+b)
+    obj=(err@err)/(2*len(x))+alpha*ratio*np.abs(w).sum()+alpha*(1-ratio)*(w@w)/2
+    return dict(name=name,x=x,y=y,q=q,alpha=alpha,ratio=ratio,intercept=intercept,
+                weights=w,bias=b,pred=q@w+b,objective=obj,selected=np.flatnonzero(w!=0))
+rx=rrng.normal(size=(38,6)); rx[:,3]=.8*rx[:,0]+.2*rx[:,3]
+rx[:,5]=3; rq=rrng.normal(size=(9,6));rq[:,5]=3
+ry=rx@np.array([2,-1.3,0,.4,0,0])+2+rrng.normal(scale=.03,size=len(rx))
+wx=rrng.normal(size=(12,23));wq=rrng.normal(size=(7,23))
+wy=wx[:,0]*3-wx[:,3]*2+wx[:,8]+.2
+offsetx=1e8+24*rrng.normal(size=(31,3));offsetq=1e8+24*rrng.normal(size=(7,3))
+offsety=(f32(offsetx)-1e8)@np.array([.3,-1,0])+2
+out("regularized_regression.json",[
+    regularized_case("lasso_correlated_constant",rx,ry,rq,.12,1),
+    regularized_case("elastic_net_correlated",rx,ry,rq,.2,.4),
+    regularized_case("ridge_direct_solve",rx,ry,rq,.15,0),
+    regularized_case("wide_underdetermined",wx,wy,wq,.24,.65),
+    regularized_case("no_intercept",rx,ry,rq,.2,.8,False),
+    regularized_case("zero_support",rx,ry,rq,20,1),
+    regularized_case("large_offset",offsetx,offsety,offsetq,.2,.8)])

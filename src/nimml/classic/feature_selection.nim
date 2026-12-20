@@ -5,11 +5,11 @@ import std/[math,algorithm,tables]
 import ../core/[alloc,tensor]
 import ../data/class_labels
 import ../parallel/pool
-import ./[clustering,persist_codec]
+import ./[clustering,persist_codec,regularized_regression]
 
 type
   FeatureSelectionKind* = enum fsVariance,fsRegression,fsClassification,
-    fsMIClassification,fsMIRegression,fsMRMRClassification,fsMRMRRegression
+    fsMIClassification,fsMIRegression,fsMRMRClassification,fsMRMRRegression,fsElasticNetRegression
   MutualInformationTarget* = enum miClassification,miRegression
   MutualInformationBinning* = enum miQuantile,miUniform,miDiscrete
   FeatureSelector* = object
@@ -356,12 +356,43 @@ proc fitMrmrSelector*(x,y:Tensor;k:int;target=miClassification;bins=16;
           ps[f]+=mutualInfo(pc,pc,f*n,selected*n,n,pl[f],pl[selected],joint,ma,mb))
   result.indices.sort()
 
+proc fitElasticNetSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+                            minAbsCoefficient=0.0;maxSweeps=1000;tolerance=1e-7;
+                            maxWork=DefaultRegularizedWork;maxBytes=DefaultRegularizedBytes):FeatureSelector =
+  ## Embedded regression selection from fitted absolute coefficient sizes.
+  ## maxFeatures=0 keeps all nonzero coefficients; otherwise it is an upper
+  ## bound, not a request to pad with zero coefficients.
+  if not finiteNumber(l1Ratio) or l1Ratio<=0 or l1Ratio>1 or maxFeatures<0 or
+     not finiteNumber(minAbsCoefficient) or minAbsCoefficient<0:
+    raise newException(ValueError,"invalid Elastic Net selector parameters")
+  if x==nil or x.shape.len!=2 or maxFeatures>x.shape[1]:
+    raise newException(ValueError,"invalid Elastic Net selector width")
+  let m=fitElasticNet(x,y,alpha,l1Ratio,true,maxSweeps,tolerance,maxWork,maxBytes)
+  if not m.regularizedConverged: raise newException(ValueError,"Elastic Net selector did not converge")
+  var scores=m.regularizedCoefficients
+  for v in scores.mitems: v=abs(v)
+  var indices=m.regularizedSelectedFeatures(minAbsCoefficient)
+  if indices.len==0: raise newException(ValueError,"Elastic Net selected no features")
+  if maxFeatures>0 and indices.len>maxFeatures:
+    indices.sort(proc(a,b:int):int =
+      result=cmp(scores[b],scores[a])
+      if result==0: result=cmp(a,b))
+    indices.setLen(maxFeatures)
+    indices.sort()
+  FeatureSelector(kind:fsElasticNetRegression,width:scores.len,indices:indices,statistics:scores)
+
+proc fitLassoSelector*(x,y:Tensor;alpha=0.1;maxFeatures=0;minAbsCoefficient=0.0;
+                       maxSweeps=1000;tolerance=1e-7;maxWork=DefaultRegularizedWork;
+                       maxBytes=DefaultRegularizedBytes):FeatureSelector =
+  fitElasticNetSelector(x,y,alpha,1.0,maxFeatures,minAbsCoefficient,maxSweeps,tolerance,maxWork,maxBytes)
+
 proc validateSelector(m:FeatureSelector) =
   codecCheck(m.width>0 and m.statistics.len==m.width and m.indices.len>0 and
              m.indices.len<=m.width,"invalid selector size")
   var prev= -1
   for i in m.indices:
     codecCheck(i>prev and i<m.width,"invalid selector indices")
+    if m.kind==fsElasticNetRegression: codecCheck(m.statistics[i]>0,"zero coefficient selected")
     prev=i
   for s in m.statistics:
     codecCheck(finiteNumber(s) and s>=0 and (m.kind notin {fsRegression,fsClassification} or s<=1),"invalid selector statistic")

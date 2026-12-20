@@ -35,13 +35,14 @@ use a new version, not reinterpret v1 fields.
 | Agglomerative | Sample count, linkage and validated dendrogram (tag 21) |
 | IsolationForest | Validated flat isolation trees and harmonic correction parameters (tag 22) |
 | LocalOutlierFactor | Copied fit features, k, k-distances, local reachability densities, fit scores (tag 23) |
-| FeatureSelector | Original width, selection kind, selected IDs and per-column scores (tag 24); MI/mRMR kinds append to the enum; scores are relevance in nats |
+| FeatureSelector | Original width, selection kind, selected IDs and per-column scores (tag 24); MI/mRMR kinds append to the enum; scores are relevance in nats; Elastic Net kind stores absolute coefficient scores |
 | KernelPCA | Training features, centered kernel statistics, positive spectrum, normalized eigenvectors (tag 25) |
 | RandomProjection | Projection kind, FP64 weights (tag 26) |
 | RandomFourierFeatures | RBF gamma, FP64 frequencies and phases (tag 27) |
 | Nystrom | Kernel kind, gamma, landmarks, FP64 normalization basis and spectrum (tag 28) |
 | OnlineLinear | FP64 weights, class IDs, learning rate, L2, decay, updates and samples (tag 29; resumable) |
 | MiniBatchKMeans | FP64 centers, assignment counts, updates and samples (tag 30; resumable) |
+| RegularizedRegression | FP64 coefficients, feature/target anchors and offsets, penalty and convergence diagnostics (tag 31) |
 | KNN | Training feature and target tensors, k |
 | GaussianNB, MultinomialNB | Classes, means/variances or FP64 log probabilities, priors |
 | DecisionTree, RandomForest | Fitted feature width, tree kind, depth and split metadata, ordered nodes/trees |
@@ -197,8 +198,9 @@ count followed by elements. Counts are nonnegative. Ordered fields below:
 | 28 Nystrom | U32 kernel kind, G gamma, T32 landmarks, T64 basis, L(G) positive spectrum |
 | 29 OnlineLinear | T64 weights, L(I) sorted classes (empty for regression), G rate, G L2, G decay, I updates, I samples |
 | 30 MiniBatchKMeans | T64 centers, L(I) counts, I updates, I samples |
+| 31 RegularizedRegression | L(G) weights, L(G) anchors, L(G) offsets, G target anchor, G target offset, G alpha, G L1 ratio, G tolerance, B fit intercept, I sweeps, G objective, G absolute KKT, G relative KKT |
 
-Tags 25–30 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
+Tags 25–31 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
 
 Node = B leaf; when leaf, F value; otherwise I feature index, F threshold,
 then left and right node in preorder. Diagnostics = I count followed by

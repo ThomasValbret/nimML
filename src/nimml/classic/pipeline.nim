@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning,regularized_regression]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -29,6 +29,8 @@ type
     miBins*:int
     miBinning*:MutualInformationBinning
     miRedundancyWeight*:float64
+    selectionAlpha*,selectionL1Ratio*,selectionTolerance*,selectionMinAbs*:float64
+    selectionMaxSweeps*:int
     kernelKind*:KernelPcaKind
     projectionKind*:RandomProjectionKind
     projectionGamma*:float64
@@ -88,6 +90,16 @@ proc mrmrStep*(k:int;target=miClassification;bins=16;binning=miQuantile;redundan
   PreprocessSpec(kind:ppFeatureSelect,
     selectionKind:(if target==miClassification: fsMRMRClassification else: fsMRMRRegression),
     components:k,miBins:bins,miBinning:binning,miRedundancyWeight:redundancyWeight)
+
+proc elasticNetSelectorStep*(alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+                             minAbsCoefficient=0.0;maxSweeps=1000;tolerance=1e-7):PreprocessSpec =
+  PreprocessSpec(kind:ppFeatureSelect,selectionKind:fsElasticNetRegression,
+    components:maxFeatures,selectionAlpha:alpha,selectionL1Ratio:l1Ratio,
+    selectionTolerance:tolerance,selectionMinAbs:minAbsCoefficient,selectionMaxSweeps:maxSweeps)
+
+proc lassoSelectorStep*(alpha=0.1;maxFeatures=0;minAbsCoefficient=0.0;
+                        maxSweeps=1000;tolerance=1e-7):PreprocessSpec =
+  elasticNetSelectorStep(alpha,1.0,maxFeatures,minAbsCoefficient,maxSweeps,tolerance)
 
 proc kernelPcaStep*(k:int;kernel=kpRbf;gamma=1.0):PreprocessSpec =
   PreprocessSpec(kind:ppKernelPCA,components:k,kernelKind:kernel,projectionGamma:gamma)
@@ -156,6 +168,9 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
           of fsMRMRClassification,fsMRMRRegression:
             let task=if step.selectionKind==fsMRMRClassification: miClassification else: miRegression
             fitMrmrSelector(features,target,step.components,task,step.miBins,step.miBinning,step.miRedundancyWeight)
+          of fsElasticNetRegression:
+            fitElasticNetSelector(features,target,step.selectionAlpha,step.selectionL1Ratio,step.components,
+              step.selectionMinAbs,step.selectionMaxSweeps,step.selectionTolerance)
         FittedStep(kind:ppFeatureSelect,selector:selector)
       of ppKernelPCA: FittedStep(kind:ppKernelPCA,kernelPca:fitKernelPCA(features,step.components,step.kernelKind,step.projectionGamma))
       of ppRandomProjection: FittedStep(kind:ppRandomProjection,projection:fitRandomProjection(features,step.components,step.projectionKind,step.projectionSeed))
@@ -407,6 +422,7 @@ proc gradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
 # only tagged data, and the trusted decoder reconstructs the predictor.
 proc builtin[T](m:T;mode=false):FittedBuiltin =
   when T is OnlineLinear: result.width=m.onlineWidth
+  elif T is RegularizedRegression: result.width=m.regularizedWidth
   else: result.width=classicWidth(m)
   result.mode=mode
   when T is LinearRegression:
@@ -449,6 +465,10 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
     codecCheck(not mode or m.onlineClassOrder.len>=2,"online probabilities require classification")
     result.predictor=proc(x:Tensor):Tensor =
       if mode: onlineProbabilities(m,x) else: onlinePredict(m,x)
+  elif T is RegularizedRegression:
+    result.kind=cmRegularizedRegression
+    codecCheck(m.regularizedConverged,"nonconverged regularized pipeline")
+    result.predictor=proc(x:Tensor):Tensor=regularizedPredict(m,x)
   else:
     {.error:"unsupported persistent pipeline model".}
   result.encoder=proc(w:var ClassicWriter) = w.encodeClassicPayload(m)
@@ -585,6 +605,7 @@ proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   of cmBoostRegressor: builtin(r.decodeClassicPayload(GradientBoostRegressor))
   of cmBoostClassifier: builtin(r.decodeClassicPayload(GradientBoostClassifier))
   of cmOnlineLinear: builtin(r.decodeClassicPayload(OnlineLinear),mode)
+  of cmRegularizedRegression: builtin(r.decodeClassicPayload(RegularizedRegression))
   else: raise newException(ClassicFormatError,"unsupported pipeline estimator kind")
 
 proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):FittedPipeline =
@@ -638,3 +659,23 @@ proc persistentOnlineClassifierEstimator*(classes:openArray[int];batchSize=64;ep
   let ids= @classes
   result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
     builtin(fitOnlineClassifier(x,y,ids,batchSize,epochs,learningRate,l2,decay),probabilities)
+
+
+proc elasticNetEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;maxSweeps=1000;
+                          tolerance=1e-7):EstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitElasticNet(x,y,alpha,l1Ratio,fitIntercept,maxSweeps,tolerance)
+    if not model.regularizedConverged: raise newException(ValueError,"Elastic Net estimator did not converge")
+    result=proc(q:Tensor):Tensor=regularizedPredict(model,q)
+
+proc lassoEstimator*(alpha=0.1;fitIntercept=true;maxSweeps=1000;tolerance=1e-7):EstimatorFactory =
+  elasticNetEstimator(alpha,1.0,fitIntercept,maxSweeps,tolerance)
+
+proc persistentElasticNetEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+                                    maxSweeps=1000;tolerance=1e-7):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitElasticNet(x,y,alpha,l1Ratio,fitIntercept,maxSweeps,tolerance))
+
+proc persistentLassoEstimator*(alpha=0.1;fitIntercept=true;maxSweeps=1000;
+                                tolerance=1e-7):PersistentEstimatorFactory =
+  persistentElasticNetEstimator(alpha,1.0,fitIntercept,maxSweeps,tolerance)
