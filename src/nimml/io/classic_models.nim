@@ -5,7 +5,7 @@ import ./atomic_fs
 when defined(posix):
   from posix import fsync
 import ../classic/[persist_codec,public_model_codecs,linear,kmeans,knn,naivebayes,
-                   multinomial_nb,tree,pca,svm,boosting,calibration,binary_calibration,pipeline,clustering,anomaly,feature_selection]
+                   multinomial_nb,tree,pca,svm,boosting,calibration,binary_calibration,pipeline,clustering,anomaly,feature_selection,projections]
 import ../data/transform
 
 export ClassicFormatError, ClassicModelLimits, classicLimits, ClassicModelVersion
@@ -35,6 +35,9 @@ template modelTag(T:typedesc):ClassicModelTag =
   elif T is IsolationForest: cmIsolationForest
   elif T is LocalOutlierFactor: cmLOF
   elif T is FeatureSelector: cmFeatureSelector
+  elif T is KernelPCA: cmKernelPCA
+  elif T is RandomProjection: cmRandomProjection
+  elif T is RandomFourierFeatures: cmRandomFourierFeatures
   else: {.error:"unsupported classic model type".}
 
 proc encodeClassicModel*[T](m:T;limits=classicLimits()):string =
