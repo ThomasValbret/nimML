@@ -1,0 +1,248 @@
+## External numerical/statistical oracles, frozen independently of NimML.
+## Run from the repository root; the test has no Python dependency.
+import std/[json,os,math]
+import nimml
+
+const fixtureDir = "tests/fixtures/independent_oracles"
+var assertions=0
+var location=""
+proc check(ok:bool;message:string) =
+  inc assertions
+  doAssert ok, location & ": " & message
+proc near(actual,expected:float64;atol=2e-6;rtol=2e-6) =
+  check(classify(actual) notin {fcNan,fcInf,fcNegInf} and
+        abs(actual-expected)<=atol+rtol*abs(expected), $actual & " != " & $expected)
+proc floats(j:JsonNode):seq[float64] =
+  for v in j: result.add(v.getFloat)
+proc ints(j:JsonNode):seq[int] =
+  for v in j: result.add(v.getInt)
+proc tensor(j:JsonNode):Tensor =
+  check(j.kind==JArray and j.len>0,"invalid fixture array")
+  let width=if j[0].kind==JArray: j[0].len else: 1
+  result=empty([j.len,width])
+  for i in 0..<j.len:
+    let v=j[i]
+    if v.kind==JArray:
+      check(v.len==width,"ragged fixture matrix")
+      for k in 0..<width: result.basePtr[i*width+k]=Scalar(v[k].getFloat)
+    else: result.basePtr[i]=Scalar(v.getFloat)
+proc compare(a:Tensor;j:JsonNode;atol=2e-6;rtol=2e-6) =
+  let b=tensor(j); let x=a.contiguous
+  check(x.shape==b.shape,"shape " & $x.shape & " != " & $b.shape)
+  for i in 0..<x.numel: near(float64(x.basePtr[i]),float64(b.basePtr[i]),atol,rtol)
+proc scores(s:ClassScores;j:JsonNode) =
+  near(s.precision,j[0].getFloat); near(s.recall,j[1].getFloat); near(s.f1,j[2].getFloat)
+proc ranking(s:RankingScores;j:JsonNode) =
+  check(s.rocDefined==(j[0].kind!=JNull),"ROC defined flag")
+  check(s.apDefined==(j[1].kind!=JNull),"AP defined flag")
+  if s.rocDefined: near(s.rocAuc,j[0].getFloat,1e-10,1e-10)
+  if s.apDefined: near(s.averagePrecision,j[1].getFloat,1e-10,1e-10)
+
+proc evalCase(c:JsonNode) =
+  let y=tensor(c["y"])
+  if c["kind"].getStr=="calibration":
+    let x=tensor(c["x"]); let q=tensor(c["q"])
+    let m=fitPlattScaling(x,y,l2=c["l2"].getFloat)
+    check(m.converged,"Platt convergence")
+    near(m.finalObjective,c["objective"].getFloat,1e-9,1e-9)
+    compare(applyPlattScaling(m,q),c["platt"],atol=3e-6)
+    let iso=fitIsotonicCalibration(x,y)
+    compare(applyIsotonicCalibration(iso,q),c["isotonic"])
+    compare(applyPlattScaling(decodeClassicModel(encodeClassicModel(m),PlattCalibration),q),c["platt"],atol=3e-6)
+    compare(applyIsotonicCalibration(decodeClassicModel(encodeClassicModel(iso),IsotonicCalibration),q),c["isotonic"])
+    return
+  let order=ints(c["order"]); let p=tensor(c["p"]); let l=tensor(c["logits"])
+  let pred=tensor(c["pred"]); let e=c["expected"]
+  let r=classificationReport(pred,y,order)
+  for i in 0..<order.len:
+    scores(r.classes[i].scores,e["rates"][i])
+    var support,predicted:int64
+    for k in 0..<order.len:
+      let count=e["confusion"][i][k].getInt.int64
+      check(r.confusion.basePtr[i*order.len+k]==count,"confusion entry")
+      support+=count; predicted+=e["confusion"][k][i].getInt.int64
+    check(r.classes[i].support==support and r.classes[i].predicted==predicted,"support/predicted")
+    check(r.classes[i].scores.precisionDefined==(predicted>0),"precision flag")
+    check(r.classes[i].scores.recallDefined==(support>0),"recall flag")
+    check(r.classes[i].scores.f1Defined==(support+predicted>0),"F1 flag")
+  scores(r.macroAverage,e["averages"]["macro"])
+  scores(r.microAverage,e["averages"]["micro"])
+  scores(r.weightedAverage,e["averages"]["weighted"])
+  near(r.balancedAccuracy,e["balanced"].getFloat)
+  near(r.accuracy,e["accuracy"].getFloat)
+  let pr=multiclassProbabilityReport(p,y,order)
+  near(pr.logLoss,e["log_loss"].getFloat)
+  near(pr.brierScore,e["brier"].getFloat)
+  near(pr.accuracy,e["accuracy"].getFloat)
+  near(multiclassLogitNll(l,y,order),e["logit_nll"].getFloat,1e-7,1e-10)
+  for k in 1..order.len: near(topKAccuracy(l,y,order,k),e["topk"][k-1].getFloat)
+  let re=multiclassReliability(p,y,order,bins=7)
+  near(re.ece,e["ece"].getFloat); near(re.mce,e["mce"].getFloat)
+  for i,b in re.bins:
+    check(b.count==e["bins"][i][0].getInt,"bin count")
+    near(b.meanConfidence,e["bins"][i][1].getFloat); near(b.accuracy,e["bins"][i][2].getFloat)
+  let rk=multiclassRanking(l,y,order)
+  let noMicro=multiclassRanking(l,y,order,includeMicro=false,maxRankingEntries=y.numel)
+  for i in 0..<order.len:
+    ranking(rk.classes[i].scores,e["ranking"][i]); ranking(noMicro.classes[i].scores,e["ranking"][i])
+  ranking(rk.macroAverage.scores,e["macro"])
+  ranking(rk.weightedAverage.scores,e["weighted"])
+  ranking(rk.microAverage,e["micro"])
+  check(not noMicro.microAverage.rocDefined and not noMicro.microAverage.apDefined,"optional micro")
+  # Metamorphic: reverse column order together with class IDs. Metrics
+  # invariant unless the label prediction itself uses a tied argmax.
+  var reversed=newSeq[int](order.len)
+  let reversedL=empty(l.shape)
+  for j in 0..<order.len:
+    reversed[j]=order[order.high-j]
+    for i in 0..<y.numel: reversedL.basePtr[i*order.len+j]=l.basePtr[i*order.len+order.high-j]
+  near(multiclassLogitNll(reversedL,y,reversed),e["logit_nll"].getFloat,1e-7,1e-10)
+  ranking(multiclassRanking(reversedL,y,reversed).microAverage,e["micro"])
+
+proc numericCase(c:JsonNode) =
+  let x=tensor(c["x"]); let q=tensor(c["q"])
+  if c["kind"].getStr=="regression":
+    let y=tensor(c["y"]); let alpha=Scalar(c["alpha"].getFloat)
+    for solver in [lrAuto,lrSVD]:
+      let m=fitLinearRegression(x,y,ridge=alpha,solver=solver)
+      compare(m.w,c["w"],atol=2e-4,rtol=2e-4)
+      compare(predictLinearRegression(m,q),c["pred"],atol=6e-4,rtol=2e-4)
+      compare(predictLinearRegression(decodeClassicModel(encodeClassicModel(m),LinearRegression),q),c["pred"],atol=6e-4,rtol=2e-4)
+  else:
+    let k=c["k"].getInt
+    for solver in [pcaAuto,pcaSVD,pcaCovariance]:
+      let m=fitPCA(x,k,solver)
+      near(m.totalVar,c["total"].getFloat,1e-5,3e-5)
+      for j in 0..<k: near(m.explained[j],c["ratios"][j].getFloat,2e-5,2e-5)
+      let reconstructed=pcaInverse(m,pcaTransform(m,q))
+      let expected=tensor(c["reconstruction"])
+      check(reconstructed.shape==expected.shape,"PCA reconstruction shape")
+      # Compare reconstruction (not eigenvector signs). Large offsets use
+      # the local F32 ULP; small coordinates retain strict absolute error.
+      for i in 0..<expected.numel:
+        let refv=float64(expected.basePtr[i])
+        near(reconstructed.basePtr[i],refv,atol=4e-4,rtol=1.3e-7)
+
+proc estimatorCase(c:JsonNode) =
+  let x=tensor(c["x"])
+  case c["kind"].getStr
+  of "nb":
+    let y=tensor(c["y"]); let q=tensor(c["q"])
+    let m=fitMultinomialNB(toCSR(x),y,alpha=0.75)
+    check(classes(m)==ints(c["order"]),"NB class order")
+    compare(predictMultinomialProba(m,toCSR(q)),c["prob"])
+    compare(predictMultinomialNB(m,q),c["pred"],0,0)
+    compare(predictMultinomialProba(decodeClassicModel(encodeClassicModel(m),MultinomialNB),toCSR(q)),c["prob"])
+  of "gaussian","iris":
+    let y=tensor(c["y"]); let q=tensor(c["q"])
+    let m=fitGaussianNB(x,y)
+    let p=predictGaussianNB(m,q)
+    compare(p,c["pred"],0,0)
+    if c["kind"].getStr=="iris":
+      near(labelAccuracy(p,tensor(c["actual"])),c["accuracy"].getFloat,1e-7,1e-7)
+  of "knn":
+    let y=tensor(c["y"]); let q=tensor(c["q"])
+    let model=fitKNN(x,y,3)
+    compare(knnPredict(model,q),c["pred"],0,0)
+    let query=empty([q.shape[0]*400,q.shape[1]])
+    for i in 0..<query.numel: query.basePtr[i]=q.basePtr[i mod q.numel]
+    let p=knnPredict(model,query)
+    for i in 0..<p.numel: near(p.basePtr[i],c["pred"][i mod q.shape[0]].getFloat,0,0)
+    compare(knnPredict(fitKNN(x,tensor(c["target"]),3),q,false),c["regression"])
+  of "kmeans":
+    let expected=ints(c["labels"])
+    # KMeans is nonconvex and seed conventions differ; compare invariant
+    # co-membership and the best inertia over a fixed restart budget.
+    var best=Inf
+    var bestLabels:seq[int]
+    for seed in 1'u64..8'u64:
+      let m=fitKMeans(x,3,iters=100,rng=newRng(seed))
+      let p=predictKMeans(m,x)
+      # Recompute actual inertia independently of the reported model field.
+      var inertia=0.0
+      for i,v in p:
+        for j in 0..<x.shape[1]:
+          let d=float64(x.basePtr[i*x.shape[1]+j])-float64(m.centers.basePtr[v*x.shape[1]+j])
+          inertia+=d*d
+      if inertia<best: best=inertia; bestLabels=p
+    near(best,c["inertia"].getFloat,1e-4,1e-5)
+    for i in 0..<expected.len:
+      for j in 0..<expected.len:
+        check((bestLabels[i]==bestLabels[j])==(expected[i]==expected[j]),"cluster co-membership")
+  of "temporal":
+    let y=tensor(c["y"]); let alphas=floats(c["alphas"])
+    let folds=timeSeriesFoldIndices(x.shape[0],4,testSize=9,gap=3,maxTrainSize=24)
+    for i,f in folds:
+      check(f.train==ints(c["folds"][i]["train"]) and f.test==ints(c["folds"][i]["test"]),"temporal indices")
+    let builder:PipelineBuilder=proc(v:seq[float64]):PipelineSpec =
+      pipeline([standardizeStep()],linearEstimator(ridge=Scalar(v[0])))
+    let candidates=gridPipelineCandidates([ParameterAxis(name:"ridge",values:alphas)],builder)
+    let score:ScoreFn=proc(p,y:Tensor):float64=meanSquaredError(p,y)
+    let r=gridSearchPipelines(candidates,x,y,folds,score)
+    check(r.bestIndex==c["best"].getInt,"best grid index")
+    for j,candidate in candidates:
+      let oof=outOfFoldPredict(candidate.spec,x,y,folds)
+      check(oof.rows==ints(c["rows"]),"OOF rows")
+      compare(oof.predictions,c["predictions"][j],atol=1e-4,rtol=2e-5)
+      for i,v in r.trials[j].evaluation.foldScores: near(v,c["scores"][j][i].getFloat,1e-5,1e-4)
+  else: check(false,"unknown estimator case")
+proc shaped(j:JsonNode):Tensor =
+  let shape=ints(j["shape"]); let vals=j["values"]
+  result=empty(shape)
+  check(result.numel==vals.len,"flat array length")
+  for i in 0..<result.numel: result.basePtr[i]=Scalar(vals[i].getFloat)
+proc compareShaped(a:Tensor;j:JsonNode;atol=2e-5;rtol=3e-5) =
+  let b=shaped(j); let x=a.contiguous
+  check(x.shape==b.shape,"shaped result dimensions")
+  for i in 0..<x.numel: near(x.basePtr[i],b.basePtr[i],atol,rtol)
+proc layerCheck(l:Layer;c:JsonNode;tol=2e-5) =
+  for i,key in ["w","b"]: l.params[i].copyInto(shaped(c[key]))
+  let x=shaped(c["x"]); let gy=shaped(c["gy"])
+  let y=forward(l,x)
+  compareShaped(y,c["y"],atol=tol)
+  zeroLayerGrads(l)
+  let gx=backward(l,gy)
+  compareShaped(gx,c["gx"],atol=tol)
+  compareShaped(l.grads[0],c["gw"],atol=tol)
+  compareShaped(l.grads[1],c["gb"],atol=tol)
+proc neuralCase(c:JsonNode) =
+  let w=ints(c["w"]["shape"])
+  if c["kind"].getStr=="dense":
+    let act=case c["activation"].getStr
+      of "none": daNone
+      of "relu": daRelu
+      of "sigmoid": daSigmoid
+      of "tanh": daTanh
+      else: raise newException(ValueError,"unknown activation")
+    let fused=denseFused(w[0],w[1],act)
+    layerCheck(fused,c)
+    if act==daNone: layerCheck(dense(w[0],w[1]),c)
+  else:
+    let s=ints(c["stride"]); let p=ints(c["padding"])
+    for kernel in [ckAuto,ckDirect,ckIm2col,ckFused]:
+      layerCheck(conv2d(w[1],w[0],w[2],w[3],s[0],s[1],p[0],p[1],kernel=kernel),c)
+    if w[2]==3 and w[3]==3 and s== @[1,1]:
+      for kernel in [ckWinograd23,ckWinograd43]:
+        layerCheck(conv2d(w[1],w[0],3,3,1,1,p[0],p[1],kernel=kernel),c,tol=3e-4)
+
+let category=if paramCount()==0: "all" else: paramStr(1)
+check(category in ["all","evaluation","numerics","estimators","neural"],"unknown campaign category")
+for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
+  let (threads,backend)=ctxSpec
+  let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
+  withContext(ctx):
+    for name in ["evaluation","numerics","estimators","neural"]:
+      if category!="all" and category!=name: continue
+      let fixture=parseFile(fixtureDir/name & ".json")
+      check(fixture["schema"].getInt==1,"unsupported fixture schema")
+      for c in fixture["cases"]:
+        location=name & "/" & c["name"].getStr & "/" & $threads & "/" & $backend
+        case name
+        of "evaluation": evalCase(c)
+        of "numerics": numericCase(c)
+        of "estimators": estimatorCase(c)
+        of "neural": neuralCase(c)
+        else: discard
+        echo "PASS ",location
+  shutdown(ctx)
+echo "Independent oracle checks: ",assertions
