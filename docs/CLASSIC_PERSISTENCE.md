@@ -31,6 +31,8 @@ use a new version, not reinterpret v1 fields.
 |---|---|
 | LinearRegression, LogisticRegression | Weights, bias where separate, R² / loss history |
 | KMeans | Centers, k, inertia, iterations |
+| DBSCAN | Radius, density threshold, fit labels, core indices and copied core features (tag 20) |
+| Agglomerative | Sample count, linkage and validated dendrogram (tag 21) |
 | KNN | Training feature and target tensors, k |
 | GaussianNB, MultinomialNB | Classes, means/variances or FP64 log probabilities, priors |
 | DecisionTree, RandomForest | Fitted feature width, tree kind, depth and split metadata, ordered nodes/trees |

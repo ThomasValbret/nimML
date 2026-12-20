@@ -1,0 +1,105 @@
+# Independent machine-learning oracle campaign
+
+The original QA-only branch was prepared against NimML PR #100, head
+`1e272c6fd50a59dc55212be8c39e1dab89e0b96d`. It changes no production code,
+no existing test, and no existing GitHub Actions workflow. The extra campaign
+can run separately from the PR under review, including on an Omnitest host.
+Lot 16 integrates that branch and adds exact clustering reference cases.
+
+## Corpus and oracle conventions
+
+The five small JSON datasets in `tests/fixtures/independent_oracles/` are
+self-contained. All feature inputs are rounded to the binary32 values NimML
+actually receives. References are calculated in binary64, then checked against
+NimML with explicit absolute/relative tolerances. An input fingerprint manifest
+is checked before each run. Expected results are never recalculated by NimML.
+
+| File | Cases | Independent references |
+|---|---:|---|
+| evaluation.json | 7 | sklearn confusion, precision/recall/F1 and ROC/AP; NumPy stable top-k, Brier and reliability; SciPy log-sum-exp and BFGS penalized Platt; sklearn isotonic |
+| numerics.json | 8 | NumPy lstsq with appended unpenalized intercept, ridge via augmented least squares, sklearn full-SVD PCA projection and explained variance |
+| estimators.json | 6 | sklearn multinomial/Gaussian NB, KNN regression/classification, KMeans (co-membership and inertia), TimeSeriesSplit + StandardScaler/Ridge, Iris |
+| neural.json | 6 | NumPy dense forward/chain-rule gradients for identity/ReLU/sigmoid/tanh; direct NCHW cross-correlation with analytical input/weight/bias gradients, rectangular stride/padding and 3x3 kernels |
+| clustering.json | 3 | sklearn DBSCAN, silhouette, Davies–Bouldin, adjusted Rand, normalized mutual information; SciPy single/complete/average/Ward linkage and cuts |
+| **Total** | **30** | |
+
+The regression and PCA cases include rank deficiency, underdetermination,
+strong regularization, noise, anisotropy, and large offsets. Evaluation includes
+explicit unsorted class IDs, missing classes, ties, extreme logits, constant and
+reversed calibration scores. The temporal case uses a 3-row gap and 24-row
+rolling train window with a distribution shift; expected OOF predictions and
+fold scores come from an independent sklearn pipeline. The KNN query is repeated
+400 times to exercise larger parallel work without bloating the fixtures.
+
+- Missing ranking metrics are represented as JSON null, and flags are tested.
+  Tie rules are explicit; no direct sklearn top-k call with a different tie rule.
+- The multiclass Brier score sums squared error across the classes, matching
+  NimML's public convention. The logit NLL reference uses SciPy logsumexp.
+- PCA eigenvector signs are arbitrary: compare reconstruction and spectrum,
+  not individual signs. Large offset reconstruction is checked at local F32
+  representability; regression uses the minimum-norm *augmented* intercept
+  contract rather than a differently centered pseudoinverse.
+- KMeans is nonconvex; compare best co-membership/inertia over eight fixed
+  NimML restarts against sklearn on clearly separated clusters. This is not
+  a claim of identical initialization or universal clustering quality.
+- Dense and CNN gradients use independently generated upstream cotangents
+  and analytical formulas, not self-comparison or finite differences of NimML.
+  Convolutions compare auto, direct, im2col, fused and applicable Winograd modes.
+- Artifact round trips are checked against the same external predictions.
+- Iris: sklearn's bundled Fisher Iris dataset; 120 train rows and 30 held-out
+  rows (every fifth row), fixed split, class IDs remapped.
+- Diabetes: sklearn's bundled Efron et al. (2004), *Least Angle Regression*
+  benchmark, a bounded 160/24 train/query subset, with standardization fit on
+  the 160 training rows only (load_diabetes(scaled=False)), used only to compare numerical
+  ridge predictions, not for clinical use or a model-quality claim.
+  Source: <https://www4.stat.ncsu.edu/~boos/var.select/diabetes.html>.
+  No identifying data or private data; the generator reads the local public
+  benchmark copies shipped with sklearn rather than downloading a dataset.
+
+The corpus is finite and primarily small; it is not a general accuracy
+guarantee, a real-time throughput benchmark, or full property-based fuzzing.
+Running a four-thread context does not guarantee every small kernel fans out.
+There are no new CUDA, distributed, LLM or architecture-specific comparisons.
+
+## Run without Python
+
+From repository root, with Nim 2.4.0, GCC, bash, and GNU sha256sum:
+
+```bash
+bash tools/run_independent_oracles.sh release all
+bash tools/run_independent_oracles.sh bounds all
+bash tools/run_independent_oracles.sh sanitize all
+```
+
+The runner uses the repository's existing supported sanitizer flags (including
+its existing Nim-specific UBSan null exclusion and leak-detection setting).
+Override the compiler via `NIM=/path/to/nim`; `NIMML_QA_PARALLEL_BUILD`
+defaults to 4. Each profile has a separate build directory. Select
+`evaluation`, `numerics`, `estimators` `neural` or `clustering` in place of `all`
+to run only that category. Each successful case prints its name, thread
+budget and backend. Any assertion or compilation failure exits nonzero.
+
+Each profile checks the 30 cases in three contexts: scalar 1 thread,
+scalar 4 threads, automatic ISA 4 threads. The source does not infer a
+particular ISA merely from the automatic backend. A successful local x86
+run does not imply a native ARM64 qualification; rerun the same corpus
+on ARM64 through Omnitest to establish that.
+
+## Regeneration (optional)
+
+Only fixture regeneration requires Python and scientific packages; running the
+campaign does not. Dependency versions and seed are recorded in each JSON.
+Use the same versions and a single BLAS thread for reproducible generation.
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_independent_oracles.py
+sha256sum -c tests/fixtures/independent_oracles/SHA256SUMS
+```
+
+Treat a changed checksum as an explicit review event. Do not silently update
+expected values to accommodate NimML. For intentional new cases or a reviewed
+oracle/version change, regenerate, inspect and commit the fixture manifest
+and new provenance together. Exact regenerated bytes are verified locally
+with the recorded dependencies; different CPU, library versions or BLAS
+implementations may differ. The frozen fixtures, not a local regeneration,
+are the test inputs.

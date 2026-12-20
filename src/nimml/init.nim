@@ -11,8 +11,8 @@ import nimml/nn/layers/[lora, rope, qlora]
 import nimml/nn/architectures/cnn
 import nimml/nn/architectures/ssm
 import nimml/nn/architectures/vae
-import nimml/train/[metrics, loss, configure, callbacks, fit, lm_eval, lm_fit, classic_metrics, multiclass_metrics]
-import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca, multinomial_nb, svm, boosting, calibration, binary_calibration, pipeline, model_selection]
+import nimml/train/[metrics, loss, configure, callbacks, fit, lm_eval, lm_fit, classic_metrics, multiclass_metrics, clustering_metrics]
+import nimml/classic/[linear, kmeans, knn, naivebayes, tree, pca, multinomial_nb, svm, boosting, calibration, binary_calibration, pipeline, model_selection, clustering]
 import nimml/parallel/pool
 import nimml/runtime/[execution_context, cpu_profile]
 import nimml/nlp/[tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokenizer]
@@ -22,7 +22,7 @@ export alloc, dtype, tensor, autograd, broadcast, token_ids, simd, elementwise, 
        gemm, linalg, functional, nn_layers, losses, sparse,
        optimizer, schedulers, rng, dataset, dataloader, transform, validation,
        model, transformer_ops, attention, transformer, transformer_models, rnn, mlp, moe, lora,
-       rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit, classic_metrics, multiclass_metrics,
-       linear, kmeans, knn, naivebayes, tree, pca, multinomial_nb, svm, boosting, calibration, binary_calibration, pipeline, model_selection, pool, execution_context, cpu_profile,
+       rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, lm_eval, lm_fit, classic_metrics, multiclass_metrics, clustering_metrics,
+       linear, kmeans, knn, naivebayes, tree, pca, multinomial_nb, svm, boosting, calibration, binary_calibration, pipeline, model_selection, clustering, pool, execution_context, cpu_profile,
        tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokenizer, quantization,
        dispatch, os, safetensors, checkpoint, hf_map, gpt2, llama, compact_inference, onnx, classic_models
