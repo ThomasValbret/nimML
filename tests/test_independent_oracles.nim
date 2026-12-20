@@ -285,13 +285,47 @@ proc anomalySelectionCase(c:JsonNode) =
     check(clf.selectedFeatures==ints(c["class_indices"]),"classification feature ranking")
     check(decodeClassicModel(encodeClassicModel(reg),FeatureSelector).selectedFeatures==reg.selectedFeatures,"selector persistence")
 
+proc gramEntry(a,b:Tensor;i,j:int):float64 =
+  let k=a.shape[1]
+  for f in 0..<k: result+=float64(a.basePtr[i*k+f])*float64(b.basePtr[j*k+f])
+
+proc projectionCase(c:JsonNode) =
+  let x=tensor(c["x"]); let k=c["k"].getInt; let gamma=c["gamma"].getFloat
+  if c["kind"].getStr=="kernel":
+    let q=tensor(c["q"])
+    let kind=if c["kernel"].getStr=="linear": kpLinear else: kpRbf
+    let m=fitKernelPCA(x,k,kind,gamma)
+    for i,e in m.kernelPcaEigenvalues: near(e,c["spectrum"][i].getFloat,1e-13,1e-7)
+    let a=m.kernelPcaTransform(x); let b=m.kernelPcaTransform(q)
+    let n=x.shape[0]; let count=n+q.shape[0]
+    for i in 0..<count:
+      for j in 0..<count:
+        let u=if i<n: a else: b
+        let v=if j<n: a else: b
+        near(gramEntry(u,v,(if i<n:i else:i-n),(if j<n:j else:j-n)),
+             c["gram"][i][j].getFloat,1e-7*max(1e-12,m.kernelPcaEigenvalues[0]),2e-6)
+    let restored=decodeClassicModel(encodeClassicModel(m),KernelPCA).kernelPcaTransform(q)
+    for i in 0..<b.numel: near(restored.basePtr[i],b.basePtr[i],0,0)
+  else:
+    let tol=c["tolerance"].getFloat; let scale=c["scale"].getFloat
+    for name in ["reference_rbf_max","reference_gauss_max","reference_sparse_max"]:
+      check(c[name].getFloat<=tol,"reference feature map quality")
+    let f=newRandomFourierFeatures(x.shape[1],k,gamma,33).randomFourierTransform(x)
+    let g=newRandomProjection(x.shape[1],k,rpGaussian,33).randomProjectionTransform(x)
+    let a=newRandomProjection(x.shape[1],k,rpAchlioptas,33).randomProjectionTransform(x)
+    for i in 0..<x.shape[0]:
+      for j in 0..<x.shape[0]:
+        near(gramEntry(f,f,i,j),c["rbf"][i][j].getFloat,tol,0)
+        near(gramEntry(g,g,i,j),c["gram"][i][j].getFloat,tol*scale,0)
+        near(gramEntry(a,a,i,j),c["gram"][i][j].getFloat,tol*scale,0)
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -304,6 +338,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "neural": neuralCase(c)
         of "clustering": clusteringCase(c)
         of "anomaly_selection": anomalySelectionCase(c)
+        of "projections": projectionCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)

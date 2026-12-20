@@ -6,10 +6,11 @@ no existing test, and no existing GitHub Actions workflow. The extra campaign
 can run separately from the PR under review, including on an Omnitest host.
 Lot 16 integrates that branch and adds exact clustering reference cases.
 Lot 17 adds anomaly detection and feature-selection cases.
+Lot 18 adds exact and randomized projection references.
 
 ## Corpus and oracle conventions
 
-The six small JSON datasets in `tests/fixtures/independent_oracles/` are
+The seven small JSON datasets in `tests/fixtures/independent_oracles/` are
 self-contained. All feature inputs are rounded to the binary32 values NimML
 actually receives. References are calculated in binary64, then checked against
 NimML with explicit absolute/relative tolerances. An input fingerprint manifest
@@ -23,7 +24,8 @@ is checked before each run. Expected results are never recalculated by NimML.
 | neural.json | 6 | NumPy dense forward/chain-rule gradients for identity/ReLU/sigmoid/tanh; direct NCHW cross-correlation with analytical input/weight/bias gradients, rectangular stride/padding and 3x3 kernels |
 | clustering.json | 3 | sklearn DBSCAN, silhouette, Davies–Bouldin, adjusted Rand, normalized mutual information; SciPy single/complete/average/Ward linkage and cuts |
 | anomaly_selection.json | 4 | sklearn LOF train/novelty, Isolation Forest ranking on synthetic anomalies (different RNG), NumPy variance, sklearn regression/ANOVA effect sizes |
-| **Total** | **34** | |
+| projections.json | 4 | sklearn KernelPCA centered train/query Gram and spectrum, analytical RBF and linear Gram with sklearn randomized feature-map quality references |
+| **Total** | **38** | |
 
 The regression and PCA cases include rank deficiency, underdetermination,
 strong regularization, noise, anisotropy, and large offsets. Evaluation includes
@@ -47,6 +49,9 @@ fold scores come from an independent sklearn pipeline. The KNN query is repeated
 - Dense and CNN gradients use independently generated upstream cotangents
   and analytical formulas, not self-comparison or finite differences of NimML.
   Convolutions compare auto, direct, im2col, fused and applicable Winograd modes.
+- Kernel PCA compares spectra and train/query Gram, including tiny gamma and
+  large linear offsets; random projections and Fourier features compare bounded
+  Gram approximation error, not identical draws across RNG implementations.
 - Artifact round trips are checked against the same external predictions.
 - Iris: sklearn's bundled Fisher Iris dataset; 120 train rows and 30 held-out
   rows (every fifth row), fixed split, class IDs remapped.
@@ -77,7 +82,7 @@ The runner uses the repository's existing supported sanitizer flags (including
 its existing Nim-specific UBSan null exclusion and leak-detection setting).
 Override the compiler via `NIM=/path/to/nim`; `NIMML_QA_PARALLEL_BUILD`
 defaults to 4. Each profile has a separate build directory. Select
-`evaluation`, `numerics`, `estimators` `neural` `clustering` or `anomaly_selection` in place of `all`
+`evaluation`, `numerics`, `estimators` `neural` `clustering` `anomaly_selection` or `projections` in place of `all`
 to run only that category. Each successful case prints its name, thread
 budget and backend. Any assertion or compilation failure exits nonzero.
 

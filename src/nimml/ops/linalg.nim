@@ -133,8 +133,8 @@ proc cholesky*(A: Tensor): Tensor =
         t -= dotRangePS(offsetPtr(pl, i * n), offsetPtr(pl, j * n), j)
       pl[i * n + j] = t * invLjj
 
-proc eigh*(A: Tensor, eigvals: var Tensor, eigvecs: var Tensor,
-           maxSweeps = 60, tol = 1e-7) =
+proc eighImpl[T:float32|float64](A: TensorOf[T], eigvals, eigvecs: var TensorOf[T],
+           maxSweeps:int, tol:float64) =
   ## Symmetric cyclic Jacobi in FP64 with a relative off-diagonal tolerance.
   if A == nil or A.shape.len != 2 or A.shape[0] != A.shape[1] or
      maxSweeps < 1 or classify(tol) in {fcNan,fcInf,fcNegInf} or tol<=0:
@@ -194,13 +194,30 @@ proc eigh*(A: Tensor, eigvals: var Tensor, eigvecs: var Tensor,
           let a=pv[i*n+p]; let b=pv[i*n+q]
           pv[i*n+p]=c*a-s*b; pv[i*n+q]=s*a+c*b
   if not converged: raise newException(ValueError,"eigh: Jacobi did not converge")
-  eigvals=empty([n]); eigvecs=empty([n,n])
+  eigvals=emptyOf[T]([n])
   for i in 0..<n:
     let value=pb[i*n+i]*scale
-    if abs(value)>3.4028234663852886e38:
-      raise newException(ValueError,"eigh: eigenvalue outside Float32")
-    eigvals.basePtr[i]=float32(value)
-  for i in 0..<n*n: eigvecs.basePtr[i]=float32(pv[i])
+    when T is float32:
+      if abs(value)>3.4028234663852886e38:
+        raise newException(ValueError,"eigh: eigenvalue outside Float32")
+    else:
+      if classify(value) in {fcNan,fcInf,fcNegInf}:
+        raise newException(ValueError,"eigh: eigenvalue outside Float64")
+    eigvals.basePtr[i]=T(value)
+  when T is float64:
+    eigvecs=V
+  else:
+    eigvecs=emptyOf[T]([n,n])
+    for i in 0..<n*n: eigvecs.basePtr[i]=T(pv[i])
+
+proc eigh*(A: Tensor, eigvals, eigvecs: var Tensor,
+           maxSweeps=60,tol=1e-7) =
+  eighImpl(A,eigvals,eigvecs,maxSweeps,tol)
+
+proc eigh64*(A: TensorOf[float64], eigvals,eigvecs: var TensorOf[float64],
+             maxSweeps=80,tol=1e-12) =
+  ## Same relative Jacobi solver without narrowing eigenvalues or vectors.
+  eighImpl(A,eigvals,eigvecs,maxSweeps,tol)
 
 import ./decompositions
 export decompositions

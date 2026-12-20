@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 profile="${1:-release}"
 category="${2:-all}"
 case "$category" in
-  all|evaluation|numerics|estimators|neural|clustering|anomaly_selection) ;;
+  all|evaluation|numerics|estimators|neural|clustering|anomaly_selection|projections) ;;
   *) echo "Invalid category: $category" >&2; exit 2 ;;
 esac
 flags=(--hints:off --path:src --threads:on --mm:atomicArc --passL:-lm)

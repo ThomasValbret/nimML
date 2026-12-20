@@ -331,3 +331,39 @@ out("anomaly_selection.json",[
     anomaly_case("two_densities_novelty",multi,multiq,np.r_[np.zeros(20),np.ones(4)],7),
     selection_case("multiclass_effect_sizes",sx,y,labs),
     selection_case("integer_features",sx2,y2,labs2)])
+
+# Kernel PCA signs and rotations are not unique; compare the projected Gram
+# matrix with sklearn and the sorted nondegenerate spectrum in FP64.
+from sklearn.decomposition import KernelPCA
+from sklearn.metrics.pairwise import rbf_kernel
+from sklearn.kernel_approximation import RBFSampler
+from sklearn.random_projection import GaussianRandomProjection, SparseRandomProjection
+def kernel_case(name,x,q,k,kernel,gamma):
+    x,q=f32(x),f32(q)
+    # Anchor the linear kernel at the first training point for equivalent,
+    # numerically stable centering with large real-world feature offsets.
+    a,b=(x-x[0],q-x[0]) if kernel=="linear" else (x,q)
+    m=KernelPCA(n_components=k,kernel=kernel,gamma=gamma,eigen_solver="dense").fit(a)
+    z=np.vstack([m.transform(a),m.transform(b)])
+    return dict(name=name,kind="kernel",x=x,q=q,k=k,kernel=kernel,gamma=gamma,
+                spectrum=m.eigenvalues_,gram=z@z.T)
+def approx_case(name,x,gamma):
+    x=f32(x); k=8192
+    exact=rbf_kernel(x,gamma=gamma)
+    z=RBFSampler(gamma=gamma,n_components=k,random_state=33).fit_transform(x)
+    g=GaussianRandomProjection(n_components=k,random_state=33).fit_transform(x)
+    s=SparseRandomProjection(n_components=k,density=1/3,random_state=33).fit_transform(x)
+    gram=x@x.T
+    scale=max(1,float(np.max(np.abs(gram))))
+    return dict(name=name,kind="approx",x=x,k=k,gamma=gamma,rbf=exact,gram=gram,
+                reference_rbf_max=float(np.max(np.abs(z@z.T-exact))),
+                reference_gauss_max=float(np.max(np.abs(g@g.T-gram)))/scale,
+                reference_sparse_max=float(np.max(np.abs(s@s.T-gram)))/scale,
+                tolerance=.065,scale=scale)
+px=rng.normal(size=(14,3))
+pq=rng.normal(size=(5,3))
+out("projections.json",[
+    kernel_case("rbf_nonlinear",px,pq,3,"rbf",.7),
+    kernel_case("linear_offset",1e8+24*px,1e8+24*pq,2,"linear",1),
+    kernel_case("rbf_small_gamma",px,pq,2,"rbf",1e-8),
+    approx_case("random_gram_quality",rng.normal(size=(6,4)),.4)])

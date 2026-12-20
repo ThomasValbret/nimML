@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -17,13 +17,17 @@ type
     predictor:PredictFn
     encoder:BuiltinEncoder
   PersistentEstimatorFactory* = proc(x,y:Tensor;rng:Rng):FittedBuiltin {.closure.}
-  PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA,ppFeatureSelect
+  PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA,ppFeatureSelect,ppKernelPCA,ppRandomProjection,ppRandomFourierFeatures
   PreprocessSpec* = object
     kind*:PreprocessKind
     components*:int
     pcaSolver*:PcaSolver
     selectionKind*:FeatureSelectionKind
     varianceThreshold*:float64
+    kernelKind*:KernelPcaKind
+    projectionKind*:RandomProjectionKind
+    projectionGamma*:float64
+    projectionSeed*:uint64
   PipelineSpec* = object
     steps*:seq[PreprocessSpec]
     estimator*:EstimatorFactory
@@ -34,6 +38,9 @@ type
     of ppMinMax: minmax:MinMaxParams
     of ppPCA: pca:PCA
     of ppFeatureSelect: selector:FeatureSelector
+    of ppKernelPCA: kernelPca:KernelPCA
+    of ppRandomProjection: projection:RandomProjection
+    of ppRandomFourierFeatures: fourier:RandomFourierFeatures
   FittedPipeline* = ref object
     inputWidth:int
     transformedWidth:int
@@ -61,6 +68,13 @@ proc classificationSelectorStep*(k:int):PreprocessSpec =
   if k<1: raise newException(ValueError,"selector k must be positive")
   PreprocessSpec(kind:ppFeatureSelect,selectionKind:fsClassification,components:k)
 
+proc kernelPcaStep*(k:int;kernel=kpRbf;gamma=1.0):PreprocessSpec =
+  PreprocessSpec(kind:ppKernelPCA,components:k,kernelKind:kernel,projectionGamma:gamma)
+proc randomProjectionStep*(k:int;kind=rpGaussian;seed=0'u64):PreprocessSpec =
+  PreprocessSpec(kind:ppRandomProjection,components:k,projectionKind:kind,projectionSeed:seed)
+proc randomFourierStep*(k:int;gamma=1.0;seed=0'u64):PreprocessSpec =
+  PreprocessSpec(kind:ppRandomFourierFeatures,components:k,projectionGamma:gamma,projectionSeed:seed)
+
 proc pipeline*(steps:openArray[PreprocessSpec]; estimator:EstimatorFactory):PipelineSpec =
   if estimator==nil: raise newException(ValueError,"pipeline requires an estimator factory")
   PipelineSpec(steps: @steps,estimator:estimator)
@@ -87,6 +101,9 @@ proc apply(s:FittedStep;x:Tensor):Tensor =
   of ppMinMax: applyMinMax(x,s.minmax)
   of ppPCA: pcaTransform(s.pca,x)
   of ppFeatureSelect: selectFeatures(s.selector,x)
+  of ppKernelPCA: kernelPcaTransform(s.kernelPca,x)
+  of ppRandomProjection: randomProjectionTransform(s.projection,x)
+  of ppRandomFourierFeatures: randomFourierTransform(s.fourier,x)
 
 proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline =
   if (spec.estimator==nil)==(spec.persistent==nil):
@@ -104,6 +121,9 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
           of fsRegression: fitRegressionSelector(features,target,step.components)
           of fsClassification: fitClassificationSelector(features,target,step.components)
         FittedStep(kind:ppFeatureSelect,selector:selector)
+      of ppKernelPCA: FittedStep(kind:ppKernelPCA,kernelPca:fitKernelPCA(features,step.components,step.kernelKind,step.projectionGamma))
+      of ppRandomProjection: FittedStep(kind:ppRandomProjection,projection:fitRandomProjection(features,step.components,step.projectionKind,step.projectionSeed))
+      of ppRandomFourierFeatures: FittedStep(kind:ppRandomFourierFeatures,fourier:fitRandomFourierFeatures(features,step.components,step.projectionGamma,step.projectionSeed))
     features=fitted.apply(features)
     result.steps.add(fitted)
   result.transformedWidth=features.shape[1]
@@ -462,6 +482,15 @@ proc stepWidth(s:FittedStep;width:int):int =
   of ppFeatureSelect:
     codecCheck(s.selector.selectorWidth==width,"selector pipeline width mismatch")
     s.selector.selectedFeatures.len
+  of ppKernelPCA:
+    codecCheck(s.kernelPca.kernelPcaWidth==width,"Kernel PCA pipeline width mismatch")
+    s.kernelPca.kernelPcaComponents
+  of ppRandomProjection:
+    codecCheck(s.projection.projectionWidth==width,"random projection pipeline width mismatch")
+    s.projection.projectionComponents
+  of ppRandomFourierFeatures:
+    codecCheck(s.fourier.fourierWidth==width,"Fourier pipeline width mismatch")
+    s.fourier.fourierComponents
 
 proc classicWidth*(p:FittedPipeline):int =
   codecCheck(p.isPersistable and p.inputWidth>0 and p.transformedWidth>0,
@@ -483,6 +512,12 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
       w.writeTag(cmPCA); w.encodeClassicPayload(s.pca)
     of ppFeatureSelect:
       w.writeTag(cmFeatureSelector); w.encodeClassicPayload(s.selector)
+    of ppKernelPCA:
+      w.writeTag(cmKernelPCA); w.encodeClassicPayload(s.kernelPca)
+    of ppRandomProjection:
+      w.writeTag(cmRandomProjection); w.encodeClassicPayload(s.projection)
+    of ppRandomFourierFeatures:
+      w.writeTag(cmRandomFourierFeatures); w.encodeClassicPayload(s.fourier)
   w.writeTag(p.builtin.kind); w.putBool(p.builtin.mode)
   p.builtin.encoder(w)
 
@@ -515,6 +550,9 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):Fitte
       of cmMinMax: FittedStep(kind:ppMinMax,minmax:r.decodeClassicPayload(MinMaxParams))
       of cmPCA: FittedStep(kind:ppPCA,pca:r.decodeClassicPayload(PCA))
       of cmFeatureSelector: FittedStep(kind:ppFeatureSelect,selector:r.decodeClassicPayload(FeatureSelector))
+      of cmKernelPCA: FittedStep(kind:ppKernelPCA,kernelPca:r.decodeClassicPayload(KernelPCA))
+      of cmRandomProjection: FittedStep(kind:ppRandomProjection,projection:r.decodeClassicPayload(RandomProjection))
+      of cmRandomFourierFeatures: FittedStep(kind:ppRandomFourierFeatures,fourier:r.decodeClassicPayload(RandomFourierFeatures))
       else: raise newException(ClassicFormatError,"unsupported pipeline transform")
     width=stepWidth(step,width)
     result.steps.add(step)

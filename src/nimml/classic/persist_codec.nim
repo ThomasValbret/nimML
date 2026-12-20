@@ -22,7 +22,7 @@ type
     cmLinear=1, cmLogistic=2, cmKMeans=3, cmKNN=4, cmGaussianNB=5,
     cmMultinomialNB=6, cmTree=7, cmForest=8, cmPCA=9, cmStandardize=10,
     cmMinMax=11, cmLinearSVM=12, cmKernelSVM=13, cmBoostRegressor=14,
-    cmBoostClassifier=15, cmTemperature=16, cmPipeline=17, cmPlatt=18, cmIsotonic=19, cmDBSCAN=20, cmAgglomerative=21, cmIsolationForest=22, cmLOF=23, cmFeatureSelector=24
+    cmBoostClassifier=15, cmTemperature=16, cmPipeline=17, cmPlatt=18, cmIsotonic=19, cmDBSCAN=20, cmAgglomerative=21, cmIsolationForest=22, cmLOF=23, cmFeatureSelector=24, cmKernelPCA=25, cmRandomProjection=26, cmRandomFourierFeatures=27
   ClassicWriter* = object
     data:string
     limits:ClassicModelLimits
