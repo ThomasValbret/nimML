@@ -4,6 +4,8 @@ import std/[math,algorithm,sets]
 import ../core/[alloc,tensor]
 import ../data/class_labels
 import ../parallel/pool
+import ../ops/sparse
+import ./linear_weights
 import ./persist_codec
 
 const
@@ -90,11 +92,10 @@ proc logits(x:TensorOf[float64];p:seq[float64];k:int):TensorOf[float64] =
         s[i*k+g]=v)
   for i in 0..<result.numel: require(finiteNumber(s[i]),"nonfinite regularized logistic score")
 
-proc evaluate(a:TensorOf[float64];labels:seq[int];p:seq[float64];k:int;l2:float64;
-              fitIntercept,gradient:bool):tuple[value:float64,grad:seq[float64]] =
-  let n=a.shape[0]; let d=a.shape[1]; let nf=float64(n)
-  let logits=logits(a,p,k); let s=logits.basePtr
-  let residual=emptyOf[float64]([n,k]); let r=residual.basePtr
+proc lossResidual(scores:TensorOf[float64];labels:seq[int];mass:seq[float64];k:int):
+    tuple[value:float64,residual:TensorOf[float64]] =
+  let n=scores.shape[0]; let nf=float64(n); let s=scores.basePtr
+  result.residual=emptyOf[float64]([n,k]); let r=result.residual.basePtr
   var losses=newSeq[float64](n)
   let l=cast[ptr UncheckedArray[float64]](addr losses[0])
   let y=cast[ptr UncheckedArray[int]](unsafeAddr labels[0])
@@ -114,7 +115,16 @@ proc evaluate(a:TensorOf[float64];labels:seq[int];p:seq[float64];k:int;l2:float6
           total+=r[i*k+g]
         l[i]=(peak-s[i*k+y[i]])+ln(total)
         for g in 0..<k: r[i*k+g]=r[i*k+g]/total-(if y[i]==g: 1.0 else: 0.0))
-  for v in losses: result.value+=v/nf
+  for i,v in losses: result.value+=(if mass.len==0: v/nf else: v*mass[i])
+
+proc evaluate(a:TensorOf[float64];labels:seq[int];p:seq[float64];k:int;l2:float64;
+              fitIntercept,gradient:bool;mass:seq[float64]):tuple[value:float64,grad:seq[float64]] =
+  let n=a.shape[0]; let d=a.shape[1]; let nf=float64(n)
+  let loss=lossResidual(logits(a,p,k),labels,mass,k)
+  let residual=loss.residual; let r=residual.basePtr
+  result.value=loss.value
+  let mw=if mass.len==0: nil else: cast[ptr UncheckedArray[float64]](unsafeAddr mass[0])
+  template weighted(v:float64;i:int):float64 = (if mw==nil: v/nf else: v*mw[i])
   for i,v in p:
     if i mod (d+1)!=d and l2>0: result.value+=0.5*l2*v*v
   require(finiteNumber(result.value) and result.value>=0,"nonfinite regularized logistic objective")
@@ -128,9 +138,9 @@ proc evaluate(a:TensorOf[float64];labels:seq[int];p:seq[float64];k:int;l2:float6
         var v=0.0
         if col==d:
           if fitIntercept:
-            for i in 0..<n: v+=r[i*k+h]/nf
+            for i in 0..<n: v+=weighted(r[i*k+h],i)
         else:
-          for i in 0..<n: v+=x[i*d+col]*r[i*k+h]/nf
+          for i in 0..<n: v+=weighted(x[i*d+col]*r[i*k+h],i)
           v+=l2*w[j]
         g[j]=v)
     for v in result.grad: require(finiteNumber(v),"nonfinite regularized logistic gradient")
@@ -159,71 +169,30 @@ proc centered(x:Tensor;anchors,offsets:seq[float64]):TensorOf[float64] =
     for i in lo..<hi:
       for j in 0..<d: q[i*d+j]=float64(p[i*d+j])-pa[j]-po[j])
 
-proc fitRegularizedLogistic*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
-                              maxIterations=2000;tolerance=1e-7;maxWork=DefaultLogisticWork;
-                              maxBytes=DefaultLogisticBytes):RegularizedLogistic =
-  checkParams(alpha,l1Ratio,tolerance,maxIterations)
-  require(x!=nil and x.shape.len==2 and x.shape[0]>0 and x.shape[1]>0 and
-    y!=nil and y.shape.len in [1,2] and y.shape[0]==x.shape[0] and
-    (y.shape.len==1 or y.shape[1]==1),"invalid regularized logistic data")
-  let n=x.shape[0]; let d=x.shape[1]; let nf=float64(n); let df=float64(d); let nd=nf*df
-  checkBudget(5*nd+20*nf,12*nd+32*nf,maxWork,maxBytes)
-  let yy=y.contiguous; var ids=initHashSet[int]()
-  var labels=newSeq[int](n)
-  for i in 0..<n:
-    labels[i]=checkedClassId(float64(yy.basePtr[i]))
-    if labels[i] notin ids:
-      require(ids.len<MaxLogisticClasses,"too many logistic classes")
-      ids.incl(labels[i])
-  for id in ids: result.classList.add(id)
-  result.classList.sort()
-  let c=result.classList.len; validSize(d,c); checkIds(result.classList,2)
-  let k=heads(c); let kf=float64(k); let pcount=k*(d+1); let pf=float64(pcount)
-  var used=5*nd+24*nf
-  let evalWork=8*nd*kf+20*nf*kf+20*pf
-  let memory=12*nd+32*nf*kf+32*nf+128*pf+32*df
-  checkBudget(used+evalWork,memory,maxWork,maxBytes)
-  var counts=newSeq[int](c)
-  for i in 0..<n:
-    labels[i]=result.classList.lowerBound(labels[i])
-    inc counts[labels[i]]
-  result.alpha=alpha; result.ratio=l1Ratio; result.tolerance=tolerance; result.fitIntercept=fitIntercept
-  result.anchors=newSeq[float64](d); result.offsets=newSeq[float64](d)
-  if fitIntercept:
-    let t=x.contiguous; let p=t.basePtr
-    for j in 0..<d:
-      result.anchors[j]=float64(p[j])
-      for i in 0..<n: result.offsets[j]+=(float64(p[i*d+j])-result.anchors[j])/nf
-  let a=centered(x,result.anchors,result.offsets)
-  result.parameters=newSeq[float64](pcount)
-  if fitIntercept:
-    if k==1: result.parameters[d]=ln(float64(counts[1])/float64(counts[0]))
-    else:
-      var center=0.0
-      for g in 0..<k: center+=ln(float64(counts[g])/nf)/kf
-      for g in 0..<k: result.parameters[g*(d+1)+d]=ln(float64(counts[g])/nf)-center
-  let l1=alpha*l1Ratio; let l2=alpha*(1-l1Ratio)
+proc optimize(m:var RegularizedLogistic;trace,setupWork,evalWork,memory:float64;
+              maxIterations,maxWork,maxBytes:int;
+              evaluate:proc(p:seq[float64];grad:bool):tuple[value:float64,grad:seq[float64]]) =
+  let d=m.regularizedLogisticWidth; let k=heads(m.classList.len); let pcount=m.parameters.len
+  let l1=m.alpha*m.ratio; let l2=m.alpha*(1-m.ratio); let fitIntercept=m.fitIntercept
+  var used=setupWork
   template eval(vec:seq[float64];grad:bool):untyped =
     block:
       checkBudget(used+evalWork,memory,maxWork,maxBytes)
       used+=evalWork
-      evaluate(a,labels,vec,k,l2,fitIntercept,grad)
-  var current=eval(result.parameters,true)
-  var objective=current.value+penalty(result.parameters,d,l1)
-  var old=result.parameters
+      evaluate(vec,grad)
+  var current=eval(m.parameters,true)
+  var objective=current.value+penalty(m.parameters,d,l1)
+  var old=m.parameters
   var momentum=1.0
-  # Trace Lipschitz upper bound for initial step; backtracking grows it when safe.
-  var trace=if fitIntercept: 1.0 else: 0.0
-  for i in 0..<a.numel: trace+=a.basePtr[i]*a.basePtr[i]/nf
   var step=1/max(1e-300,(if k==1: 0.25 else: 0.5)*trace+l2)
   for it in 0..<maxIterations:
-    result.iterations=it+1
-    result.kkt=violation(result.parameters,current.grad,d,l1)
-    result.objective=objective
-    if result.regularizedLogisticConverged: return
+    m.iterations=it+1
+    m.kkt=violation(m.parameters,current.grad,d,l1)
+    m.objective=objective
+    if m.regularizedLogisticConverged: return
     var nextMomentum=(1+sqrt(1+4*momentum*momentum))/2
-    var v=result.parameters
-    for j in 0..<pcount: v[j]+=(momentum-1)/nextMomentum*(result.parameters[j]-old[j])
+    var v=m.parameters
+    for j in 0..<pcount: v[j]+=(momentum-1)/nextMomentum*(m.parameters[j]-old[j])
     var center=if momentum==1: current else: eval(v,true)
     step=min(step*1.25,1e100)
     var candidate=newSeq[float64](pcount)
@@ -247,26 +216,209 @@ proc fitRegularizedLogistic*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
           if newObj<=objective+1e-15*max(1.0,objective):
             accepted=true; break
           # Monotone restart from last accepted iterate.
-          v=result.parameters; center=current; nextMomentum=1
+          v=m.parameters; center=current; nextMomentum=1
       step*=0.5
       require(step>0,"regularized logistic step underflow")
     require(accepted,"regularized logistic line search exhausted")
-    old=result.parameters; result.parameters=candidate; momentum=nextMomentum
-    current=eval(result.parameters,true); objective=current.value+penalty(result.parameters,d,l1)
-  result.objective=objective
-  result.kkt=violation(result.parameters,current.grad,d,l1)
+    old=m.parameters; m.parameters=candidate; momentum=nextMomentum
+    current=eval(m.parameters,true); objective=current.value+penalty(m.parameters,d,l1)
+  m.objective=objective
+  m.kkt=violation(m.parameters,current.grad,d,l1)
+
+proc fitDenseLogistic(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+                              maxIterations=2000;tolerance=1e-7;maxWork=DefaultLogisticWork;
+                              maxBytes=DefaultLogisticBytes):RegularizedLogistic =
+  checkParams(alpha,l1Ratio,tolerance,maxIterations)
+  require(x!=nil and x.shape.len==2 and x.shape[0]>0 and x.shape[1]>0 and
+    y!=nil and y.shape.len in [1,2] and y.shape[0]==x.shape[0] and
+    (y.shape.len==1 or y.shape[1]==1),"invalid regularized logistic data")
+  let n=x.shape[0]; let d=x.shape[1]; let nf=float64(n); let df=float64(d); let nd=nf*df
+  checkBudget(5*nd+20*nf,12*nd+(if sampleWeight==nil: 32.0 else: 44.0)*nf,maxWork,maxBytes)
+  let mass=if sampleWeight==nil: @[] else: sampleMass(sampleWeight,n)
+  let yy=y.contiguous; var ids=initHashSet[int]()
+  var labels=newSeq[int](n)
+  for i in 0..<n:
+    labels[i]=checkedClassId(float64(yy.basePtr[i]))
+    if labels[i] notin ids:
+      require(ids.len<MaxLogisticClasses,"too many logistic classes")
+      ids.incl(labels[i])
+  for id in ids: result.classList.add(id)
+  result.classList.sort()
+  let c=result.classList.len; validSize(d,c); checkIds(result.classList,2)
+  let k=heads(c); let kf=float64(k); let pcount=k*(d+1); let pf=float64(pcount)
+  var used=5*nd+24*nf
+  let evalWork=8*nd*kf+20*nf*kf+20*pf
+  let memory=12*nd+32*nf*kf+(if sampleWeight==nil: 32.0 else: 44.0)*nf+128*pf+32*df
+  checkBudget(used+evalWork,memory,maxWork,maxBytes)
+  var counts=newSeq[int](c); var classMass=newSeq[float64](c)
+  for i in 0..<n:
+    labels[i]=result.classList.lowerBound(labels[i])
+    inc counts[labels[i]]
+    if mass.len>0: classMass[labels[i]]+=mass[i]
+  if mass.len>0:
+    for v in classMass: require(v>0,"class has zero sample mass")
+  result.alpha=alpha; result.ratio=l1Ratio; result.tolerance=tolerance; result.fitIntercept=fitIntercept
+  result.anchors=newSeq[float64](d); result.offsets=newSeq[float64](d)
+  if fitIntercept:
+    let t=x.contiguous; let p=t.basePtr
+    for j in 0..<d:
+      var first=0
+      if mass.len>0:
+        while mass[first]==0: inc first
+      result.anchors[j]=float64(p[first*d+j])
+      for i in 0..<n:
+        let v=float64(p[i*d+j])-result.anchors[j]
+        result.offsets[j]+=(if mass.len==0: v/nf else: mass[i]*v)
+  let a=centered(x,result.anchors,result.offsets)
+  result.parameters=newSeq[float64](pcount)
+  if fitIntercept:
+    if k==1: result.parameters[d]=ln(if mass.len==0: float64(counts[1])/float64(counts[0]) else: classMass[1]/classMass[0])
+    else:
+      var center=0.0
+      for g in 0..<k: center+=ln(if mass.len==0: float64(counts[g])/nf else: classMass[g])/kf
+      for g in 0..<k: result.parameters[g*(d+1)+d]=ln(if mass.len==0: float64(counts[g])/nf else: classMass[g])-center
+  let l2=alpha*(1-l1Ratio)
+  var trace=if fitIntercept: 1.0 else: 0.0
+  for i in 0..<a.numel:
+    trace+=(if mass.len==0: a.basePtr[i]*a.basePtr[i]/nf else: mass[i div d]*a.basePtr[i]*a.basePtr[i])
+  result.optimize(trace,used,evalWork,memory,maxIterations,maxWork,maxBytes,
+    proc(p:seq[float64];grad:bool):tuple[value:float64,grad:seq[float64]] =
+      evaluate(a,labels,p,k,l2,fitIntercept,grad,mass))
+
+proc sparseLogits(x:CsrMatrix;p,anchors,offsets:seq[float64];k:int;training:bool):TensorOf[float64] =
+  let n=x.rows; let d=x.cols
+  var active:seq[int]
+  if not training:
+    for j in 0..<d:
+      if anchors[j]!=0: active.add(j)
+  var bases=newSeq[float64](k)
+  for g in 0..<k:
+    bases[g]=p[g*(d+1)+d]
+    for j in 0..<d: bases[g]-=offsets[j]*p[g*(d+1)+j]
+  result=emptyOf[float64]([n,k]); let q=result.basePtr
+  parallelForWork(n,float64(k)*(float64(x.nnz)+float64(n)*(1+float64(active.len))),
+    proc(lo,hi:int) {.gcsafe.} =
+      for i in lo..<hi:
+        for g in 0..<k:
+          let off=g*(d+1)
+          var v=bases[g]; var a=0
+          for at in x.rowStart(i)..<x.rowEnd(i):
+            let j=x.columnAt(at)
+            while a<active.len and active[a]<j:
+              let col=active[a]; v-=anchors[col]*p[off+col]; inc a
+            if a<active.len and active[a]==j: inc a
+            v+=(float64(x.valueAt(at))-anchors[j])*p[off+j]
+          while a<active.len:
+            let col=active[a]; v-=anchors[col]*p[off+col]; inc a
+          q[i*k+g]=v)
+  for i in 0..<result.numel: require(finiteNumber(q[i]),"nonfinite sparse logistic score")
+
+proc evaluateSparse(x,columns:CsrMatrix;anchors,offsets,mass:seq[float64];labels:seq[int];
+                    p:seq[float64];k:int;l2:float64;fitIntercept,gradient:bool):
+    tuple[value:float64,grad:seq[float64]] =
+  let n=x.rows; let d=x.cols
+  let loss=lossResidual(sparseLogits(x,p,anchors,offsets,k,true),labels,mass,k)
+  let residual=loss.residual; let r=residual.basePtr
+  result.value=loss.value
+  for i,v in p:
+    if i mod (d+1)!=d and l2>0: result.value+=0.5*l2*v*v
+  require(finiteNumber(result.value) and result.value>=0,"nonfinite sparse logistic objective")
+  if gradient:
+    var sums=newSeq[float64](k)
+    for i in 0..<n:
+      for g in 0..<k:
+        r[i*k+g]*=mass[i]; sums[g]+=r[i*k+g]
+    result.grad=newSeq[float64](p.len)
+    let outp=cast[ptr UncheckedArray[float64]](addr result.grad[0])
+    parallelForWork(p.len,float64(k)*(float64(x.nnz)+float64(d+1)),proc(lo,hi:int) {.gcsafe.} =
+      for j in lo..<hi:
+        let col=j mod (d+1); let h=j div (d+1)
+        if col==d:
+          outp[j]=if fitIntercept: sums[h] else: 0.0
+        else:
+          var v= -offsets[col]*sums[h]
+          for at in columns.rowStart(col)..<columns.rowEnd(col):
+            let i=columns.columnAt(at)
+            v+=(float64(columns.valueAt(at))-anchors[col])*r[i*k+h]
+          outp[j]=v+l2*p[j])
+    for v in result.grad: require(finiteNumber(v),"nonfinite sparse logistic gradient")
+
+proc fitRegularizedLogistic*(x:CsrMatrix;y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+                              maxIterations=2000;tolerance=1e-7;maxWork=DefaultLogisticWork;
+                              maxBytes=DefaultLogisticBytes;sampleWeight:Tensor=nil):RegularizedLogistic =
+  checkParams(alpha,l1Ratio,tolerance,maxIterations)
+  require(x!=nil and x.rows>0 and x.cols>0 and y!=nil and y.shape.len in [1,2] and
+    y.shape[0]==x.rows and (y.shape.len==1 or y.shape[1]==1),"invalid sparse logistic data")
+  let n=x.rows; let d=x.cols; let nf=float64(n); let df=float64(d); let nz=float64(x.nnz)
+  require(n<=high(int) div 2,"sparse sample count exceeds limit")
+  require(d<MaxLogisticParameters,"regularized logistic parameter limit exceeded")
+  let setup=12*nz+32*nf+12*df+gapWork(n,x.nnz,d)
+  checkBudget(setup,16*nz+60*nf+64*df,maxWork,maxBytes)
+  let mass=sampleMass(sampleWeight,n)
+  let yy=y.contiguous; var ids=initHashSet[int]()
+  var labels=newSeq[int](n)
+  for i in 0..<n:
+    labels[i]=checkedClassId(float64(yy.basePtr[i]))
+    if labels[i] notin ids:
+      require(ids.len<MaxLogisticClasses,"too many logistic classes")
+      ids.incl(labels[i])
+  for id in ids: result.classList.add(id)
+  result.classList.sort()
+  let c=result.classList.len; validSize(d,c); checkIds(result.classList,2)
+  let k=heads(c); let kf=float64(k); let pcount=k*(d+1); let pf=float64(pcount)
+  let evalWork=12*nz*kf+24*nf*kf+24*pf
+  let memory=16*nz+32*nf*kf+60*nf+128*pf+64*df
+  checkBudget(setup+evalWork,memory,maxWork,maxBytes)
+  var counts=newSeq[float64](c)
+  for i in 0..<n:
+    labels[i]=result.classList.lowerBound(labels[i])
+    counts[labels[i]]+=mass[i]
+  for v in counts: require(v>0,"class has zero sample mass")
+  result.alpha=alpha; result.ratio=l1Ratio; result.tolerance=tolerance; result.fitIntercept=fitIntercept
+  let columns=transposeCSR(x)
+  let stats=sparseCenters(columns,mass,fitIntercept)
+  result.anchors=stats.anchors; result.offsets=stats.offsets
+  result.parameters=newSeq[float64](pcount)
+  if fitIntercept:
+    if k==1: result.parameters[d]=ln(counts[1]/counts[0])
+    else:
+      var center=0.0
+      for g in 0..<k: center+=ln(counts[g])/kf
+      for g in 0..<k: result.parameters[g*(d+1)+d]=ln(counts[g])-center
+  var trace=if fitIntercept: 1.0 else: 0.0
+  for v in stats.norms: trace+=v
+  let l2=alpha*(1-l1Ratio)
+  result.optimize(trace,setup,evalWork,memory,maxIterations,maxWork,maxBytes,
+    proc(p:seq[float64];grad:bool):tuple[value:float64,grad:seq[float64]] =
+      evaluateSparse(x,columns,stats.anchors,stats.offsets,mass,labels,p,k,l2,fitIntercept,grad))
+
+proc fitL1Logistic*(x:CsrMatrix;y:Tensor;alpha=0.1;fitIntercept=true;maxIterations=2000;
+                    tolerance=1e-7;maxWork=DefaultLogisticWork;maxBytes=DefaultLogisticBytes;
+                    sampleWeight:Tensor=nil):RegularizedLogistic =
+  fitRegularizedLogistic(x,y,alpha,1.0,fitIntercept,maxIterations,tolerance,maxWork,maxBytes,sampleWeight)
+
+proc fitRegularizedLogistic*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+                              maxIterations=2000;tolerance=1e-7;maxWork=DefaultLogisticWork;
+                              maxBytes=DefaultLogisticBytes):RegularizedLogistic =
+  fitDenseLogistic(x,y,nil,alpha,l1Ratio,fitIntercept,maxIterations,tolerance,maxWork,maxBytes)
+
+proc fitRegularizedLogistic*(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+                              maxIterations=2000;tolerance=1e-7;maxWork=DefaultLogisticWork;
+                              maxBytes=DefaultLogisticBytes):RegularizedLogistic =
+  fitDenseLogistic(x,y,sampleWeight,alpha,l1Ratio,fitIntercept,maxIterations,tolerance,maxWork,maxBytes)
 
 proc fitL1Logistic*(x,y:Tensor;alpha=0.1;fitIntercept=true;maxIterations=2000;
                     tolerance=1e-7;maxWork=DefaultLogisticWork;
                     maxBytes=DefaultLogisticBytes):RegularizedLogistic =
   fitRegularizedLogistic(x,y,alpha,1.0,fitIntercept,maxIterations,tolerance,maxWork,maxBytes)
 
-proc regularizedLogisticQuery(m:RegularizedLogistic;x:Tensor;proba:bool;maxWork,maxBytes:int):Tensor =
-  let d=m.regularizedLogisticWidth; let c=m.classList.len; validSize(d,c)
-  require(x!=nil and x.shape.len==2 and x.shape[1]==d,"invalid regularized logistic query")
-  let n=x.shape[0]; let nf=float64(n); let nd=nf*float64(d); let k=heads(c)
-  checkBudget(3*nd+4*nd*float64(k)+12*nf*float64(c),12*nd+12*nf*float64(c),maxWork,maxBytes)
-  let a=centered(x,m.anchors,m.offsets); let s=logits(a,m.parameters,k); let p=s.basePtr
+proc fitL1Logistic*(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;fitIntercept=true;maxIterations=2000;
+                    tolerance=1e-7;maxWork=DefaultLogisticWork;
+                    maxBytes=DefaultLogisticBytes):RegularizedLogistic =
+  fitRegularizedLogistic(x,y,sampleWeight,alpha,1.0,fitIntercept,maxIterations,tolerance,maxWork,maxBytes)
+
+proc logisticOutput(m:RegularizedLogistic;s:TensorOf[float64];proba:bool):Tensor =
+  let n=s.shape[0]; let k=s.shape[1]; let c=m.classList.len; let nf=float64(n); let p=s.basePtr
   result=empty([n,if proba: c else: 1]); let q=result.basePtr
   let ids=cast[ptr UncheckedArray[int]](unsafeAddr m.classList[0])
   parallelForWork(n,nf*float64(c),proc(lo,hi:int) {.gcsafe.} =
@@ -284,10 +436,36 @@ proc regularizedLogisticQuery(m:RegularizedLogistic;x:Tensor;proba:bool;maxWork,
           for g in 0..<k: sum+=exp(p[i*k+g]-p[i*k+best])
           for g in 0..<k: q[i*k+g]=Scalar(exp(p[i*k+g]-p[i*k+best])/sum)
         else: q[i]=Scalar(ids[best]))
+
+proc regularizedLogisticQuery(m:RegularizedLogistic;x:Tensor;proba:bool;maxWork,maxBytes:int):Tensor =
+  let d=m.regularizedLogisticWidth; let c=m.classList.len; validSize(d,c)
+  require(x!=nil and x.shape.len==2 and x.shape[1]==d,"invalid regularized logistic query")
+  let n=x.shape[0]; let nf=float64(n); let nd=nf*float64(d); let k=heads(c)
+  checkBudget(3*nd+4*nd*float64(k)+12*nf*float64(c),12*nd+12*nf*float64(c),maxWork,maxBytes)
+  let a=centered(x,m.anchors,m.offsets); let s=logits(a,m.parameters,k)
+  logisticOutput(m,s,proba)
 proc predictRegularizedLogistic*(m:RegularizedLogistic;x:Tensor;maxWork=DefaultLogisticWork;
                                   maxBytes=DefaultLogisticBytes):Tensor =
   regularizedLogisticQuery(m,x,false,maxWork,maxBytes)
 proc predictRegularizedLogisticProba*(m:RegularizedLogistic;x:Tensor;maxWork=DefaultLogisticWork;
+                                       maxBytes=DefaultLogisticBytes):Tensor =
+  regularizedLogisticQuery(m,x,true,maxWork,maxBytes)
+
+proc regularizedLogisticQuery(m:RegularizedLogistic;x:CsrMatrix;proba:bool;maxWork,maxBytes:int):Tensor =
+  let d=m.regularizedLogisticWidth; let c=m.classList.len; validSize(d,c)
+  require(x!=nil and x.cols==d,"invalid sparse logistic query")
+  let nf=float64(x.rows); let k=heads(c); let kf=float64(k)
+  var count=0
+  for a in m.anchors:
+    if a!=0: inc count
+  checkBudget(4*kf*(float64(x.nnz)+nf*float64(count)+float64(d))+12*nf*float64(c),
+    8*float64(count)+12*nf*float64(c)+8*kf,maxWork,maxBytes)
+  logisticOutput(m,sparseLogits(x,m.parameters,m.anchors,m.offsets,k,false),proba)
+
+proc predictRegularizedLogistic*(m:RegularizedLogistic;x:CsrMatrix;maxWork=DefaultLogisticWork;
+                                  maxBytes=DefaultLogisticBytes):Tensor =
+  regularizedLogisticQuery(m,x,false,maxWork,maxBytes)
+proc predictRegularizedLogisticProba*(m:RegularizedLogistic;x:CsrMatrix;maxWork=DefaultLogisticWork;
                                        maxBytes=DefaultLogisticBytes):Tensor =
   regularizedLogisticQuery(m,x,true,maxWork,maxBytes)
 

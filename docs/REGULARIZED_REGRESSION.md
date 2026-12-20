@@ -121,7 +121,47 @@ existing payload encodings are preserved. Models are inference artifacts
 with diagnostics; no training matrix, warm start or solver continuation
 state is stored.
 
-Current scope: dense scalar regression, unweighted samples, fixed
-regularization chosen by caller. Sparse specialized solver, multi-output
-and logistic models, warm-start paths and automatic feature stability
-selection are not included.
+Current scope: scalar regression, fixed regularization chosen by caller.
+Multi-output targets, warm-start paths and automatic feature stability
+selection are not included. For classification see [regularized logistic](REGULARIZED_LOGISTIC.md).
+
+## Weighted and native sparse regression
+
+The standalone fit functions also accept `sampleWeight` (Float32 tensor
+of shape [N] or [N,1]) for both dense and canonical CSR inputs:
+
+```nim
+let dense = fitElasticNet(X, y, sampleWeight=weights, alpha=0.1)
+let sparse = fitLasso(toCSR(X), y, sampleWeight=weights, alpha=0.1)
+let prediction = sparse.regularizedPredict(toCSR(Xtest))
+# Either fitted model can predict dense tensors or CSR matrices.
+```
+
+Weights must be finite, nonnegative, and have positive total mass. They
+are normalized in FP64: the loss becomes
+`sum(weight[i] * residual[i]^2) / (2 * sum(weight))`, while the
+regularizer is unchanged. Scaling all weights by a positive constant
+therefore leaves the mathematical optimum unchanged. Zero weight
+contributes no loss; features and labels must still be valid. The
+intercept and centering use weighted means. With no weights, the
+original dense path and normalization remain unchanged.
+
+The sparse path uses CSR and its transpose, performing centered cyclic
+coordinate updates with a shared residual shift for implicit zeros.
+Preparation uses a range-sum tree to measure implicit-zero mass
+without subtracting nearly equal cumulative weights. After each sweep
+the residual is refreshed directly from the CSR rows. Work per sweep
+is O(N + D + nnz); setup includes range sums in O((D + nnz) log N).
+Workspace is O(N + D + nnz), not O(ND); coefficients remain dense.
+Sparse prediction also accounts for nonzero training anchors missing
+in query rows, costing O(D + nnz(query) + N * numberOfNonzeroAnchors).
+The budget checks include these costs. For heavily dense inputs
+prefer the existing dense overload. Sparse FP64 reductions differ in
+order from dense ones, so compare with a numerical tolerance, not
+byte-identical parameters across formats. Within each format the
+multicore reductions use stable order.
+
+Weights and CSR input do not change the stored model format or require
+the training weights at inference. The existing Tensor-based pipeline
+and selector factories remain unweighted; use the standalone methods
+when sample weighting or CSR is needed.

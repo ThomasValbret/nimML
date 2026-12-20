@@ -3,6 +3,8 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../parallel/pool
+import ../ops/sparse
+import ./linear_weights
 import ./persist_codec
 
 const
@@ -55,7 +57,7 @@ proc shrink(v,lambda:float64):float64 {.inline.} =
   elif v< -lambda: v+lambda
   else: 0.0
 
-proc fitElasticNet*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+proc fitDenseElasticNet(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
                     maxSweeps=1000;tolerance=1e-7;maxWork=DefaultRegularizedWork;
                     maxBytes=DefaultRegularizedBytes):RegularizedRegression =
   ## One deterministic cyclic sweep updates all coefficients in feature order.
@@ -70,12 +72,15 @@ proc fitElasticNet*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
   # FP64 feature-major matrix, potential F32 contiguous copies, target,
   # residual and per-feature statistics. Bounds are temporary allocations,
   # not RSS. Charge a conservative number of scalar loop iterations.
-  require(maxBytes>=0 and 12*nd+20*nf+80*df<=float64(maxBytes),
+  require(maxBytes>=0 and 12*nd+(if sampleWeight==nil: 20.0 else: 32.0)*nf+80*df<=float64(maxBytes),
     "Elastic Net memory budget exceeded")
   let setupWork=5*nd+5*nf+4*df
   let sweepWork=5*nd+4*nf+8*df
   require(maxWork>=0 and setupWork+sweepWork<=float64(maxWork),
     "Elastic Net work budget exceeded")
+  let mass=if sampleWeight==nil: @[] else: sampleMass(sampleWeight,n)
+  let mw=if mass.len==0: nil else: cast[ptr UncheckedArray[float64]](unsafeAddr mass[0])
+  template weighted(v:float64;i:int):float64 = (if mw==nil: v/nf else: v*mw[i])
   let a=x.contiguous; let b=y.contiguous
   let p=a.basePtr; let py=b.basePtr
   for i in 0..<a.numel: require(finiteNumber(float64(p[i])),"nonfinite Elastic Net feature")
@@ -85,15 +90,22 @@ proc fitElasticNet*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
   result.weights=newSeq[float64](d); result.anchors=newSeq[float64](d)
   result.offsets=newSeq[float64](d)
   if fitIntercept:
-    result.targetAnchor=float64(py[0])
-    for i in 0..<n: result.targetOffset+=(float64(py[i])-result.targetAnchor)/nf
+    var first=0
+    if mw!=nil:
+      while mw[first]==0: inc first
+    result.targetAnchor=float64(py[first])
+    for i in 0..<n: result.targetOffset+=weighted(float64(py[i])-result.targetAnchor,i)
   let ya=result.targetAnchor; let yo=result.targetOffset
   let target=emptyOf[float64]([n]); let residual=emptyOf[float64]([n])
   let pt=target.basePtr; let pr=residual.basePtr
   var yy=0.0
   for i in 0..<n:
     pt[i]=float64(py[i])-ya-yo; pr[i]=pt[i]
-    yy+=pt[i]*pt[i]/nf
+    yy+=weighted(pt[i]*pt[i],i)
+  var anchorRow=0
+  if mw!=nil:
+    while mw[anchorRow]==0: inc anchorRow
+  let firstRow=anchorRow
   let columns=emptyOf[float64]([d,n]); let pc=columns.basePtr
   let pa=cast[ptr UncheckedArray[float64]](addr result.anchors[0])
   let pm=cast[ptr UncheckedArray[float64]](addr result.offsets[0])
@@ -102,13 +114,13 @@ proc fitElasticNet*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
   parallelForWork(d,nd*3,proc(lo,hi:int) {.gcsafe.} =
     for j in lo..<hi:
       if fitIntercept:
-        pa[j]=float64(p[j])
-        for i in 0..<n: pm[j]+=(float64(p[i*d+j])-pa[j])/nf
+        pa[j]=float64(p[firstRow*d+j])
+        for i in 0..<n: pm[j]+=weighted(float64(p[i*d+j])-pa[j],i)
       var norm=0.0
       for i in 0..<n:
         let v=float64(p[i*d+j])-pa[j]-pm[j]
         pc[j*n+i]=v
-        norm+=v*v/nf
+        norm+=weighted(v*v,i)
       pn[j]=norm)
   let l1=alpha*l1Ratio; let l2=alpha*(1-l1Ratio)
   for j in 0..<d: require(finiteNumber(norms[j]+l2),"nonfinite Elastic Net curvature")
@@ -123,7 +135,7 @@ proc fitElasticNet*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
     for j in 0..<d:
       if norms[j]==0: continue
       var corr=0.0
-      for i in 0..<n: corr+=pc[j*n+i]*pr[i]/nf
+      for i in 0..<n: corr+=weighted(pc[j*n+i]*pr[i],i)
       let old=pw[j]
       let next=shrink(corr+norms[j]*old,l1)/(norms[j]+l2)
       require(finiteNumber(next),"nonfinite Elastic Net update")
@@ -144,7 +156,7 @@ proc fitElasticNet*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
     parallelForWork(d,nd,proc(lo,hi:int) {.gcsafe.} =
       for j in lo..<hi:
         var corr=0.0
-        for i in 0..<n: corr+=pc[j*n+i]*pr[i]/nf
+        for i in 0..<n: corr+=weighted(pc[j*n+i]*pr[i],i)
         let g=l2*pw[j]-corr
         let v=if pw[j]>0: abs(g+l1)
               elif pw[j]<0: abs(g-l1)
@@ -158,17 +170,146 @@ proc fitElasticNet*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
     result.sweeps=sweep+1
     if result.regularizedConverged: break
   var obj=0.0
-  for i in 0..<n: obj+=0.5*(pr[i]*pr[i]/nf)
+  for i in 0..<n: obj+=0.5*(weighted(pr[i]*pr[i],i))
   for j in 0..<d:
     if l1>0: obj+=l1*abs(pw[j])
     if l2>0: obj+=0.5*l2*pw[j]*pw[j]
   require(finiteNumber(obj) and obj>=0,"nonfinite Elastic Net objective")
   result.objective=obj
 
+proc fitElasticNet*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+                    maxSweeps=1000;tolerance=1e-7;maxWork=DefaultRegularizedWork;
+                    maxBytes=DefaultRegularizedBytes):RegularizedRegression =
+  fitDenseElasticNet(x,y,nil,alpha,l1Ratio,fitIntercept,maxSweeps,tolerance,maxWork,maxBytes)
+
+proc fitElasticNet*(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+                    maxSweeps=1000;tolerance=1e-7;maxWork=DefaultRegularizedWork;
+                    maxBytes=DefaultRegularizedBytes):RegularizedRegression =
+  fitDenseElasticNet(x,y,sampleWeight,alpha,l1Ratio,fitIntercept,maxSweeps,tolerance,maxWork,maxBytes)
+
 proc fitLasso*(x,y:Tensor;alpha=0.1;fitIntercept=true;maxSweeps=1000;
                 tolerance=1e-7;maxWork=DefaultRegularizedWork;
                 maxBytes=DefaultRegularizedBytes):RegularizedRegression =
   fitElasticNet(x,y,alpha,1.0,fitIntercept,maxSweeps,tolerance,maxWork,maxBytes)
+
+proc fitLasso*(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;fitIntercept=true;
+                maxSweeps=1000;tolerance=1e-7;maxWork=DefaultRegularizedWork;
+                maxBytes=DefaultRegularizedBytes):RegularizedRegression =
+  fitElasticNet(x,y,sampleWeight,alpha,1.0,fitIntercept,maxSweeps,tolerance,maxWork,maxBytes)
+
+proc fitElasticNet*(x:CsrMatrix;y:Tensor;alpha=0.1;l1Ratio=0.5;fitIntercept=true;
+                    maxSweeps=1000;tolerance=1e-7;maxWork=DefaultRegularizedWork;
+                    maxBytes=DefaultRegularizedBytes;sampleWeight:Tensor=nil):RegularizedRegression =
+  ## Weighted sparse coordinate descent. CSR rows + CSR transpose, not a dense
+  ## centered matrix. Residuals have a shared scalar shift for implicit zeros.
+  checkParams(alpha,l1Ratio,tolerance,maxSweeps)
+  require(x!=nil and x.rows>0 and x.cols>0 and x.cols<=MaxRegularizedWidth and
+    y!=nil and y.shape.len in [1,2] and y.shape[0]==x.rows and
+    (y.shape.len==1 or y.shape[1]==1),"invalid sparse Elastic Net data")
+  let n=x.rows; let d=x.cols; let nf=float64(n); let df=float64(d); let nz=float64(x.nnz)
+  require(n<=high(int) div 2,"sparse sample count exceeds limit")
+  let setup=12*nz+12*nf+12*df+gapWork(n,x.nnz,d)
+  let sweepWork=14*nz+12*nf+20*df
+  require(maxBytes>=0 and 16*nz+48*nf+128*df<=float64(maxBytes),"sparse Elastic Net memory budget exceeded")
+  require(maxWork>=0 and setup+sweepWork<=float64(maxWork),"sparse Elastic Net work budget exceeded")
+  let mass=sampleMass(sampleWeight,n)
+  let columns=transposeCSR(x)
+  let stats=sparseCenters(columns,mass,fitIntercept)
+  result.anchors=stats.anchors; result.offsets=stats.offsets
+  result.weights=newSeq[float64](d)
+  result.alpha=alpha; result.ratio=l1Ratio; result.tolerance=tolerance; result.intercept=fitIntercept
+  let yy=y.contiguous
+  for i in 0..<n: require(finiteNumber(float64(yy.basePtr[i])),"nonfinite Elastic Net target")
+  if fitIntercept:
+    var first=0
+    while mass[first]==0: inc first
+    result.targetAnchor=float64(yy.basePtr[first])
+    for i in 0..<n: result.targetOffset+=mass[i]*(float64(yy.basePtr[i])-result.targetAnchor)
+  let ya=result.targetAnchor; let yo=result.targetOffset
+  var target=newSeq[float64](n); var residual=newSeq[float64](n)
+  var targetNorm=0.0
+  for i in 0..<n:
+    target[i]=float64(yy.basePtr[i])-ya-yo
+    residual[i]=target[i]
+    targetNorm+=mass[i]*target[i]*target[i]
+  let l1=alpha*l1Ratio; let l2=alpha*(1-l1Ratio)
+  let pw=cast[ptr UncheckedArray[float64]](addr result.weights[0])
+  let pa=cast[ptr UncheckedArray[float64]](unsafeAddr stats.anchors[0])
+  let pm=cast[ptr UncheckedArray[float64]](unsafeAddr stats.offsets[0])
+  let pr=cast[ptr UncheckedArray[float64]](addr residual[0])
+  let pt=cast[ptr UncheckedArray[float64]](unsafeAddr target[0])
+  let mw=cast[ptr UncheckedArray[float64]](unsafeAddr mass[0])
+  let pn=cast[ptr UncheckedArray[float64]](unsafeAddr stats.norms[0])
+  var relative=newSeq[float64](d); var violations=newSeq[float64](d)
+  let pv=cast[ptr UncheckedArray[float64]](addr violations[0])
+  let pk=cast[ptr UncheckedArray[float64]](addr relative[0])
+  var used=setup
+  var massSum=0.0
+  for v in mass: massSum+=v
+  for sweep in 0..<maxSweeps:
+    require(sweepWork<=float64(maxWork)-used,"sparse Elastic Net work budget exceeded")
+    used+=sweepWork
+    var shift=0.0; var sum=0.0
+    for i in 0..<n: sum+=mw[i]*pr[i]
+    for j in 0..<d:
+      if pn[j]==0: continue
+      var corr= -pm[j]*sum
+      for at in columns.rowStart(j)..<columns.rowEnd(j):
+        let i=columns.columnAt(at); let v=float64(columns.valueAt(at))-pa[j]
+        corr+=mw[i]*v*(pr[i]+shift)
+      let old=pw[j]
+      let next=shrink(corr+pn[j]*old,l1)/(pn[j]+l2)
+      require(finiteNumber(next),"nonfinite sparse Elastic Net update")
+      let delta=next-old
+      if delta!=0:
+        pw[j]=next
+        for at in columns.rowStart(j)..<columns.rowEnd(j):
+          let i=columns.columnAt(at)
+          let diff=delta*(float64(columns.valueAt(at))-pa[j])
+          pr[i]-=diff
+          sum-=mw[i]*diff
+        shift+=delta*pm[j]
+        sum+=delta*pm[j]*massSum
+    # Refresh the residual using sparse rows and fixed feature order.
+    var offset=0.0
+    for j in 0..<d: offset+=pm[j]*pw[j]
+    let base=offset
+    parallelForWork(n,nz+nf,proc(lo,hi:int) {.gcsafe.} =
+      for i in lo..<hi:
+        var err=pt[i]+base
+        for at in x.rowStart(i)..<x.rowEnd(i):
+          let j=x.columnAt(at)
+          err-=(float64(x.valueAt(at))-pa[j])*pw[j]
+        pr[i]=err)
+    var residualMean=0.0
+    for i in 0..<n: residualMean+=mw[i]*pr[i]
+    let mean=residualMean
+    parallelForWork(d,nz+df,proc(lo,hi:int) {.gcsafe.} =
+      for j in lo..<hi:
+        var corr= -pm[j]*mean
+        for at in columns.rowStart(j)..<columns.rowEnd(j):
+          let i=columns.columnAt(at)
+          corr+=mw[i]*(float64(columns.valueAt(at))-pa[j])*pr[i]
+        let g=l2*pw[j]-corr
+        let v=if pw[j]>0: abs(g+l1)
+              elif pw[j]<0: abs(g-l1)
+              else: max(0.0,abs(g)-l1)
+        let scale=max(1e-300,max(l1,max(sqrt(pn[j])*sqrt(targetNorm),abs(l2*pw[j]))))
+        pv[j]=v; pk[j]=v/scale)
+    result.kkt=0; result.relativeKkt=0
+    for j in 0..<d:
+      require(finiteNumber(pv[j]) and finiteNumber(pk[j]),"nonfinite sparse Elastic Net KKT residual")
+      result.kkt=max(result.kkt,pv[j]); result.relativeKkt=max(result.relativeKkt,pk[j])
+    result.sweeps=sweep+1
+    if result.regularizedConverged: break
+  for i in 0..<n: result.objective+=0.5*mass[i]*pr[i]*pr[i]
+  for j in 0..<d: result.objective+=l1*abs(pw[j])+0.5*l2*pw[j]*pw[j]
+  require(finiteNumber(result.objective) and result.objective>=0,"nonfinite sparse Elastic Net objective")
+
+proc fitLasso*(x:CsrMatrix;y:Tensor;alpha=0.1;fitIntercept=true;maxSweeps=1000;
+                tolerance=1e-7;maxWork=DefaultRegularizedWork;maxBytes=DefaultRegularizedBytes;
+                sampleWeight:Tensor=nil):RegularizedRegression =
+  fitElasticNet(x,y,alpha,1.0,fitIntercept,maxSweeps,tolerance,maxWork,maxBytes,sampleWeight)
 
 proc regularizedPredict*(m:RegularizedRegression;x:Tensor;maxWork=DefaultRegularizedWork;
                          maxBytes=DefaultRegularizedBytes):Tensor =
@@ -190,6 +331,40 @@ proc regularizedPredict*(m:RegularizedRegression;x:Tensor;maxWork=DefaultRegular
     for i in lo..<hi:
       var v=yo
       for j in 0..<d: v+=(float64(p[i*d+j])-pa[j]-pm[j])*pw[j]
+      v+=ya
+      q[i]=if finiteNumber(v) and abs(v)<=MaxF32: Scalar(v) else: Scalar(NaN))
+  for i in 0..<n: require(finiteNumber(float64(q[i])),"regularized prediction outside Float32 range")
+
+proc regularizedPredict*(m:RegularizedRegression;x:CsrMatrix;maxWork=DefaultRegularizedWork;
+                         maxBytes=DefaultRegularizedBytes):Tensor =
+  let d=m.regularizedWidth
+  require(d>0 and x!=nil and x.cols==d,"invalid sparse regularized query")
+  let n=x.rows; let nf=float64(n); let nz=float64(x.nnz)
+  var count=0
+  for a in m.anchors:
+    if a!=0: inc count
+  require(maxWork>=0 and maxBytes>=0 and 2*nz+2*nf*float64(count)+float64(d)+nf<=float64(maxWork) and
+    8*nf+8*float64(count)<=float64(maxBytes),"sparse regularized query budget exceeded")
+  # Track nonzero anchors explicitly: implicit zero at query time must
+  # subtract its training center even for a column dense during training.
+  var active:seq[int]
+  var offset=m.targetOffset
+  for j in 0..<d:
+    if m.anchors[j]!=0: active.add(j)
+    offset-=m.offsets[j]*m.weights[j]
+  let base=offset; let ya=m.targetAnchor
+  result=empty([n,1]); let q=result.basePtr
+  parallelForWork(n,nz+nf*float64(count),proc(lo,hi:int) {.gcsafe.} =
+    for i in lo..<hi:
+      var v=base; var a=0
+      for at in x.rowStart(i)..<x.rowEnd(i):
+        let j=x.columnAt(at)
+        while a<active.len and active[a]<j:
+          let k=active[a]; v-=m.anchors[k]*m.weights[k]; inc a
+        if a<active.len and active[a]==j: inc a
+        v+=(float64(x.valueAt(at))-m.anchors[j])*m.weights[j]
+      while a<active.len:
+        let k=active[a]; v-=m.anchors[k]*m.weights[k]; inc a
       v+=ya
       q[i]=if finiteNumber(v) and abs(v)<=MaxF32: Scalar(v) else: Scalar(NaN))
   for i in 0..<n: require(finiteNumber(float64(q[i])),"regularized prediction outside Float32 range")

@@ -115,3 +115,62 @@ suite "Regularized logistic classification":
     w.putF64(0.1); w.putF64(0.5); w.putF64(1e-7); w.putBool(false)
     w.putInt(1); w.putF64(0.5); w.putF64(0)
     expect ClassicFormatError: discard decodeClassicModel(finishClassicWrite(move(w)),RegularizedLogistic)
+  test "weighted CSR and dense agree with replicated data and normalized mass":
+    let x=matrix(6,3,[-3'f32,0,7,-2,1,7,0,3,7,0,4,7,3,-2,7,4,0,7])
+    let y=matrix(6,1,[-8'f32,-8,5,5,20,20])
+    let w=matrix(6,1,[2'f32,1,3,0,1,2])
+    let wr=matrix(6,1,[20'f32,10,30,0,10,20])
+    let r=matrix(9,3,[-3'f32,0,7,-3,0,7,-2,1,7,0,3,7,0,3,7,0,3,7,3,-2,7,4,0,7,4,0,7])
+    let ry=matrix(9,1,[-8'f32,-8,-8,5,5,5,20,20,20])
+    let q=matrix(3,3,[0'f32,0,0,0,2,7,4,-2,7])
+    for intercept in [true,false]:
+      for ratio in [0.0,0.5,1.0]:
+        let oracle=fitRegularizedLogistic(r,ry,alpha=0.15,l1Ratio=ratio,fitIntercept=intercept,tolerance=1e-8)
+        let a=fitRegularizedLogistic(x,y,w,alpha=0.15,l1Ratio=ratio,fitIntercept=intercept,tolerance=1e-8)
+        let b=fitRegularizedLogistic(toCSR(x),y,alpha=0.15,l1Ratio=ratio,fitIntercept=intercept,tolerance=1e-8,sampleWeight=w)
+        let c=fitRegularizedLogistic(toCSR(x),y,alpha=0.15,l1Ratio=ratio,fitIntercept=intercept,tolerance=1e-8,sampleWeight=wr)
+        for m in [a,b,c]:
+          check m.regularizedLogisticConverged
+          check abs(m.regularizedLogisticObjective-oracle.regularizedLogisticObjective)<1e-9
+          let restored=decodeClassicModel(encodeClassicModel(m),RegularizedLogistic)
+          let p=restored.predictRegularizedLogisticProba(toCSR(q))
+          let expected=oracle.predictRegularizedLogisticProba(q)
+          let dense=restored.predictRegularizedLogisticProba(q)
+          for i in 0..<p.numel:
+            check abs(p.basePtr[i]-dense.basePtr[i])<1e-6
+            # Pure multinomial L1 can have nonunique solutions outside train rows.
+            if ratio<1: check abs(p.basePtr[i]-expected.basePtr[i])<3e-6
+  test "weighted binary prior, no positive class mass and malformed weights":
+    let x=zeros([4,2]); let y=matrix(4,1,[4'f32,4,9,9])
+    let w=matrix(4,1,[1'f32,1,6,0])
+    for m in [fitL1Logistic(x,y,w),fitL1Logistic(toCSR(x),y,sampleWeight=w)]:
+      check m.regularizedLogisticConverged
+      check abs(m.predictRegularizedLogisticProba(toCSR(x)).basePtr[1]-0.75)<1e-7
+      check m.predictRegularizedLogisticProba(csrMatrix(0,2,[0],[],[])).shape== @[0,2]
+    for bad in [zeros([4]),matrix(4,1,[1'f32,1,0,0]),matrix(4,1,[-1'f32,1,1,1]),
+                matrix(4,1,[NaN.float32,1,1,1]),matrix(4,1,[Inf.float32,1,1,1]),zeros([2,2])]:
+      expect ValueError: discard fitRegularizedLogistic(x,y,bad)
+      expect ValueError: discard fitRegularizedLogistic(toCSR(x),y,sampleWeight=bad)
+  test "wide CSR with budgets below dense allocation and deterministic context":
+    let n=1000; let d=70000
+    var rows=newSeq[int](n+1); var cols:seq[int]; var vals:seq[float32]
+    let y=empty([n]); let w=empty([n])
+    for i in 0..<n:
+      if i mod 10!=0:
+        cols.add(71); vals.add(float32(i mod 7)-3.5'f32)
+      rows[i+1]=cols.len
+      y.basePtr[i]=if i mod 10!=0 and vals[^1]>0: 9 else: -3
+      w.basePtr[i]=float32(i mod 4+1)
+    let x=csrMatrix(n,d,rows,cols,vals)
+    var bytes:string
+    for threads in [1,4]:
+      let ctx=newExecutionContext(threads=threads,deterministic=true)
+      withContext(ctx):
+        let m=fitL1Logistic(x,y,alpha=0.1,sampleWeight=w,maxBytes=20_000_000,maxWork=500_000_000)
+        check m.regularizedLogisticConverged
+        check m.regularizedLogisticSelectedFeatures== @[71]
+        if threads==1: bytes=encodeClassicModel(m)
+        else: check bytes==encodeClassicModel(m)
+      shutdown(ctx)
+    expect ValueError: discard fitRegularizedLogistic(x,y,maxBytes=100)
+    expect ValueError: discard fitRegularizedLogistic(x,y,maxWork=100)

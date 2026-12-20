@@ -507,13 +507,47 @@ proc regularizedLogisticCase(c:JsonNode) =
   check(encodeClassicModel(restored)==encodeClassicModel(m),"exact model round trip")
   compare(restored.predictRegularizedLogisticProba(q),c["prob"],atol=5e-6,rtol=5e-6)
 
+proc weightedLinearCase(c:JsonNode) =
+  let x=tensor(c["x"]); let y=tensor(c["y"]); let q=tensor(c["q"]); let mass=tensor(c["mass"])
+  let alpha=c["alpha"].getFloat; let ratio=c["ratio"].getFloat; let intercept=c["intercept"].getBool
+  let sx=toCSR(x); let sq=toCSR(q)
+  if c["kind"].getStr=="regression":
+    let a=fitElasticNet(x,y,mass,alpha,ratio,intercept,tolerance=1e-9)
+    let b=fitElasticNet(sx,y,alpha,ratio,intercept,tolerance=1e-9,sampleWeight=mass)
+    for m in [a,b]:
+      check(m.regularizedConverged,"weighted regression KKT")
+      near(m.regularizedObjective,c["objective"].getFloat,1e-9,1e-9)
+      near(m.regularizedIntercept,c["bias"].getFloat,2e-6,2e-6)
+      for j in 0..<m.regularizedWidth: near(m.regularizedCoefficients[j],c["weights"][j].getFloat,2e-7,2e-7)
+      compare(m.regularizedPredict(q),c["pred"],atol=5e-6,rtol=5e-6)
+      compare(m.regularizedPredict(sq),c["pred"],atol=5e-6,rtol=5e-6)
+      let restored=decodeClassicModel(encodeClassicModel(m),RegularizedRegression)
+      check(encodeClassicModel(restored)==encodeClassicModel(m),"weighted regression codec")
+      compare(restored.regularizedPredict(sq),c["pred"],atol=5e-6,rtol=5e-6)
+  else:
+    let a=fitRegularizedLogistic(x,y,mass,alpha,ratio,intercept,maxIterations=10000,tolerance=1e-7)
+    let b=fitRegularizedLogistic(sx,y,alpha,ratio,intercept,maxIterations=10000,tolerance=1e-7,sampleWeight=mass)
+    for m in [a,b]:
+      check(m.regularizedLogisticConverged,"weighted logistic KKT")
+      check(m.regularizedLogisticClasses==ints(c["classes"]),"weighted logistic class ids")
+      near(m.regularizedLogisticObjective,c["objective"].getFloat,2e-10,2e-9)
+      let w=m.regularizedLogisticCoefficients
+      for i in 0..<w.shape[0]:
+        for j in 0..<w.shape[1]: near(w.basePtr[i*w.shape[1]+j],c["coef"][i][j].getFloat,3e-6,3e-6)
+      compare(m.predictRegularizedLogisticProba(q),c["prob"],atol=5e-6,rtol=5e-6)
+      compare(m.predictRegularizedLogisticProba(sq),c["prob"],atol=5e-6,rtol=5e-6)
+      compare(m.predictRegularizedLogistic(sq),c["pred"])
+      let restored=decodeClassicModel(encodeClassicModel(m),RegularizedLogistic)
+      check(encodeClassicModel(restored)==encodeClassicModel(m),"weighted logistic codec")
+      compare(restored.predictRegularizedLogisticProba(sq),c["prob"],atol=5e-6,rtol=5e-6)
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -533,6 +567,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "regularized_regression": regularizedCase(c)
         of "incremental_statistics": incrementalCase(c)
         of "regularized_logistic": regularizedLogisticCase(c)
+        of "weighted_linear": weightedLinearCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)
