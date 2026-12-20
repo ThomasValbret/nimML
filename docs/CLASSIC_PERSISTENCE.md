@@ -40,6 +40,8 @@ use a new version, not reinterpret v1 fields.
 | RandomProjection | Projection kind, FP64 weights (tag 26) |
 | RandomFourierFeatures | RBF gamma, FP64 frequencies and phases (tag 27) |
 | Nystrom | Kernel kind, gamma, landmarks, FP64 normalization basis and spectrum (tag 28) |
+| OnlineLinear | FP64 weights, class IDs, learning rate, L2, decay, updates and samples (tag 29; resumable) |
+| MiniBatchKMeans | FP64 centers, assignment counts, updates and samples (tag 30; resumable) |
 | KNN | Training feature and target tensors, k |
 | GaussianNB, MultinomialNB | Classes, means/variances or FP64 log probabilities, priors |
 | DecisionTree, RandomForest | Fitted feature width, tree kind, depth and split metadata, ordered nodes/trees |
@@ -59,7 +61,9 @@ logical contiguous row-major order, not raw backing storage or strides.
 Loaded tensors own independent storage, including KNN's training data.
 SVM and PCA/standardization FP64 parameters are not rounded to F32 during
 persistence. Restored tree RNGs are nil: the format stores **inference**
-state, not resumable training or random-generator state. Manually assembled
+state, not resumable tree training or random-generator state. The online linear
+and mini-batch K-means payloads are explicit exceptions: they preserve all
+state required for continuation with the same future batches. Manually assembled
 trees without a known fitted width and empty forests cannot be saved.
 Predictors now reject mismatched feature widths before accessing raw model
 arrays; KNN/Gaussian NB also handle strided views correctly, and KNN
@@ -191,8 +195,10 @@ count followed by elements. Counts are nonnegative. Ordered fields below:
 | 26 RandomProjection | uint32 projection kind, T64 weights |
 | 27 RandomFourierFeatures | G gamma, T64 frequencies, L(G) phases |
 | 28 Nystrom | U32 kernel kind, G gamma, T32 landmarks, T64 basis, L(G) positive spectrum |
+| 29 OnlineLinear | T64 weights, L(I) sorted classes (empty for regression), G rate, G L2, G decay, I updates, I samples |
+| 30 MiniBatchKMeans | T64 centers, L(I) counts, I updates, I samples |
 
-Tags 25–28 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
+Tags 25–30 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
 
 Node = B leaf; when leaf, F value; otherwise I feature index, F threshold,
 then left and right node in preorder. Diagnostics = I count followed by
