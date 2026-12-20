@@ -39,6 +39,8 @@ use a new version, not reinterpret v1 fields.
 | LinearSVM, KernelSVM | FP64 coefficients, support vectors, kernel/bias parameters, class IDs, KKT diagnostics |
 | GradientBoostRegressor, GradientBoostClassifier | Trees in order, initial scores, rates, width, classes, loss history |
 | TemperatureCalibration | Logit width, temperature, before/after calibration NLL |
+| PlattCalibration | Score normalization, slope/intercept, convergence and objective diagnostics |
+| IsotonicCalibration | Ordered unique score knots and nondecreasing probabilities |
 | FittedPipeline | Ordered fitted transformations and tagged built-in model, output mode |
 
 Floating values are encoded by their IEEE-754 bits (including signed zero).
@@ -174,6 +176,10 @@ count followed by elements. Counts are nonnegative. Ordered fields below:
 | 15 Boost classifier | I width, I depth, G rate, L(I) classes, L(G) initial, L(G) history, I tree count + tree payloads |
 | 16 Temperature | I width, G temperature, G beforeNll, G afterNll |
 | 17 Pipeline | I inputWidth, I transformedWidth, I step count, repeated uint32 step tag + payload (9/10/11), uint32 estimator tag, B output mode, estimator payload |
+| 18 Platt | G center, G scale, G slope, G intercept, I iterations, B converged, G initialObjective, G finalObjective |
+| 19 Isotonic | I knot count, repeated G score + G probability |
+
+Tags 18 and 19 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
 
 Node = B leaf; when leaf, F value; otherwise I feature index, F threshold,
 then left and right node in preorder. Diagnostics = I count followed by
