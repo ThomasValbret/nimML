@@ -36,7 +36,7 @@ rows use the active execution context; query evaluation uses O(N) scratch
 per worker, not a full query-by-training matrix. Fit keeps the training
 features and normalized eigenvectors. `maxSamples`, `maxKernelBytes`,
 `maxDistancePairs`, `maxSweeps`, `rankTolerance` and `maxWork` are tunable.
-No inverse/preimage, Nyström, sparse inputs, t-SNE or UMAP.
+No inverse/preimage, sparse inputs, t-SNE or UMAP. For a separate uncentered Nyström feature map, see [scalable projections](SCALABLE_PROJECTIONS.md).
 
 ## Random projection and Fourier features
 

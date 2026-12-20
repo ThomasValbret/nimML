@@ -144,3 +144,148 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[PCA]):PCA =
   result.explained=r.getSeq64(); result.totalVar=r.getF64()
   if r.getBool(): result.preciseMean=r.getTensor(float64)
   discard classicWidth(result)
+
+# Exact streaming covariance PCA. The accumulator never keeps input rows.
+const
+  DefaultIncrementalPcaBytes* = 64*1024*1024
+  DefaultIncrementalPcaWork* = 500_000_000
+
+type IncrementalPCA* = object
+  count:int
+  origin,mean,scatter:TensorOf[float64] # mean relative to origin
+  maxBytes:int
+
+proc pcaSampleCount*(s:IncrementalPCA):int = s.count
+proc incrementalPcaWidth*(s:IncrementalPCA):int =
+  if s.mean==nil: 0 else: s.mean.shape[0]
+
+proc incrementalBudget(work:float64;maxWork:int) =
+  if maxWork<0 or work>float64(maxWork):
+    raise newException(ValueError,"incremental PCA work budget exceeded")
+
+proc newIncrementalPCA*(width:int;maxCovarianceBytes=DefaultIncrementalPcaBytes):IncrementalPCA =
+  ## Conservative workspace estimate (not process RSS): covariance matrices,
+  ## batch/merge temporaries, eigensolver, model and vectors.
+  if width<1 or maxCovarianceBytes<0 or width>maxCovarianceBytes div 64 div width:
+    raise newException(ValueError,"incremental PCA covariance budget exceeded")
+  result.maxBytes=maxCovarianceBytes
+  result.origin=zerosOf[float64]([width])
+  result.mean=zerosOf[float64]([width])
+  result.scatter=zerosOf[float64]([width,width])
+
+proc mergeIncrementalPCA*(s:var IncrementalPCA;other:IncrementalPCA) =
+  ## Chan's parallel covariance merge. Copy-on-update: snapshots and
+  ## finalized models do not alias mutable accumulator state.
+  let d=s.incrementalPcaWidth
+  if d<1 or other.incrementalPcaWidth!=d:
+    raise newException(ValueError,"incremental PCA width mismatch")
+  if other.count==0: return
+  if other.count>high(int)-s.count or
+     float64(s.count)+float64(other.count)>9007199254740991.0:
+    raise newException(ValueError,"incremental PCA observation count exceeded")
+  if s.count==0:
+    # Statistics are immutable after publication; share until the next merge.
+    s.origin=other.origin; s.mean=other.mean; s.scatter=other.scatter
+    s.count=other.count
+    return
+  let n=s.count+other.count
+  let a=float64(s.count); let b=float64(other.count)
+  let weight=b/float64(n); let cross=a*weight
+  let mu=emptyOf[float64]([d]); let scatter=emptyOf[float64]([d,d])
+  let pm=mu.basePtr; let ps=scatter.basePtr
+  let ma=s.mean.basePtr; let mb=other.mean.basePtr
+  let oa=s.origin.basePtr; let ob=other.origin.basePtr
+  let sa=s.scatter.basePtr; let sb=other.scatter.basePtr
+  let delta=emptyOf[float64]([d]); let pd=delta.basePtr
+  for i in 0..<d:
+    pd[i]=(ob[i]-oa[i])+(mb[i]-ma[i])
+    pm[i]=ma[i]+pd[i]*weight
+  for i in 0..<d:
+    for j in i..<d:
+      let v=sa[i*d+j]+sb[i*d+j]+cross*pd[i]*pd[j]
+      if not finiteNumber(v): raise newException(ValueError,"incremental PCA scatter overflow")
+      ps[i*d+j]=v; ps[j*d+i]=v
+  s.mean=mu; s.scatter=scatter; s.count=n
+
+proc partialFitPCA*(s:var IncrementalPCA;x:Tensor;maxWork=DefaultIncrementalPcaWork) =
+  ## One nonempty batch. Work is bounded before any batch copy or state update.
+  let d=s.incrementalPcaWidth
+  if d<1 or x==nil or x.shape.len!=2 or x.shape[1]!=d or x.shape[0]<=0:
+    raise newException(ValueError,"incremental PCA requires a matching nonempty batch")
+  let n=x.shape[0]
+  incrementalBudget((float64(n)+1)*float64(d)*float64(d),maxWork)
+  if n>high(int)-s.count or float64(s.count)+float64(n)>9007199254740991.0:
+    raise newException(ValueError,"incremental PCA observation count exceeded")
+  let t=x.contiguous; let p=t.basePtr
+  for i in 0..<t.numel:
+    if not finiteNumber(float64(p[i])): raise newException(ValueError,"incremental PCA nonfinite data")
+  var batch=newIncrementalPCA(d,s.maxBytes)
+  batch.count=n
+  let pm=batch.mean.basePtr; let pc=batch.scatter.basePtr
+  let pa=batch.origin.basePtr
+  # Center relative to a real input to preserve small differences at offsets.
+  for j in 0..<d:
+    let anchor=float64(p[j])
+    var v=0.0
+    for i in 0..<n: v+=float64(p[i*d+j])-anchor
+    pa[j]=anchor
+    pm[j]=v/float64(n)
+  parallelForWork(d,float64(n)*float64(d)*float64(d),proc(lo,hi:int) {.gcsafe.} =
+    for i in lo..<hi:
+      for j in i..<d:
+        var v=0.0
+        for r in 0..<n:
+          v+=((float64(p[r*d+i])-pa[i])-pm[i])*((float64(p[r*d+j])-pa[j])-pm[j])
+        pc[i*d+j]=v; pc[j*d+i]=v)
+  s.mergeIncrementalPCA(batch)
+
+proc finalizePCA*(s:IncrementalPCA;k:int;maxSweeps=80;maxWork=DefaultIncrementalPcaWork):PCA =
+  ## Returns the existing PCA inference type and wire format.
+  let d=s.incrementalPcaWidth
+  if d<1 or s.count<2 or k<1 or k>d or maxSweeps<1:
+    raise newException(ValueError,"incremental PCA requires at least two rows and valid components")
+  incrementalBudget(float64(maxSweeps)*float64(d)*float64(d)*float64(d),maxWork)
+  var vals,vecs:TensorOf[float64]
+  eigh64(s.scatter,vals,vecs,maxSweeps)
+  let pv=vals.basePtr; let pe=vecs.basePtr
+  var order=newSeq[int](d)
+  var total=0.0
+  for i in 0..<d:
+    order[i]=i; total+=max(pv[i],0.0)
+  order.sort(proc(a,b:int):int =
+    result=cmp(pv[b],pv[a])
+    if result==0: result=cmp(a,b))
+  result.mean=empty([d]); result.preciseMean=emptyOf[float64]([d])
+  result.components=empty([d,k]); result.explained=newSeq[float64](k)
+  result.totalVar=total/float64(s.count-1)
+  for i in 0..<d:
+    let mean=s.origin.basePtr[i]+s.mean.basePtr[i]
+    result.preciseMean.basePtr[i]=mean
+    result.mean.basePtr[i]=Scalar(mean)
+  for c in 0..<k:
+    let j=order[c]
+    result.explained[c]=if total>0: max(pv[j],0.0)/total else: 0.0
+    var anchor=0
+    for i in 1..<d:
+      if abs(pe[i*d+j])>abs(pe[anchor*d+j]): anchor=i
+    let sign=if pe[anchor*d+j]<0: -1.0 else: 1.0
+    for i in 0..<d: result.components.basePtr[i*k+c]=Scalar(sign*pe[i*d+j])
+
+proc fitIncrementalPCA*(x:Tensor;k:int;batchSize=256;
+                        maxCovarianceBytes=DefaultIncrementalPcaBytes;
+                        maxSweeps=80;maxWork=DefaultIncrementalPcaWork):PCA =
+  ## Streaming state is also available for genuinely out-of-core callers via
+  ## newIncrementalPCA / partialFitPCA / finalizePCA.
+  if x==nil or x.shape.len!=2 or x.shape[0]<2 or x.shape[1]<1 or
+     k<1 or k>x.shape[1] or batchSize<1 or maxSweeps<1:
+    raise newException(ValueError,"invalid incremental PCA parameters")
+  let n=x.shape[0]; let d=x.shape[1]
+  let batches=1+(n-1) div batchSize
+  incrementalBudget((float64(n)+float64(batches)+float64(maxSweeps)*float64(d))*float64(d)*float64(d),maxWork)
+  var state=newIncrementalPCA(d,maxCovarianceBytes)
+  var start=0
+  while start<n:
+    let stop=start+min(batchSize,n-start)
+    state.partialFitPCA(x.slice(0,start,stop),maxWork)
+    start=stop
+  state.finalizePCA(k,maxSweeps,maxWork)

@@ -62,7 +62,8 @@ jobs:
   test-sanitize:
     # M8r: ASan + UBSan via --passC/--passL -fsanitize=address,undefined.
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Lot 19 reached the 30-minute ceiling; preserve the full suite.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: jiro4989/setup-nim-action@v2
