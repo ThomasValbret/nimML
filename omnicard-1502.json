@@ -1,0 +1,27 @@
+{
+  "number": 1502,
+  "version": "4985acd03fae9a5597c9b82a1de3c47ce94d1062",
+  "commands": [
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "release",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "bounds",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "sanitize",
+      "all"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
