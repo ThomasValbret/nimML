@@ -91,3 +91,30 @@ iterator groupedKFoldSplits*(ds:Dataset,groups:Tensor,k:int; rng:Rng=nil):tuple[
     raise newException(ValueError,"one group ID required per dataset row")
   for f in groupedFoldIndices(groups,k,rng):
     yield (subset(ds,f.train),subset(ds,f.test))
+
+proc timeSeriesFoldIndices*(n,nSplits:int;testSize=0;gap=0;maxTrainSize=0;
+                            minTrainSize=1):seq[FoldIndices] =
+  ## Input rows must already be chronological. Expanding training by
+  ## default; optional rolling window and excluded gap before every test.
+  ## Test blocks cover the final nSplits*testSize rows, without overlap.
+  if n<2 or nSplits<1 or nSplits>=n or testSize<0 or gap<0 or
+     minTrainSize<1 or maxTrainSize<0 or (maxTrainSize>0 and maxTrainSize<minTrainSize):
+    raise newException(ValueError,"invalid time series split options")
+  let size=if testSize==0: n div (nSplits+1) else: testSize
+  if size<1 or size>n div nSplits: raise newException(ValueError,"invalid test block size")
+  let first=n-nSplits*size
+  if gap>first or first-gap<minTrainSize: raise newException(ValueError,"insufficient past training rows")
+  for f in 0..<nSplits:
+    let start=first+f*size
+    let trainEnd=start-gap
+    let trainStart=if maxTrainSize==0: 0 else: max(0,trainEnd-maxTrainSize)
+    var split:FoldIndices
+    for i in trainStart..<trainEnd: split.train.add(i)
+    for i in start..<start+size: split.test.add(i)
+    result.add(move(split))
+
+iterator timeSeriesKFoldSplits*(ds:Dataset;nSplits:int;testSize=0;gap=0;
+                                maxTrainSize=0;minTrainSize=1):tuple[train,test:Subset] =
+  if ds==nil: raise newException(ValueError,"nil dataset")
+  for f in timeSeriesFoldIndices(ds.len,nSplits,testSize,gap,maxTrainSize,minTrainSize):
+    yield (subset(ds,f.train),subset(ds,f.test))

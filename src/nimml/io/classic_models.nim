@@ -5,7 +5,7 @@ import ./atomic_fs
 when defined(posix):
   from posix import fsync
 import ../classic/[persist_codec,public_model_codecs,linear,kmeans,knn,naivebayes,
-                   multinomial_nb,tree,pca,svm,boosting,calibration,pipeline]
+                   multinomial_nb,tree,pca,svm,boosting,calibration,binary_calibration,pipeline]
 import ../data/transform
 
 export ClassicFormatError, ClassicModelLimits, classicLimits, ClassicModelVersion
@@ -27,6 +27,8 @@ template modelTag(T:typedesc):ClassicModelTag =
   elif T is GradientBoostRegressor: cmBoostRegressor
   elif T is GradientBoostClassifier: cmBoostClassifier
   elif T is TemperatureCalibration: cmTemperature
+  elif T is PlattCalibration: cmPlatt
+  elif T is IsotonicCalibration: cmIsotonic
   elif T is FittedPipeline: cmPipeline
   else: {.error:"unsupported classic model type".}
 

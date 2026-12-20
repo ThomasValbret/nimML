@@ -193,13 +193,26 @@ proc validateFolds(folds:openArray[FoldIndices];n:int) =
         raise newException(ValueError,"training fold overlaps test or repeats rows")
       seen[i]=f+1
 
-proc crossValidatePipeline*(spec:PipelineSpec;x,y:Tensor;folds:openArray[FoldIndices];
-                            score:ScoreFn;seed=0'u64):CrossValidationResult =
-  ## Sequential folds share the current execution context but no fitted
-  ## transform/model state. Score is the unweighted mean of fold scores.
-  checkXY(x,y)
-  if score==nil: raise newException(ValueError,"missing scoring function")
-  validateFolds(folds,x.shape[0])
+proc validatePipelineSplits*(folds:openArray[FoldIndices];n:int) =
+  ## Partial held-out coverage is permitted, but each test row appears
+  ## exactly once at most. A training fold may reuse earlier test rows.
+  if n<2 or folds.len<1 or folds.len>n: raise newException(ValueError,"invalid split count")
+  var owner=newSeq[int](n)
+  var seen=newSeq[int](n)
+  for f,s in folds:
+    if s.test.len==0 or s.train.len==0 or s.test.len>n or s.train.len>n-s.test.len:
+      raise newException(ValueError,"invalid split sizes")
+    for i in s.test:
+      if i<0 or i>=n or owner[i]!=0:
+        raise newException(ValueError,"duplicate or invalid test row")
+      owner[i]=f+1
+    for i in s.train:
+      if i<0 or i>=n or owner[i]==f+1 or seen[i]==f+1:
+        raise newException(ValueError,"training split overlaps test or repeats rows")
+      seen[i]=f+1
+
+proc evaluateSplits(spec:PipelineSpec;x,y:Tensor;folds:openArray[FoldIndices];
+                    score:ScoreFn;seed:uint64):CrossValidationResult =
   let rng=newRng(seed)
   let xc=x.contiguous; let yc=y.contiguous
   for f in folds:
@@ -212,6 +225,66 @@ proc crossValidatePipeline*(spec:PipelineSpec;x,y:Tensor;folds:openArray[FoldInd
   for v in result.foldScores: result.mean+=v/float64(folds.len)
   for v in result.foldScores: result.stddev+=(v-result.mean)*(v-result.mean)/float64(folds.len)
   result.stddev=sqrt(result.stddev)
+
+proc crossValidatePipeline*(spec:PipelineSpec;x,y:Tensor;folds:openArray[FoldIndices];
+                            score:ScoreFn;seed=0'u64):CrossValidationResult =
+  ## Legacy full-partition contract, unchanged.
+  checkXY(x,y)
+  if score==nil: raise newException(ValueError,"missing scoring function")
+  validateFolds(folds,x.shape[0])
+  evaluateSplits(spec,x,y,folds,score,seed)
+
+proc evaluatePipelineSplits*(spec:PipelineSpec;x,y:Tensor;folds:openArray[FoldIndices];
+                              score:ScoreFn;seed=0'u64):CrossValidationResult =
+  ## Explicit potentially partial folds, including holdout and time series.
+  checkXY(x,y)
+  if score==nil: raise newException(ValueError,"missing scoring function")
+  validatePipelineSplits(folds,x.shape[0])
+  evaluateSplits(spec,x,y,folds,score,seed)
+
+proc crossValidateTimeSeriesPipeline*(spec:PipelineSpec;x,y:Tensor;nSplits:int;score:ScoreFn;
+                                      testSize=0;gap=0;maxTrainSize=0;minTrainSize=1;
+                                      seed=0'u64):CrossValidationResult =
+  checkXY(x,y)
+  evaluatePipelineSplits(spec,x,y,timeSeriesFoldIndices(x.shape[0],nSplits,testSize,
+    gap,maxTrainSize,minTrainSize),score,seed)
+
+type OutOfFoldPredictions* = object
+  rows*,foldIds*:seq[int] # ascending original row order, zero-based
+  predictions*,truth*:Tensor # [held,C] and [held,1]
+
+proc outOfFoldPredict*(spec:PipelineSpec;x,y:Tensor;folds:openArray[FoldIndices];
+                       seed=0'u64):OutOfFoldPredictions =
+  ## Returns only covered rows, never fills untested rows with fake zeros.
+  ## Predictors must expose the same output columns in every fold.
+  checkXY(x,y)
+  let n=x.shape[0]
+  validatePipelineSplits(folds,n)
+  var owners=newSeq[int](n)
+  var positions=newSeq[int](n)
+  for f,s in folds:
+    for row in s.test: owners[row]=f+1
+  for i,f in owners:
+    if f>0:
+      positions[i]=result.rows.len
+      result.rows.add(i)
+      result.foldIds.add(f-1)
+  let xc=x.contiguous; let yc=y.contiguous
+  result.truth=gather(yc,result.rows)
+  let rng=newRng(seed)
+  var width=0
+  for f in folds:
+    let fitSeed=uint64(rng.nextU32()) or (uint64(rng.nextU32()) shl 32)
+    let m=fitOwnedPipeline(spec,gather(xc,f.train),gather(yc,f.train),newRng(fitSeed))
+    let pred=m.predict(gather(xc,f.test)).contiguous
+    let d=if pred.shape.len==1: 1 else: pred.shape[1]
+    if d<1 or (width>0 and d!=width): raise newException(ValueError,"inconsistent fold output width")
+    if width==0:
+      width=d
+      result.predictions=empty([result.rows.len,d])
+    for i,row in f.test:
+      copyMem(offsetPtr(result.predictions.basePtr,positions[row]*d),
+              offsetPtr(pred.basePtr,i*d),d*sizeof(Scalar))
 
 proc crossValidatePipeline*(spec:PipelineSpec;x,y:Tensor;k:int;score:ScoreFn;
                             mode=cvKFold;groups:Tensor=nil;seed=0'u64;
