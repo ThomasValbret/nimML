@@ -566,3 +566,46 @@ out("incremental_statistics.json",[
     incremental_bayes("gaussian_offset_singleton",1e8+24*ix,np.where(np.arange(len(ix))==0,-7,3),1e8+24*iq,[-7,3,18],1,"gaussian",2.),
     incremental_bayes("multinomial_fractional_empty",mx,my,mq,[-9,4,22],5,"multinomial",.4),
     incremental_bayes("multinomial_balanced",mx[:22],my[:22],mq,[-9,4],1,"multinomial",2.)])
+
+# Logistic L1/L2: independently fitted sklearn SAGA, using the same mean
+# likelihood convention (C = 1/(N*alpha)). Center in FP64 but never rescale.
+from sklearn.linear_model import LogisticRegression
+lrng=np.random.default_rng(SEED+24)
+def logistic_case(name,x,y,q,alpha,ratio,intercept=True):
+    x,q=f32(x),f32(q); y=np.asarray(y,dtype=int)
+    center=x.mean(axis=0) if intercept else np.zeros(x.shape[1])
+    fit=LogisticRegression(solver="saga",C=1/(len(x)*alpha),l1_ratio=ratio,
+                           fit_intercept=intercept,tol=1e-12,max_iter=200000,random_state=42)
+    fit.fit(x-center,y)
+    assert fit.n_iter_.max()<fit.max_iter,name
+    w=fit.coef_
+    z=(x-center)@w.T+fit.intercept_
+    idx=np.searchsorted(fit.classes_,y)
+    if len(fit.classes_)==2:
+        loss=np.logaddexp(0,np.where(idx==1,-z[:,0],z[:,0])).mean()
+        residual=(expit(z[:,0])-(idx==1))[:,None]
+    else:
+        loss=(logsumexp(z,axis=1)-z[np.arange(len(y)),idx]).mean()
+        residual=np.exp(z-logsumexp(z,axis=1,keepdims=True))-np.eye(len(fit.classes_))[idx]
+    g=residual.T@(x-center)/len(x)+alpha*(1-ratio)*w
+    kkt=np.max(np.where(w!=0,np.abs(g+alpha*ratio*np.sign(w)),np.maximum(0,np.abs(g)-alpha*ratio)))
+    if intercept: kkt=max(kkt,np.max(np.abs(residual.mean(axis=0))))
+    assert kkt<1e-7,(name,kkt)
+    obj=loss+alpha*ratio*np.abs(w).sum()+alpha*(1-ratio)*(w*w).sum()/2
+    return dict(name=name,x=x,y=y,q=q,alpha=alpha,ratio=ratio,intercept=intercept,
+                classes=fit.classes_,coef=w,objective=obj,prob=fit.predict_proba(q-center),
+                pred=fit.predict(q-center),support=np.flatnonzero(np.max(np.abs(w),axis=0)>1e-7))
+lx=lrng.normal(size=(64,5)); lq=lrng.normal(size=(11,5)); lx[:,-1]=2;lq[:,-1]=2
+ly=np.where(lx[:,0]-0.7*lx[:,1]+.3*lrng.normal(size=len(lx))>.1,17,-5)
+lm=np.array([-5,17,29])[np.argmax(lx[:,:3]+lrng.normal(scale=.25,size=(len(lx),3)),axis=1)]
+wide=lrng.normal(size=(16,25)); wq=lrng.normal(size=(7,25)); wy=np.where(wide[:,0]+wide[:,2]>0,2,9)
+offset=1e8+24*lx; oq=1e8+24*lq
+out("regularized_logistic.json",[
+    logistic_case("binary_l1_constant",lx,ly,lq,.13,1.),
+    logistic_case("binary_mixed",lx,ly,lq,.15,.45),
+    logistic_case("binary_ridge",lx,ly,lq,.1,0.),
+    logistic_case("multiclass_mixed",lx,lm,lq,.12,.6),
+    logistic_case("multiclass_l1",lx,lm,lq,.07,1.),
+    logistic_case("multiclass_ridge",lx,lm,lq,.1,0.),
+    logistic_case("wide_no_intercept",wide,wy,wq,.18,.6,False),
+    logistic_case("offset_binary",offset,ly,oq,1.5,.4)])

@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning,regularized_regression,incremental_statistics]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning,regularized_regression,incremental_statistics,regularized_logistic]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -110,6 +110,12 @@ proc lassoSelectorStep*(alpha=0.1;maxFeatures=0;minAbsCoefficient=0.0;
                         maxSweeps=1000;tolerance=1e-7):PreprocessSpec =
   elasticNetSelectorStep(alpha,1.0,maxFeatures,minAbsCoefficient,maxSweeps,tolerance)
 
+proc regularizedLogisticSelectorStep*(alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+                                      minAbsCoefficient=0.0;maxIterations=2000;tolerance=1e-7):PreprocessSpec =
+  PreprocessSpec(kind:ppFeatureSelect,selectionKind:fsElasticNetClassification,
+    components:maxFeatures,selectionAlpha:alpha,selectionL1Ratio:l1Ratio,
+    selectionTolerance:tolerance,selectionMinAbs:minAbsCoefficient,selectionMaxSweeps:maxIterations)
+
 proc kernelPcaStep*(k:int;kernel=kpRbf;gamma=1.0):PreprocessSpec =
   PreprocessSpec(kind:ppKernelPCA,components:k,kernelKind:kernel,projectionGamma:gamma)
 proc randomProjectionStep*(k:int;kind=rpGaussian;seed=0'u64):PreprocessSpec =
@@ -181,6 +187,9 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
             fitMrmrSelector(features,target,step.components,task,step.miBins,step.miBinning,step.miRedundancyWeight)
           of fsElasticNetRegression:
             fitElasticNetSelector(features,target,step.selectionAlpha,step.selectionL1Ratio,step.components,
+              step.selectionMinAbs,step.selectionMaxSweeps,step.selectionTolerance)
+          of fsElasticNetClassification:
+            fitRegularizedLogisticSelector(features,target,step.selectionAlpha,step.selectionL1Ratio,step.components,
               step.selectionMinAbs,step.selectionMaxSweeps,step.selectionTolerance)
         FittedStep(kind:ppFeatureSelect,selector:selector)
       of ppKernelPCA: FittedStep(kind:ppKernelPCA,kernelPca:fitKernelPCA(features,step.components,step.kernelKind,step.projectionGamma))
@@ -434,6 +443,7 @@ proc gradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
 proc builtin[T](m:T;mode=false):FittedBuiltin =
   when T is OnlineLinear: result.width=m.onlineWidth
   elif T is RegularizedRegression: result.width=m.regularizedWidth
+  elif T is RegularizedLogistic: result.width=m.regularizedLogisticWidth
   elif T is IncrementalGaussianNB or T is IncrementalMultinomialNB: result.width=m.incrementalWidth
   else: result.width=classicWidth(m)
   result.mode=mode
@@ -481,6 +491,11 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
     result.kind=cmRegularizedRegression
     codecCheck(m.regularizedConverged,"nonconverged regularized pipeline")
     result.predictor=proc(x:Tensor):Tensor=regularizedPredict(m,x)
+  elif T is RegularizedLogistic:
+    result.kind=cmRegularizedLogistic
+    codecCheck(m.regularizedLogisticConverged,"nonconverged regularized logistic pipeline")
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictRegularizedLogisticProba(m,x) else: predictRegularizedLogistic(m,x)
   elif T is IncrementalGaussianNB:
     result.kind=cmIncrementalGaussianNB
     codecCheck(m.incrementalSampleCount>0,"unfitted incremental Gaussian pipeline")
@@ -618,7 +633,7 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
 
 proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   let kind=r.readTag(); let mode=r.getBool()
-  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB],"invalid pipeline estimator mode")
+  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic],"invalid pipeline estimator mode")
   case kind
   of cmLinear: builtin(r.decodeClassicPayload(LinearRegression))
   of cmLogistic: builtin(r.decodeClassicPayload(LogisticRegression),mode)
@@ -633,6 +648,7 @@ proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   of cmBoostClassifier: builtin(r.decodeClassicPayload(GradientBoostClassifier))
   of cmOnlineLinear: builtin(r.decodeClassicPayload(OnlineLinear),mode)
   of cmRegularizedRegression: builtin(r.decodeClassicPayload(RegularizedRegression))
+  of cmRegularizedLogistic: builtin(r.decodeClassicPayload(RegularizedLogistic),mode)
   of cmIncrementalGaussianNB: builtin(r.decodeClassicPayload(IncrementalGaussianNB),mode)
   of cmIncrementalMultinomialNB: builtin(r.decodeClassicPayload(IncrementalMultinomialNB),mode)
   else: raise newException(ClassicFormatError,"unsupported pipeline estimator kind")
@@ -738,3 +754,15 @@ proc persistentIncrementalMultinomialNBEstimator*(batchSize=256;alpha=1.0;probab
   let ids=classes
   result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
     builtin(fitIncrementalMultinomialNB(x,y,batchSize,alpha,classes=ids),probabilities)
+
+proc regularizedLogisticEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;probabilities=false;
+                                   maxIterations=2000;tolerance=1e-7):EstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):PredictFn =
+    let model=fitRegularizedLogistic(x,y,alpha,l1Ratio,fitIntercept,maxIterations,tolerance)
+    if not model.regularizedLogisticConverged: raise newException(ValueError,"regularized logistic estimator did not converge")
+    result=proc(q:Tensor):Tensor =
+      if probabilities: predictRegularizedLogisticProba(model,q) else: predictRegularizedLogistic(model,q)
+proc persistentRegularizedLogisticEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;probabilities=false;
+                                             maxIterations=2000;tolerance=1e-7):PersistentEstimatorFactory =
+  result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitRegularizedLogistic(x,y,alpha,l1Ratio,fitIntercept,maxIterations,tolerance),probabilities)
