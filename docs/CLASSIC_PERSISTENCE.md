@@ -39,6 +39,7 @@ use a new version, not reinterpret v1 fields.
 | KernelPCA | Training features, centered kernel statistics, positive spectrum, normalized eigenvectors (tag 25) |
 | RandomProjection | Projection kind, FP64 weights (tag 26) |
 | RandomFourierFeatures | RBF gamma, FP64 frequencies and phases (tag 27) |
+| Nystrom | Kernel kind, gamma, landmarks, FP64 normalization basis and spectrum (tag 28) |
 | KNN | Training feature and target tensors, k |
 | GaussianNB, MultinomialNB | Classes, means/variances or FP64 log probabilities, priors |
 | DecisionTree, RandomForest | Fitted feature width, tree kind, depth and split metadata, ordered nodes/trees |
@@ -183,14 +184,15 @@ count followed by elements. Counts are nonnegative. Ordered fields below:
 | 14 Boost regressor | I width, I depth, G rate, G initial, L(G) history, I tree count + tree payloads |
 | 15 Boost classifier | I width, I depth, G rate, L(I) classes, L(G) initial, L(G) history, I tree count + tree payloads |
 | 16 Temperature | I width, G temperature, G beforeNll, G afterNll |
-| 17 Pipeline | I inputWidth, I transformedWidth, I step count, repeated uint32 step tag + payload (9/10/11/24/25/26/27), uint32 estimator tag, B output mode, estimator payload |
+| 17 Pipeline | I inputWidth, I transformedWidth, I step count, repeated uint32 step tag + payload (9/10/11/24/25/26/27/28), uint32 estimator tag, B output mode, estimator payload |
 | 18 Platt | G center, G scale, G slope, G intercept, I iterations, B converged, G initialObjective, G finalObjective |
 | 19 Isotonic | I knot count, repeated G score + G probability |
 | 25 KernelPCA | uint32 kernel kind, G gamma, G grand mean, T32 training features, L(G) row means, L(G) eigenvalues, T64 normalized eigenvectors |
 | 26 RandomProjection | uint32 projection kind, T64 weights |
 | 27 RandomFourierFeatures | G gamma, T64 frequencies, L(G) phases |
+| 28 Nystrom | U32 kernel kind, G gamma, T32 landmarks, T64 basis, L(G) positive spectrum |
 
-Tags 25–27 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
+Tags 25–28 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
 
 Node = B leaf; when leaf, F value; otherwise I feature index, F threshold,
 then left and right node in preorder. Diagnostics = I count followed by

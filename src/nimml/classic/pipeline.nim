@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections]
+import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -17,11 +17,13 @@ type
     predictor:PredictFn
     encoder:BuiltinEncoder
   PersistentEstimatorFactory* = proc(x,y:Tensor;rng:Rng):FittedBuiltin {.closure.}
-  PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA,ppFeatureSelect,ppKernelPCA,ppRandomProjection,ppRandomFourierFeatures
+  PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA,ppFeatureSelect,ppKernelPCA,ppRandomProjection,ppRandomFourierFeatures,ppNystrom
   PreprocessSpec* = object
     kind*:PreprocessKind
     components*:int
     pcaSolver*:PcaSolver
+    pcaBatchSize*:int # zero selects the existing batch PCA
+    landmarkCount*:int
     selectionKind*:FeatureSelectionKind
     varianceThreshold*:float64
     miBins*:int
@@ -44,6 +46,7 @@ type
     of ppKernelPCA: kernelPca:KernelPCA
     of ppRandomProjection: projection:RandomProjection
     of ppRandomFourierFeatures: fourier:RandomFourierFeatures
+    of ppNystrom: nystrom:Nystrom
   FittedPipeline* = ref object
     inputWidth:int
     transformedWidth:int
@@ -61,6 +64,10 @@ proc minMaxStep*():PreprocessSpec = PreprocessSpec(kind:ppMinMax)
 proc pcaStep*(components:int;solver=pcaAuto):PreprocessSpec =
   if components<1: raise newException(ValueError,"PCA step needs positive component count")
   PreprocessSpec(kind:ppPCA,components:components,pcaSolver:solver)
+
+proc incrementalPcaStep*(components:int;batchSize=256):PreprocessSpec =
+  if components<1 or batchSize<1: raise newException(ValueError,"invalid incremental PCA step")
+  PreprocessSpec(kind:ppPCA,components:components,pcaBatchSize:batchSize)
 
 proc varianceSelectorStep*(threshold=0.0):PreprocessSpec =
   PreprocessSpec(kind:ppFeatureSelect,selectionKind:fsVariance,varianceThreshold:threshold)
@@ -88,6 +95,10 @@ proc randomProjectionStep*(k:int;kind=rpGaussian;seed=0'u64):PreprocessSpec =
   PreprocessSpec(kind:ppRandomProjection,components:k,projectionKind:kind,projectionSeed:seed)
 proc randomFourierStep*(k:int;gamma=1.0;seed=0'u64):PreprocessSpec =
   PreprocessSpec(kind:ppRandomFourierFeatures,components:k,projectionGamma:gamma,projectionSeed:seed)
+
+proc nystromStep*(landmarks,k:int;kernel=kpRbf;gamma=1.0;seed=0'u64):PreprocessSpec =
+  if landmarks<1 or k<1 or k>landmarks: raise newException(ValueError,"invalid Nyström step")
+  PreprocessSpec(kind:ppNystrom,landmarkCount:landmarks,components:k,kernelKind:kernel,projectionGamma:gamma,projectionSeed:seed)
 
 proc pipeline*(steps:openArray[PreprocessSpec]; estimator:EstimatorFactory):PipelineSpec =
   if estimator==nil: raise newException(ValueError,"pipeline requires an estimator factory")
@@ -118,6 +129,7 @@ proc apply(s:FittedStep;x:Tensor):Tensor =
   of ppKernelPCA: kernelPcaTransform(s.kernelPca,x)
   of ppRandomProjection: randomProjectionTransform(s.projection,x)
   of ppRandomFourierFeatures: randomFourierTransform(s.fourier,x)
+  of ppNystrom: nystromTransform(s.nystrom,x)
 
 proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline =
   if (spec.estimator==nil)==(spec.persistent==nil):
@@ -128,7 +140,11 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
     let fitted=case step.kind
       of ppStandardize: FittedStep(kind:ppStandardize,standard:fitStandardizeMatrix(features))
       of ppMinMax: FittedStep(kind:ppMinMax,minmax:fitMinMaxMatrix(features))
-      of ppPCA: FittedStep(kind:ppPCA,pca:fitPCA(features,step.components,step.pcaSolver))
+      of ppPCA:
+        if step.pcaBatchSize<0: raise newException(ValueError,"invalid PCA batch size")
+        let m=if step.pcaBatchSize>0: fitIncrementalPCA(features,step.components,step.pcaBatchSize)
+              else: fitPCA(features,step.components,step.pcaSolver)
+        FittedStep(kind:ppPCA,pca:m)
       of ppFeatureSelect:
         let selector=case step.selectionKind
           of fsVariance: fitVarianceSelector(features,step.varianceThreshold)
@@ -144,6 +160,7 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
       of ppKernelPCA: FittedStep(kind:ppKernelPCA,kernelPca:fitKernelPCA(features,step.components,step.kernelKind,step.projectionGamma))
       of ppRandomProjection: FittedStep(kind:ppRandomProjection,projection:fitRandomProjection(features,step.components,step.projectionKind,step.projectionSeed))
       of ppRandomFourierFeatures: FittedStep(kind:ppRandomFourierFeatures,fourier:fitRandomFourierFeatures(features,step.components,step.projectionGamma,step.projectionSeed))
+      of ppNystrom: FittedStep(kind:ppNystrom,nystrom:fitNystrom(features,step.landmarkCount,step.components,step.kernelKind,step.projectionGamma,step.projectionSeed))
     features=fitted.apply(features)
     result.steps.add(fitted)
   result.transformedWidth=features.shape[1]
@@ -511,6 +528,9 @@ proc stepWidth(s:FittedStep;width:int):int =
   of ppRandomFourierFeatures:
     codecCheck(s.fourier.fourierWidth==width,"Fourier pipeline width mismatch")
     s.fourier.fourierComponents
+  of ppNystrom:
+    codecCheck(s.nystrom.nystromWidth==width,"Nyström pipeline width mismatch")
+    s.nystrom.nystromComponents
 
 proc classicWidth*(p:FittedPipeline):int =
   codecCheck(p.isPersistable and p.inputWidth>0 and p.transformedWidth>0,
@@ -538,6 +558,8 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
       w.writeTag(cmRandomProjection); w.encodeClassicPayload(s.projection)
     of ppRandomFourierFeatures:
       w.writeTag(cmRandomFourierFeatures); w.encodeClassicPayload(s.fourier)
+    of ppNystrom:
+      w.writeTag(cmNystrom); w.encodeClassicPayload(s.nystrom)
   w.writeTag(p.builtin.kind); w.putBool(p.builtin.mode)
   p.builtin.encoder(w)
 
@@ -573,6 +595,7 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):Fitte
       of cmKernelPCA: FittedStep(kind:ppKernelPCA,kernelPca:r.decodeClassicPayload(KernelPCA))
       of cmRandomProjection: FittedStep(kind:ppRandomProjection,projection:r.decodeClassicPayload(RandomProjection))
       of cmRandomFourierFeatures: FittedStep(kind:ppRandomFourierFeatures,fourier:r.decodeClassicPayload(RandomFourierFeatures))
+      of cmNystrom: FittedStep(kind:ppNystrom,nystrom:r.decodeClassicPayload(Nystrom))
       else: raise newException(ClassicFormatError,"unsupported pipeline transform")
     width=stepWidth(step,width)
     result.steps.add(step)

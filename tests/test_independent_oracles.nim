@@ -340,13 +340,41 @@ proc multivariateCase(c:JsonNode) =
     for j,f in restored.selectedFeatures:
       near(z.basePtr[i*k+j],x.basePtr[i*x.shape[1]+f],0,0)
 
+proc scalableCase(c:JsonNode) =
+  let x=tensor(c["x"]); let q=tensor(c["q"]); let k=c["k"].getInt
+  var a,b:Tensor
+  if c["kind"].getStr=="incremental":
+    let m=fitIncrementalPCA(x,k,c["batch"].getInt)
+    near(m.totalVar,c["total"].getFloat,1e-8,1e-11)
+    for i in 0..<k: near(m.explained[i],c["ratios"][i].getFloat,1e-10,1e-10)
+    for i in 0..<m.mean.numel: near(m.mean.basePtr[i],float32(c["mean"][i].getFloat),0,0)
+    a=m.pcaTransform(x); b=m.pcaTransform(q)
+    let restored=decodeClassicModel(encodeClassicModel(m),PCA).pcaTransform(q)
+    for i in 0..<b.numel: near(restored.basePtr[i],b.basePtr[i],0,0)
+  else:
+    let kind=if c["kernel"].getStr=="linear": kpLinear else: kpRbf
+    let m=fitNystromLandmarks(x,k,kind,c["gamma"].getFloat)
+    for i in 0..<k: near(m.nystromEigenvalues[i],c["spectrum"][i].getFloat,1e-10,1e-10)
+    a=m.nystromTransform(x); b=m.nystromTransform(q)
+    let restored=decodeClassicModel(encodeClassicModel(m),Nystrom).nystromTransform(q)
+    for i in 0..<b.numel: near(restored.basePtr[i],b.basePtr[i],0,0)
+  let n=x.shape[0]; let total=n+q.shape[0]
+  var scale=1.0
+  for i in 0..<total: scale=max(scale,abs(c["gram"][i][i].getFloat))
+  for i in 0..<total:
+    let u=if i<n: a else: b
+    for j in 0..<total:
+      let v=if j<n: a else: b
+      near(gramEntry(u,v,(if i<n:i else:i-n),(if j<n:j else:j-n)),
+           c["gram"][i][j].getFloat,3e-7*scale,2e-6)
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -361,6 +389,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "anomaly_selection": anomalySelectionCase(c)
         of "projections": projectionCase(c)
         of "multivariate_selection": multivariateCase(c)
+        of "scalable_projections": scalableCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)

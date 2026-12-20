@@ -409,3 +409,33 @@ out("multivariate_selection.json",[
     mi_case("uniform_regression",ux,ux[:,0]**2+.5*ux[:,2],3,7,"uniform","regression",.8),
     mi_case("quantile_ties_classification",qx,np.where(qx[:,0]>3,19,np.where(qx[:,2]<2,-7,42)),3,5,"quantile","classification"),
     mi_case("large_offset_quantile",1e8+24*ux,np.where(ux[:,0]>0,40,-9),2,8,"quantile","classification",1.3)])
+
+# Streaming covariance PCA is compared to direct full SVD, not another
+# covariance accumulator. Nyström references use independently computed
+# kernel matrices and spectral pseudoinverse (Gram avoids arbitrary signs).
+srng=np.random.default_rng(SEED+20)
+def streaming_case(name,x,q,k,batch):
+    x,q=f32(x),f32(q)
+    m=PCA(n_components=k,svd_solver="full").fit(x)
+    z=np.vstack([m.transform(x),m.transform(q)])
+    return dict(name=name,kind="incremental",x=x,q=q,k=k,batch=batch,
+                ratios=m.explained_variance_ratio_,total=np.var(x,axis=0,ddof=1).sum(),
+                mean=m.mean_,gram=z@z.T)
+def nystrom_case(name,l,q,k,kernel,gamma):
+    l,q=f32(l),f32(q)
+    kernel_fn=(lambda a,b: rbf_kernel(a,b,gamma=gamma)) if kernel=="rbf" else (lambda a,b: a@b.T)
+    w=kernel_fn(l,l); c=kernel_fn(np.vstack([l,q]),l)
+    e,v=np.linalg.eigh(w)
+    e=e[-k:][::-1]; v=v[:,-k:][:,::-1]
+    pseudo=(v/e)@v.T
+    return dict(name=name,kind="nystrom",x=l,q=q,k=k,kernel=kernel,gamma=gamma,
+                spectrum=e,gram=c@pseudo@c.T)
+sx=srng.normal(size=(27,5)); sq=srng.normal(size=(7,5))
+sl=srng.normal(size=(9,3)); st=srng.normal(size=(6,3))
+out("scalable_projections.json",[
+    streaming_case("stream_uneven_batches",sx,sq,3,7),
+    streaming_case("stream_offset_single_rows",1e8+24*sx,1e8+24*sq,2,1),
+    streaming_case("stream_wide_short",srng.normal(size=(6,12)),srng.normal(size=(3,12)),3,2),
+    nystrom_case("rbf_full_landmark_rank",sl,st,9,"rbf",.7),
+    nystrom_case("rbf_truncated_rank",sl,st,4,"rbf",.7),
+    nystrom_case("linear_truncated_rank",sl,st,2,"linear",1)])
