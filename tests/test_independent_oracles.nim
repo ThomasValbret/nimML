@@ -486,13 +486,34 @@ proc incrementalCase(c:JsonNode) =
         compare(model.predictIncrementalMultinomialNB(q),c["pred"])
         compare(model.predictIncrementalMultinomialNB(toCSR(q)),c["pred"])
 
+
+proc regularizedLogisticCase(c:JsonNode) =
+  let x=tensor(c["x"]); let y=tensor(c["y"]); let q=tensor(c["q"])
+  let alpha=c["alpha"].getFloat; let ratio=c["ratio"].getFloat
+  let m=fitRegularizedLogistic(x,y,alpha,ratio,c["intercept"].getBool,maxIterations=10000,tolerance=1e-7)
+  check(m.regularizedLogisticConverged,"logistic KKT convergence " & $m.regularizedLogisticKkt)
+  check(m.regularizedLogisticClasses==ints(c["classes"]),"classes")
+  near(m.regularizedLogisticObjective,c["objective"].getFloat,2e-10,2e-9)
+  let w=m.regularizedLogisticCoefficients
+  # Pure multinomial L1 can have nonunique weights; predictions and objective matter.
+  if ratio<1 or m.regularizedLogisticClasses.len==2:
+    for i in 0..<w.shape[0]:
+      for j in 0..<w.shape[1]: near(w.basePtr[i*w.shape[1]+j],c["coef"][i][j].getFloat,2e-6,2e-6)
+  compare(m.predictRegularizedLogisticProba(q),c["prob"],atol=5e-6,rtol=5e-6)
+  compare(m.predictRegularizedLogistic(q),c["pred"])
+  if ratio>0 and (ratio<1 or m.regularizedLogisticClasses.len==2):
+    check(m.regularizedLogisticSelectedFeatures(1e-7)==ints(c["support"]),"feature support")
+  let restored=decodeClassicModel(encodeClassicModel(m),RegularizedLogistic)
+  check(encodeClassicModel(restored)==encodeClassicModel(m),"exact model round trip")
+  compare(restored.predictRegularizedLogisticProba(q),c["prob"],atol=5e-6,rtol=5e-6)
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -511,6 +532,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "online_learning": onlineCase(c)
         of "regularized_regression": regularizedCase(c)
         of "incremental_statistics": incrementalCase(c)
+        of "regularized_logistic": regularizedLogisticCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)
