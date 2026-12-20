@@ -1,0 +1,27 @@
+{
+  "number": 1511,
+  "version": "1e37443cc7d151072ba164e1a415372b8c4a8fd2",
+  "commands": [
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "release",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "bounds",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "sanitize",
+      "all"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
