@@ -24,6 +24,9 @@ type
     pcaSolver*:PcaSolver
     selectionKind*:FeatureSelectionKind
     varianceThreshold*:float64
+    miBins*:int
+    miBinning*:MutualInformationBinning
+    miRedundancyWeight*:float64
     kernelKind*:KernelPcaKind
     projectionKind*:RandomProjectionKind
     projectionGamma*:float64
@@ -67,6 +70,17 @@ proc regressionSelectorStep*(k:int):PreprocessSpec =
 proc classificationSelectorStep*(k:int):PreprocessSpec =
   if k<1: raise newException(ValueError,"selector k must be positive")
   PreprocessSpec(kind:ppFeatureSelect,selectionKind:fsClassification,components:k)
+
+proc mutualInformationStep*(k:int;target=miClassification;bins=16;binning=miQuantile):PreprocessSpec =
+  if k<1: raise newException(ValueError,"selector k must be positive")
+  PreprocessSpec(kind:ppFeatureSelect,
+    selectionKind:(if target==miClassification: fsMIClassification else: fsMIRegression),
+    components:k,miBins:bins,miBinning:binning)
+proc mrmrStep*(k:int;target=miClassification;bins=16;binning=miQuantile;redundancyWeight=1.0):PreprocessSpec =
+  if k<1: raise newException(ValueError,"selector k must be positive")
+  PreprocessSpec(kind:ppFeatureSelect,
+    selectionKind:(if target==miClassification: fsMRMRClassification else: fsMRMRRegression),
+    components:k,miBins:bins,miBinning:binning,miRedundancyWeight:redundancyWeight)
 
 proc kernelPcaStep*(k:int;kernel=kpRbf;gamma=1.0):PreprocessSpec =
   PreprocessSpec(kind:ppKernelPCA,components:k,kernelKind:kernel,projectionGamma:gamma)
@@ -120,6 +134,12 @@ proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline 
           of fsVariance: fitVarianceSelector(features,step.varianceThreshold)
           of fsRegression: fitRegressionSelector(features,target,step.components)
           of fsClassification: fitClassificationSelector(features,target,step.components)
+          of fsMIClassification,fsMIRegression:
+            let task=if step.selectionKind==fsMIClassification: miClassification else: miRegression
+            fitMutualInformationSelector(features,target,step.components,task,step.miBins,step.miBinning)
+          of fsMRMRClassification,fsMRMRRegression:
+            let task=if step.selectionKind==fsMRMRClassification: miClassification else: miRegression
+            fitMrmrSelector(features,target,step.components,task,step.miBins,step.miBinning,step.miRedundancyWeight)
         FittedStep(kind:ppFeatureSelect,selector:selector)
       of ppKernelPCA: FittedStep(kind:ppKernelPCA,kernelPca:fitKernelPCA(features,step.components,step.kernelKind,step.projectionGamma))
       of ppRandomProjection: FittedStep(kind:ppRandomProjection,projection:fitRandomProjection(features,step.components,step.projectionKind,step.projectionSeed))

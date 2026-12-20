@@ -35,7 +35,7 @@ use a new version, not reinterpret v1 fields.
 | Agglomerative | Sample count, linkage and validated dendrogram (tag 21) |
 | IsolationForest | Validated flat isolation trees and harmonic correction parameters (tag 22) |
 | LocalOutlierFactor | Copied fit features, k, k-distances, local reachability densities, fit scores (tag 23) |
-| FeatureSelector | Original width, selection kind, selected IDs and per-column scores (tag 24) |
+| FeatureSelector | Original width, selection kind, selected IDs and per-column scores (tag 24); MI/mRMR kinds append to the enum; scores are relevance in nats |
 | KernelPCA | Training features, centered kernel statistics, positive spectrum, normalized eigenvectors (tag 25) |
 | RandomProjection | Projection kind, FP64 weights (tag 26) |
 | RandomFourierFeatures | RBF gamma, FP64 frequencies and phases (tag 27) |

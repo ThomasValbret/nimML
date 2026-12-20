@@ -42,7 +42,8 @@ jobs:
   test-arm:
     # M8: qualification portable aarch64 (pas de profil AVX2 ici).
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    # Lot 18 ARM64 reached the 30-minute ceiling; preserve the full suite.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: jiro4989/setup-nim-action@v2

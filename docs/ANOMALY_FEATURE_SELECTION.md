@@ -123,3 +123,6 @@ independently fitted sklearn Isolation Forest classification AUC on
 clear anomalies, and NumPy/sklearn variance and effect sizes.
 Exact deterministic score comparison across 1 and 4 threads is included.
 The corpus is finite: it does not establish accuracy on unseen real data.
+
+For nonlinear relevance and greedy pairwise redundancy reduction (MI/mRMR),
+see [information-theoretic feature selection](MULTIVARIATE_SELECTION.md).

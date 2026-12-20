@@ -7,10 +7,11 @@ can run separately from the PR under review, including on an Omnitest host.
 Lot 16 integrates that branch and adds exact clustering reference cases.
 Lot 17 adds anomaly detection and feature-selection cases.
 Lot 18 adds exact and randomized projection references.
+Lot 19 adds empirical MI and mRMR selection references.
 
 ## Corpus and oracle conventions
 
-The seven small JSON datasets in `tests/fixtures/independent_oracles/` are
+The eight small JSON datasets in `tests/fixtures/independent_oracles/` are
 self-contained. All feature inputs are rounded to the binary32 values NimML
 actually receives. References are calculated in binary64, then checked against
 NimML with explicit absolute/relative tolerances. An input fingerprint manifest
@@ -25,7 +26,8 @@ is checked before each run. Expected results are never recalculated by NimML.
 | clustering.json | 3 | sklearn DBSCAN, silhouette, Davies–Bouldin, adjusted Rand, normalized mutual information; SciPy single/complete/average/Ward linkage and cuts |
 | anomaly_selection.json | 4 | sklearn LOF train/novelty, Isolation Forest ranking on synthetic anomalies (different RNG), NumPy variance, sklearn regression/ANOVA effect sizes |
 | projections.json | 4 | sklearn KernelPCA centered train/query Gram and spectrum, analytical RBF and linear Gram with sklearn randomized feature-map quality references |
-| **Total** | **38** | |
+| multivariate_selection.json | 5 | SciPy rankdata and NumPy binning, sklearn contingency mutual information and independent full-pair greedy mRMR |
+| **Total** | **43** | |
 
 The regression and PCA cases include rank deficiency, underdetermination,
 strong regularization, noise, anisotropy, and large offsets. Evaluation includes
@@ -52,6 +54,9 @@ fold scores come from an independent sklearn pipeline. The KNN query is repeated
 - Kernel PCA compares spectra and train/query Gram, including tiny gamma and
   large linear offsets; random projections and Fourier features compare bounded
   Gram approximation error, not identical draws across RNG implementations.
+- MI and mRMR compare empirical relevance, selected columns and persistence
+  with independently binned sklearn contingency tables and a full pairwise
+  reference (classification, regression, ties, high offsets and redundancy).
 - Artifact round trips are checked against the same external predictions.
 - Iris: sklearn's bundled Fisher Iris dataset; 120 train rows and 30 held-out
   rows (every fifth row), fixed split, class IDs remapped.
@@ -82,7 +87,7 @@ The runner uses the repository's existing supported sanitizer flags (including
 its existing Nim-specific UBSan null exclusion and leak-detection setting).
 Override the compiler via `NIM=/path/to/nim`; `NIMML_QA_PARALLEL_BUILD`
 defaults to 4. Each profile has a separate build directory. Select
-`evaluation`, `numerics`, `estimators` `neural` `clustering` `anomaly_selection` or `projections` in place of `all`
+`evaluation`, `numerics`, `estimators` `neural` `clustering` `anomaly_selection` `projections` or `multivariate_selection` in place of `all`
 to run only that category. Each successful case prints its name, thread
 budget and backend. Any assertion or compilation failure exits nonzero.
 

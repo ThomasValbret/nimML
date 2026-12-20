@@ -367,3 +367,45 @@ out("projections.json",[
     kernel_case("linear_offset",1e8+24*px,1e8+24*pq,2,"linear",1),
     kernel_case("rbf_small_gamma",px,pq,2,"rbf",1e-8),
     approx_case("random_gram_quality",rng.normal(size=(6,4)),.4)])
+
+# Empirical binned MI, rather than sklearn's continuous kNN estimator.
+# Independent factorization via np.unique/rankdata; sklearn contingency MI.
+from scipy.stats import rankdata
+from sklearn.metrics import mutual_info_score
+def mi_codes(v,bins,mode):
+    if mode=="discrete":
+        return np.unique(v,return_inverse=True)[1]
+    if np.min(v)==np.max(v): return np.zeros(len(v),dtype=int)
+    if mode=="uniform":
+        return np.minimum(bins-1,np.floor(bins*(v-v.min())/(v.max()-v.min())).astype(int))
+    return np.minimum(bins-1,np.floor(bins*(rankdata(v,method="average")-.5)/len(v)).astype(int))
+def mi_case(name,x,y,k,bins,mode,target,weight=1):
+    x,y=f32(x),f32(y)
+    cols=np.column_stack([mi_codes(x[:,j],bins,mode) for j in range(x.shape[1])])
+    labels=np.unique(y,return_inverse=True)[1] if target=="classification" else mi_codes(y,bins,mode)
+    scores=np.array([mutual_info_score(cols[:,j],labels) for j in range(x.shape[1])])
+    pairs=np.array([[mutual_info_score(cols[:,i],cols[:,j]) for j in range(x.shape[1])] for i in range(x.shape[1])])
+    # Max-anchored numerical tie rule; exact full redundancy matrix here is
+    # intentionally independent of NimML's streaming selected-column updates.
+    def choose(w):
+        done=[]
+        for i in range(k):
+            candidates=[j for j in range(len(scores)) if j not in done]
+            vals={j:scores[j]-(w*np.mean(pairs[j,done]) if done else 0) for j in candidates}
+            peak=max(vals.values())
+            done.append(min(j for j in candidates if peak-vals[j]<=1e-12*max(1,w)))
+        return sorted(done)
+    return dict(name=name,x=x,y=y,k=k,bins=bins,mode=mode,target=target,weight=weight,
+                relevance=scores,mi=choose(0),mrmr=choose(weight))
+bits=np.array([[a,b,c] for a in range(2) for b in range(2) for c in range(2)]*4)
+bx=np.c_[bits[:,0],bits[:,0],bits[:,1],bits[:,2],np.ones(len(bits))]
+tx=np.array([-4,-3,-2,-1,1,2,3,4],dtype=float)
+ux=rng.normal(size=(48,5))
+ux[:,1]=ux[:,0]*3
+qx=rng.integers(0,7,size=(49,5)).astype(float);qx[:,1]=qx[:,0];qx[:,4]=1
+out("multivariate_selection.json",[
+    mi_case("duplicate_complementary_bits",bx,20*bits[:,0]+7*bits[:,1]-11,2,4,"discrete","classification"),
+    mi_case("nonlinear_discrete_regression",np.c_[tx,tx**2,np.ones(8)],tx**2,2,8,"discrete","regression"),
+    mi_case("uniform_regression",ux,ux[:,0]**2+.5*ux[:,2],3,7,"uniform","regression",.8),
+    mi_case("quantile_ties_classification",qx,np.where(qx[:,0]>3,19,np.where(qx[:,2]<2,-7,42)),3,5,"quantile","classification"),
+    mi_case("large_offset_quantile",1e8+24*ux,np.where(ux[:,0]>0,40,-9),2,8,"quantile","classification",1.3)])

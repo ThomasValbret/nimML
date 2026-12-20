@@ -319,13 +319,34 @@ proc projectionCase(c:JsonNode) =
         near(gramEntry(g,g,i,j),c["gram"][i][j].getFloat,tol*scale,0)
         near(gramEntry(a,a,i,j),c["gram"][i][j].getFloat,tol*scale,0)
 
+proc multivariateCase(c:JsonNode) =
+  let x=tensor(c["x"]); let y=tensor(c["y"]); let k=c["k"].getInt; let bins=c["bins"].getInt
+  let target=if c["target"].getStr=="classification": miClassification else: miRegression
+  let binning=case c["mode"].getStr
+    of "discrete": miDiscrete
+    of "uniform": miUniform
+    else: miQuantile
+  let scores=mutualInformationFeatureScores(x,y,target,bins,binning)
+  for i,v in scores: near(v,c["relevance"][i].getFloat,1e-12,1e-12)
+  let mi=fitMutualInformationSelector(x,y,k,target,bins,binning)
+  let mrmr=fitMrmrSelector(x,y,k,target,bins,binning,c["weight"].getFloat)
+  check(mi.selectedFeatures==ints(c["mi"]),"MI greedy ranking")
+  check(mrmr.selectedFeatures==ints(c["mrmr"]),"mRMR independent greedy ranking")
+  check(mrmr.featureScores==scores,"mRMR relevance semantics")
+  let restored=decodeClassicModel(encodeClassicModel(mrmr),FeatureSelector)
+  check(restored.featureScores==scores and restored.selectedFeatures==mrmr.selectedFeatures,"mRMR persistence")
+  let z=restored.selectFeatures(x)
+  for i in 0..<x.shape[0]:
+    for j,f in restored.selectedFeatures:
+      near(z.basePtr[i*k+j],x.basePtr[i*x.shape[1]+f],0,0)
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -339,6 +360,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "clustering": clusteringCase(c)
         of "anomaly_selection": anomalySelectionCase(c)
         of "projections": projectionCase(c)
+        of "multivariate_selection": multivariateCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)
