@@ -17,10 +17,11 @@ Lot 28 adds weighted trees, forests and first-order gradient boosting.
 Lot 29 adds weighted Gaussian/multinomial Naive Bayes and linear/RBF squared-hinge SVM.
 Lot 30 adds weighted mergeable standardization and incremental Gaussian/multinomial NB.
 Lot 31 adds weighted nearest neighbors and Lloyd centroid clustering.
+Lot 32 adds weighted online SGD and mini-batch KMeans with per-update reference states.
 
 ## Corpus and oracle conventions
 
-The twenty small JSON datasets in `tests/fixtures/independent_oracles/` are
+The twenty-one small JSON datasets in `tests/fixtures/independent_oracles/` are
 self-contained. All feature inputs are rounded to the binary32 values NimML
 actually receives. References are calculated in binary64, then checked against
 NimML with explicit absolute/relative tolerances. An input fingerprint manifest
@@ -48,7 +49,8 @@ is checked before each run. Expected results are never recalculated by NimML.
 | weighted_nb_svm.json | 11 | NumPy/sklearn weighted Gaussian and multinomial NB, exact active-set dual SVM with independent KKT certificates and sklearn primal linear SVM cross-check |
 | weighted_incremental.json | 12 | independent FP64 batch moments (math.fsum/NumPy), sklearn weighted StandardScaler/Gaussian NB and multinomial batch and partial_fit; fragmented/resumed/merged states |
 | weighted_neighbors.json | 13 | NumPy/math.fsum full-sort weighted KNN and Lloyd; sklearn unit-weight KNN and weighted Lloyd, large offsets, ties, capped iterations |
-| **Total** | **147** | |
+| weighted_online_learning.json | 13 | NumPy/math.fsum weighted mean-gradient steps and historical assignment sums, sklearn weighted MiniBatchKMeans partial_fit, exact per-batch states and resumes |
+| **Total** | **160** | |
 
 The regression and PCA cases include rank deficiency, underdetermination,
 strong regularization, noise, anisotropy, and large offsets. Evaluation includes
@@ -110,11 +112,11 @@ Override the compiler via `NIM=/path/to/nim`; `NIMML_QA_PARALLEL_BUILD`
 defaults to 4. Each profile has a separate build directory. Select
 `evaluation`, `numerics`, `estimators` `neural` `clustering` `anomaly_selection` `projections`, `multivariate_selection`, `scalable_projections`, `online_learning`,
 `regularized_regression`, `incremental_statistics`, `regularized_logistic` or
-`weighted_linear`, `weighted_evaluation`, `sparse_workflows`, `weighted_ensembles`, `weighted_nb_svm`, `weighted_incremental` or `weighted_neighbors` in place of `all`
+`weighted_linear`, `weighted_evaluation`, `sparse_workflows`, `weighted_ensembles`, `weighted_nb_svm`, `weighted_incremental` `weighted_neighbors` or `weighted_online_learning` in place of `all`
 to run only that category. Each successful case prints its name, thread
 budget and backend. Any assertion or compilation failure exits nonzero.
 
-Each profile checks the 147 cases in three contexts: scalar 1 thread,
+Each profile checks the 160 cases in three contexts: scalar 1 thread,
 scalar 4 threads, automatic ISA 4 threads. The source does not infer a
 particular ISA merely from the automatic backend. A successful local x86
 run does not imply a native ARM64 qualification; rerun the same corpus
@@ -135,6 +137,7 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_weighted_ensemble
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_weighted_nb_svm_oracles.py
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_weighted_incremental_oracles.py
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_weighted_neighbors_oracles.py
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_weighted_online_oracles.py
 sha256sum -c tests/fixtures/independent_oracles/SHA256SUMS
 ```
 

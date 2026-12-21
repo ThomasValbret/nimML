@@ -42,6 +42,8 @@ template modelTag(T:typedesc):ClassicModelTag =
   elif T is RandomFourierFeatures: cmRandomFourierFeatures
   elif T is Nystrom: cmNystrom
   elif T is OnlineLinear: cmOnlineLinear
+  elif T is WeightedOnlineLinear: cmWeightedOnlineLinear
+  elif T is WeightedMiniBatchKMeans: cmWeightedMiniBatchKMeans
   elif T is MiniBatchKMeans: cmMiniBatchKMeans
   elif T is RegularizedRegression: cmRegularizedRegression
   elif T is IncrementalStandardizer: cmIncrementalStandardizer
