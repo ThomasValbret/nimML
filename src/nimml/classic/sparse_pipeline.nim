@@ -128,7 +128,7 @@ proc fitSparsePipeline*(spec:SparsePipelineSpec;x:CsrMatrix;y:Tensor;sampleWeigh
   checkSparseXY(x,y)
   if sampleWeight!=nil:
     discard checkedSampleWeights(sampleWeight,x.rows)
-    require(spec.estimator.kind in {sekElasticNet,sekLogistic,sekCustom},"estimator does not support sample weights")
+    require(spec.estimator.kind in {sekElasticNet,sekLogistic,sekMultinomialNB,sekLinearSVM,sekCustom},"estimator does not support sample weights")
   let target=own(y).reshape([x.rows,1])
   let weights=if sampleWeight==nil: nil else: own(sampleWeight).reshape([x.rows,1])
   var a=x
@@ -158,7 +158,8 @@ proc fitSparsePipeline*(spec:SparsePipelineSpec;x:CsrMatrix;y:Tensor;sampleWeigh
     require(e.classOrder.len==0 or m.regularizedLogisticClasses==e.classOrder,"sparse classifier class order mismatch")
     result=FittedSparsePipeline(kind:sekLogistic,logistic:m)
   of sekMultinomialNB:
-    let m=fitMultinomialNB(a,target,e.alpha)
+    let m=if weights==nil: fitMultinomialNB(a,target,e.alpha)
+          else: fitMultinomialNB(a,target,weights,e.alpha)
     require(e.classOrder.len==0 or m.classes==e.classOrder,"sparse NB class order mismatch")
     result=FittedSparsePipeline(kind:sekMultinomialNB,multinomial:m)
   of sekIncrementalMultinomialNB:
@@ -166,7 +167,11 @@ proc fitSparsePipeline*(spec:SparsePipelineSpec;x:CsrMatrix;y:Tensor;sampleWeigh
     require(e.classOrder.len==0 or m.incrementalClasses==e.classOrder,"sparse incremental NB class order mismatch")
     result=FittedSparsePipeline(kind:sekIncrementalMultinomialNB,incremental:m)
   of sekLinearSVM:
-    result=FittedSparsePipeline(kind:sekLinearSVM,svm:fitLinearSVM(a,target,e.alpha,e.iterations,e.tolerance,e.biasScale,random))
+    let m=if weights==nil: fitLinearSVM(a,target,e.alpha,e.iterations,e.tolerance,e.biasScale,random)
+          else: fitLinearSVM(a,target,weights,e.alpha,e.iterations,e.tolerance,e.biasScale,random)
+    if weights!=nil:
+      for d in m.svmDiagnostics: require(d.converged,"weighted sparse SVM did not converge")
+    result=FittedSparsePipeline(kind:sekLinearSVM,svm:m)
   of sekCustom:
     require(e.custom!=nil,"missing sparse estimator")
     let p=e.custom(a,target,weights,random)

@@ -114,11 +114,15 @@ block:
   let models=[sparsePipeline([sparseNormalizeStep(crnL1)],sparseMultinomialNBEstimator(probabilities=true,classOrder= @[-4,7])),
     sparsePipeline([sparseMaxAbsStep()],sparseIncrementalMultinomialNBEstimator(probabilities=true,classOrder= @[-4,7])),
     sparsePipeline([],sparseLinearSVMEstimator())]
-  for spec in models:
+  for k,spec in models:
     let p=fitSparsePipeline(spec,x,cls)
     let back=decodeClassicModel(encodeClassicModel(p),FittedSparsePipeline)
     close(p.predict(x),back.predict(x),0)
-    rejects: discard fitSparsePipeline(spec,x,cls,w)
+    if k==1:
+      rejects: discard fitSparsePipeline(spec,x,cls,w)
+    else:
+      let weighted=fitSparsePipeline(spec,x,cls,w)
+      close(weighted.predict(x),decodeClassicModel(encodeClassicModel(weighted),FittedSparsePipeline).predict(x),0)
 
 # All split paths gather only training rows/weights, partial OOF is ordered.
 block:

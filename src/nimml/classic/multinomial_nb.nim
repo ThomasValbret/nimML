@@ -1,7 +1,7 @@
 ## Multinomial Naive Bayes for nonnegative counts/features, dense or CSR.
 import std/[math,tables,algorithm]
 import ../core/[alloc,tensor]
-import ../data/class_labels
+import ../data/[class_labels,sample_weights]
 import ../ops/sparse
 import ../parallel/pool
 import ./persist_codec
@@ -57,6 +57,38 @@ proc fitMultinomialNB*(x:CsrMatrix;y:Tensor;alpha=1.0):MultinomialNB =
 
 proc fitMultinomialNB*(x,y:Tensor;alpha=1.0):MultinomialNB =
   fitMultinomialNB(toCSR(x),y,alpha)
+
+proc fitMultinomialNB*(x:CsrMatrix;y:Tensor;sampleWeight:Tensor;alpha=1.0):MultinomialNB =
+  ## Frequency weights: raw mass scales token counts, so the absolute
+  ## pseudo-count alpha retains its meaning and is not rescaled.
+  if x==nil or x.rows<=0 or x.cols<=0 or
+     classify(alpha) in {fcNan,fcInf,fcNegInf} or alpha<=0:
+    raise newException(ValueError,"multinomial NB needs nonempty features and alpha>0")
+  let weight=checkedSampleWeights(sampleWeight,x.rows)
+  let lab=weightedClassRows(y,weight.values,x.rows)
+  for i in 0..<x.nnz:
+    if x.valueAt(i)<0: raise newException(ValueError,"multinomial NB expects nonnegative features")
+  let nc=lab.ids.len; let d=x.cols
+  result=MultinomialNB(width:d,classList:lab.ids,
+    logProb:zerosOf[float64]([nc,d]),logPrior:emptyOf[float64]([nc]))
+  let p=result.logProb.basePtr
+  for r in lab.active:
+    let c=lab.index[r]
+    for i in x.rowStart(r)..<x.rowEnd(r):
+      p[c*d+x.columnAt(i)]+=weight.values[r]*float64(x.valueAt(i))
+  for c in 0..<nc:
+    var sum=0.0
+    for j in 0..<d: sum+=p[c*d+j]
+    let scale=max(alpha,sum)
+    let logDen=ln(scale)+ln(sum/scale+float64(d)*(alpha/scale))
+    result.logPrior.basePtr[c]=ln(lab.mass[c]/weight.total)
+    for j in 0..<d:
+      let v=p[c*d+j]
+      let s=max(alpha,v)
+      p[c*d+j]=ln(s)+ln(alpha/s+v/s)-logDen
+
+proc fitMultinomialNB*(x,y:Tensor;sampleWeight:Tensor;alpha=1.0):MultinomialNB =
+  fitMultinomialNB(toCSR(x),y,sampleWeight,alpha)
 
 proc checkPrediction(m:MultinomialNB;x:CsrMatrix) =
   if m==nil or x==nil or x.cols!=m.width: raise newException(ValueError,"NB feature mismatch")

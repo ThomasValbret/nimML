@@ -3,7 +3,7 @@
 import std/[math, algorithm, tables]
 import ../core/[alloc,tensor]
 import ../ops/sparse
-import ../data/[class_labels,rng]
+import ../data/[class_labels,rng,sample_weights]
 import ../parallel/pool
 import ./persist_codec
 
@@ -75,6 +75,13 @@ proc params(cost,tol,biasScale:float64;maxEpochs:int):tuple[ridge,bias2:float64]
   if not finite(result.ridge) or result.ridge<=0 or not finite(result.bias2):
     raise newException(ValueError,"SVM configuration overflows")
 
+proc weightedRidge(ridge:float64;w:float64):float64 =
+  ## L2 squared hinge with per-observation cost C*w. Use division of
+  ## the existing reciprocal cost, avoiding overflow in C*w.
+  result=ridge/w
+  if not finite(result) or result<=0:
+    raise newException(ValueError,"weighted SVM cost outside representable dual range")
+
 proc modelCount(n:int):int = (if n==2: 1 else: n)
 proc signFor(index,k,nc:int):float64 {.inline.} =
   if index==(if nc==2: 1 else: k): 1.0 else: -1.0
@@ -96,31 +103,47 @@ proc supportCount*(m:KernelSVM):int =
   if m==nil: raise newException(ValueError,"unfitted SVM")
   m.support.shape[0]
 
-proc fitLinear[T](raw:T;y:Tensor;cost:float64;maxEpochs:int;tol,biasScale:float64;rng:Rng):LinearSVM =
+proc fitLinear[T](raw:T;y:Tensor;cost:float64;maxEpochs:int;tol,biasScale:float64;rng:Rng;sampleWeight:Tensor=nil):LinearSVM =
   let x=input(raw,true)
   let n=rows(x); let d=cols(x)
-  let lab=labels(y,n); let nc=lab.ids.len; let nm=modelCount(nc)
+  var lab:tuple[ids,index:seq[int]]
+  var active:seq[int]
   let (ridge,bias2)=params(cost,tol,biasScale,maxEpochs)
+  let weightedFit=sampleWeight!=nil
+  var rowRidge:seq[float64]
+  if not weightedFit:
+    lab=labels(y,n)
+  else:
+    rowRidge=newSeq[float64](n)
+    let weight=checkedSampleWeights(sampleWeight,n)
+    let weighted=weightedClassRows(y,weight.values,n)
+    lab=(weighted.ids,weighted.index)
+    active=weighted.active
+    if lab.ids.len<2: raise newException(ValueError,"weighted SVM needs two positive-mass classes")
+    for i in active: rowRidge[i]=weightedRidge(ridge,weight.values[i])
+  let nc=lab.ids.len; let nm=modelCount(nc)
   result=LinearSVM(ids:lab.ids,width:d,w:zerosOf[float64]([nm,d]),b:zerosOf[float64]([nm]))
   let diag=emptyOf[float64]([n])
-  for r in 0..<n:
-    var q=ridge+bias2
+  let selected=if weightedFit: active.len else: n
+  for i in 0..<selected:
+    let r=if weightedFit: active[i] else: i
+    var q=(if weightedFit: rowRidge[r] else: ridge)+bias2
     for (_,v) in features(x,r): q+=v*v
     diag.basePtr[r]=checked(q)
-  var order=newSeq[int](n)
+  var order=newSeq[int](selected)
   for k in 0..<nm:
     let alpha=zerosOf[float64]([n]); let a=alpha.basePtr
     let w=offsetPtr(result.w.basePtr,k*d)
     var b=0.0
     var stat:SVMDiagnostics
-    for i in 0..<n: order[i]=i
+    for i in 0..<selected: order[i]=if weightedFit: active[i] else: i
     for ep in 1..maxEpochs:
       if rng!=nil: shuffle(rng,order)
       for r in order:
         let s=signFor(lab.index[r],k,nc)
         var v=b
         for (j,f) in features(x,r): v+=w[j]*f
-        let g=checked(s*v-1+a[r]*ridge)
+        let g=checked(s*v-1+a[r]*(if weightedFit: rowRidge[r] else: ridge))
         let next=checked(max(0.0,a[r]-g/diag.basePtr[r]))
         let delta=(next-a[r])*s
         a[r]=next
@@ -128,10 +151,11 @@ proc fitLinear[T](raw:T;y:Tensor;cost:float64;maxEpochs:int;tol,biasScale:float6
           for (j,f) in features(x,r): w[j]=checked(w[j]+delta*f)
           b=checked(b+delta*bias2)
       stat=SVMDiagnostics(epochs:ep)
-      for r in 0..<n:
+      for i in 0..<selected:
+        let r=if weightedFit: active[i] else: i
         var v=b
         for (j,f) in features(x,r): v+=w[j]*f
-        let g=checked(signFor(lab.index[r],k,nc)*v-1+a[r]*ridge)
+        let g=checked(signFor(lab.index[r],k,nc)*v-1+a[r]*(if weightedFit: rowRidge[r] else: ridge))
         stat.maxViolation=max(stat.maxViolation,violation(a[r],g))
       stat.converged=stat.maxViolation<=tol
       if stat.converged: break
@@ -142,6 +166,15 @@ proc fitLinearSVM*(x:Tensor;y:Tensor;cost=1.0;maxEpochs=1000;tol=1e-4;biasScale=
   fitLinear(x,y,cost,maxEpochs,tol,biasScale,rng)
 proc fitLinearSVM*(x:CsrMatrix;y:Tensor;cost=1.0;maxEpochs=1000;tol=1e-4;biasScale=1.0;rng:Rng=nil):LinearSVM =
   fitLinear(x,y,cost,maxEpochs,tol,biasScale,rng)
+
+proc fitLinearSVM*(x:Tensor;y:Tensor;sampleWeight:Tensor;cost=1.0;maxEpochs=1000;
+    tol=1e-4;biasScale=1.0;rng:Rng=nil):LinearSVM =
+  if sampleWeight==nil: raise newException(ValueError,"weighted SVM needs sample weights")
+  fitLinear(x,y,cost,maxEpochs,tol,biasScale,rng,sampleWeight)
+proc fitLinearSVM*(x:CsrMatrix;y:Tensor;sampleWeight:Tensor;cost=1.0;maxEpochs=1000;
+    tol=1e-4;biasScale=1.0;rng:Rng=nil):LinearSVM =
+  if sampleWeight==nil: raise newException(ValueError,"weighted SVM needs sample weights")
+  fitLinear(x,y,cost,maxEpochs,tol,biasScale,rng,sampleWeight)
 
 proc linearScores[T](m:LinearSVM;raw:T;predict:bool):Tensor =
   let x=input(raw,false)
@@ -177,13 +210,34 @@ proc kernel(a,b:ptr UncheckedArray[Scalar];d:int;gamma,bias2:float64):float64 =
     q+=diff*diff
   bias2+(if q==0: 1.0 elif gamma>745.0/q: 0.0 else: exp(-gamma*q))
 
-proc fitKernelSVM*(raw,y:Tensor;cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;
-                   biasScale=1.0;maxKernelBytes=128*1024*1024;rng:Rng=nil):KernelSVM =
+proc fitKernel(raw,y:Tensor;cost,gamma:float64;maxEpochs:int;tol,biasScale:float64;
+    maxKernelBytes:int;rng:Rng;sampleWeight:Tensor):KernelSVM =
   ## Exact dense RBF Gram; reject before allocation if payload exceeds budget.
-  let x=input(raw,true)
-  let n=rows(x); let d=cols(x)
-  let lab=labels(y,n); let nc=lab.ids.len; let nm=modelCount(nc)
+  var x=input(raw,true)
+  let original=rows(x); let d=cols(x)
   let (ridge,bias2)=params(cost,tol,biasScale,maxEpochs)
+  var lab:tuple[ids,index:seq[int]]
+  var rowRidge:seq[float64]
+  let weightedFit=sampleWeight!=nil
+  if not weightedFit:
+    lab=labels(y,original)
+  else:
+    let weight=checkedSampleWeights(sampleWeight,original)
+    let weighted=weightedClassRows(y,weight.values,original)
+    lab.ids=weighted.ids
+    if lab.ids.len<2: raise newException(ValueError,"weighted SVM needs two positive-mass classes")
+    let kept=weighted.active.len
+    # Cap the Gram for positive-mass rows before allocating even the
+    # compact input. All original rows were validated above.
+    if maxKernelBytes<0 or kept>maxKernelBytes div sizeof(float64) div kept:
+      raise newException(ValueError,"SVM Gram exceeds maxKernelBytes")
+    let compact=empty([kept,d])
+    for i,r in weighted.active:
+      copyMem(offsetPtr(compact.basePtr,i*d),offsetPtr(x.basePtr,r*d),d*sizeof(Scalar))
+      lab.index.add(weighted.index[r])
+      rowRidge.add(weightedRidge(ridge,weight.values[r]))
+    x=compact
+  let n=rows(x); let nc=lab.ids.len; let nm=modelCount(nc)
   if not finite(gamma) or gamma<0: raise newException(ValueError,"invalid RBF gamma")
   let g=if gamma==0: 1.0/float64(d) else: gamma
   if maxKernelBytes<0 or n>maxKernelBytes div sizeof(float64) div n:
@@ -206,15 +260,15 @@ proc fitKernelSVM*(raw,y:Tensor;cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;
       if rng!=nil: shuffle(rng,order)
       for r in order:
         let s=signFor(lab.index[r],k,nc)
-        let grad=checked(s*v[r]-1+a[r]*ridge)
-        let next=checked(max(0.0,a[r]-grad/checked(p[r*n+r]+ridge)))
+        let grad=checked(s*v[r]-1+a[r]*(if weightedFit: rowRidge[r] else: ridge))
+        let next=checked(max(0.0,a[r]-grad/checked(p[r*n+r]+(if weightedFit: rowRidge[r] else: ridge))))
         let delta=(next-a[r])*s
         a[r]=next
         if delta!=0:
           for i in 0..<n: v[i]=checked(v[i]+delta*p[r*n+i])
       stat=SVMDiagnostics(epochs:ep)
       for r in 0..<n:
-        let grad=checked(signFor(lab.index[r],k,nc)*v[r]-1+a[r]*ridge)
+        let grad=checked(signFor(lab.index[r],k,nc)*v[r]-1+a[r]*(if weightedFit: rowRidge[r] else: ridge))
         stat.maxViolation=max(stat.maxViolation,violation(a[r],grad))
       stat.converged=stat.maxViolation<=tol
       if stat.converged: break
@@ -233,6 +287,16 @@ proc fitKernelSVM*(raw,y:Tensor;cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;
       copyMem(offsetPtr(result.support.basePtr,q*d),offsetPtr(px,i*d),d*sizeof(Scalar))
       for k in 0..<nm: result.coef.basePtr[k*ns+q]=full.basePtr[k*n+i]
       inc q
+
+
+proc fitKernelSVM*(raw,y:Tensor;cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;
+    biasScale=1.0;maxKernelBytes=128*1024*1024;rng:Rng=nil):KernelSVM =
+  fitKernel(raw,y,cost,gamma,maxEpochs,tol,biasScale,maxKernelBytes,rng,nil)
+
+proc fitKernelSVM*(raw,y:Tensor;sampleWeight:Tensor;cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;
+    biasScale=1.0;maxKernelBytes=128*1024*1024;rng:Rng=nil):KernelSVM =
+  if sampleWeight==nil: raise newException(ValueError,"weighted SVM needs sample weights")
+  fitKernel(raw,y,cost,gamma,maxEpochs,tol,biasScale,maxKernelBytes,rng,sampleWeight)
 
 proc kernelScores(m:KernelSVM;raw:Tensor;predict:bool):Tensor =
   let x=input(raw,false)

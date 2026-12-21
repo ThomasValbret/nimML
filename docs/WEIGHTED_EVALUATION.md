@@ -126,4 +126,4 @@ also check invalid weights, unsupported steps, isolation of nested fits,
 out-of-fold row alignment and mass aggregation. No Python dependencies
 are needed at runtime.
 
-For weighted CART, random forests and first-order gradient boosting, see [weighted ensembles](WEIGHTED_ENSEMBLES.md).
+For weighted CART, random forests and first-order gradient boosting, see [weighted ensembles](WEIGHTED_ENSEMBLES.md). For weighted batch Naive Bayes and SVM see [weighted NB and SVM](WEIGHTED_NB_SVM.md).
