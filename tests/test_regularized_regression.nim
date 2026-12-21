@@ -132,3 +132,63 @@ suite "Regularized regression and embedded selection":
         if threads==1: refBytes=encodeClassicModel(m)
         else: check refBytes==encodeClassicModel(m)
       shutdown(ctx)
+  test "weighted dense and native CSR, integer replication and cross-format inference":
+    let x=matrix(5,3,[0'f32,3,7, 1,0,7, 2,1,7, 0,0,7, 5,2,7])
+    let y=matrix(5,1,[2'f32,4,8,-2,99])
+    let w=matrix(5,1,[1'f32,2,3,1,0])
+    let xr=matrix(7,3,[0'f32,3,7,1,0,7,1,0,7,2,1,7,2,1,7,2,1,7,0,0,7])
+    let yr=matrix(7,1,[2'f32,4,4,8,8,8,-2])
+    let q=matrix(3,3,[0'f32,0,0, 3,2,7, 1,0,7])
+    for intercept in [true,false]:
+      for ratio in [0.0,0.5,1.0]:
+        let refm=fitElasticNet(xr,yr,alpha=0.25,l1Ratio=ratio,fitIntercept=intercept,tolerance=1e-10)
+        let a=fitElasticNet(x,y,w,alpha=0.25,l1Ratio=ratio,fitIntercept=intercept,tolerance=1e-10)
+        let b=fitElasticNet(toCSR(x),y,alpha=0.25,l1Ratio=ratio,fitIntercept=intercept,tolerance=1e-10,sampleWeight=w)
+        for m in [a,b]:
+          check m.regularizedConverged
+          check near(m.regularizedObjective,refm.regularizedObjective,1e-8)
+          for j in 0..<3: check near(m.regularizedCoefficients[j],refm.regularizedCoefficients[j],1e-7)
+          let restored=decodeClassicModel(encodeClassicModel(m),RegularizedRegression)
+          for i in 0..<3:
+            check near(restored.regularizedPredict(toCSR(q)).basePtr[i],refm.regularizedPredict(q).basePtr[i],1e-6)
+            check near(m.regularizedPredict(q).basePtr[i],m.regularizedPredict(toCSR(q)).basePtr[i],1e-6)
+  test "CSR work and memory bound, empty rows and deterministic workers":
+    let n=1000; let d=70000
+    var rows=newSeq[int](n+1); var cols:seq[int]; var vals:seq[float32]
+    let y=empty([n]); let w=empty([n])
+    for i in 0..<n:
+      if i mod 10!=0:
+        cols.add(19); vals.add(float32(i mod 7)-3.5'f32)
+      rows[i+1]=cols.len
+      y.basePtr[i]=if i mod 10!=0: vals[^1]*2+1 else: 1
+      w.basePtr[i]=float32(i mod 4)
+    let x=csrMatrix(n,d,rows,cols,vals)
+    var bytes:string
+    for threads in [1,4]:
+      let ctx=newExecutionContext(threads=threads,deterministic=true)
+      withContext(ctx):
+        let m=fitLasso(x,y,alpha=0.1,sampleWeight=w,maxBytes=10_000_000,maxWork=100_000_000)
+        check m.regularizedConverged
+        check m.regularizedSelectedFeatures== @[19]
+        check m.regularizedPredict(csrMatrix(0,d,[0],[],[])).shape== @[0,1]
+        if threads==1: bytes=encodeClassicModel(m)
+        else: check bytes==encodeClassicModel(m)
+      shutdown(ctx)
+    expect ValueError: discard fitLasso(x,y,maxBytes=100)
+    expect ValueError: discard fitLasso(x,y,maxWork=100)
+    expect ValueError: discard fitLasso(x,y,sampleWeight=zeros([n]))
+    expect ValueError: discard fitLasso(x,y,sampleWeight=matrix(1,1,[1'f32]))
+    let z=matrix(2,1,[1'f32,2]); let target=matrix(2,1,[2'f32,3])
+    for bad in [matrix(2,1,[-1'f32,1]),matrix(2,1,[Inf.float32,1]),matrix(2,1,[NaN.float32,1])]:
+      expect ValueError: discard fitLasso(z,target,bad)
+      expect ValueError: discard fitLasso(toCSR(z),target,sampleWeight=bad)
+  test "weighted large common offset and sparse missing anchor at inference":
+    let x=matrix(4,1,[100000000'f32,100000008,100000016,100000024])
+    let y=matrix(4,1,[1'f32,17,33,49]); let w=matrix(4,1,[1'f32,2,3,0])
+    let a=fitLasso(x,y,w,alpha=0.1,tolerance=1e-10)
+    let b=fitLasso(toCSR(x),y,alpha=0.1,tolerance=1e-10,sampleWeight=w)
+    check a.regularizedConverged and b.regularizedConverged
+    check near(a.regularizedCoefficients[0],b.regularizedCoefficients[0],1e-8)
+    let q=matrix(2,1,[0'f32,100000016])
+    for i in 0..<2:
+      check near(b.regularizedPredict(q).basePtr[i],b.regularizedPredict(toCSR(q)).basePtr[i],1e-6)

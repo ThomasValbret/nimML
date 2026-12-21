@@ -88,5 +88,43 @@ O(N*D*K), workspace O(N*D+N*K+D*K), charged before use against
 working allocation estimate, not total process RSS). At most 4096
 classes and 1 million parameters including bias. For binary, K=1 in
 the optimizer. Float32 tensors are preserved at the public boundary.
-No sparse input, sample/class weights, warm start, incremental training,
-automatic regularization path or missing-value imputation in this lot.
+Warm start, incremental training, automatic regularization path and
+missing-value imputation are not included.
+
+## Weighted and native CSR classification
+
+```nim
+let model = fitRegularizedLogistic(toCSR(X), y,
+                                   sampleWeight=weights, alpha=0.1)
+let p = model.predictRegularizedLogisticProba(toCSR(Xtest))
+# The same call with X instead of toCSR(X) fits the weighted dense model.
+```
+
+The optional `sampleWeight` tensor has shape [N] or [N,1]. Its values
+must be finite and nonnegative with positive sum; **each observed
+class must have positive total weight**, even if fitIntercept is false.
+For example, to compensate for class imbalance assign a weight
+inversely proportional to class frequency to each training sample.
+Compute such weights on the training partition only. No automatic
+class rebalancing is performed. Labels and features must be valid even
+for rows of weight zero. The objective uses likelihood weighted by
+the normalized sample mass, and the penalty is unchanged. sklearn
+comparison uses `C=1/(sum(sampleWeight)*alpha)`. Bias initialization
+uses the weighted class frequencies.
+
+The sparse path uses the same FP64 proximal optimizer and diagnostics,
+but computes scores with CSR rows and gradients with its transpose.
+It never materializes a dense N×D feature matrix. Each objective or
+gradient evaluation takes O(K*(N+D+nnz)); workspace is
+O(nnz+N*K+D*K+N+D). Preparation includes range-sum centering statistics.
+The existing work and byte budgets bound the estimated allocations
+and operations. Sparse prediction accounts for implicit zeros of
+anchored features even when they were nonzero throughout training.
+Model and wire format are unchanged: either trained model predicts
+dense or sparse query matrices. Floating-point reduction order may
+differ across formats, but reductions within the same format remain
+deterministic across thread counts.
+
+The pipeline and selector factories still accept dense unweighted
+training data only. Standalone weighted classifiers can provide
+coefficient-based feature rankings and save/load normally.
