@@ -614,13 +614,77 @@ proc weightedEvaluationCase(c:JsonNode) =
     compare(oof.sampleWeight,c["w"])
   else: check(false,"unknown weighted evaluation kind")
 
+proc sparseWorkflowCase(c:JsonNode) =
+  let x=toCSR(tensor(c["x"]))
+  case c["kind"].getStr
+  of "transform":
+    let w=tensor(c["w"])
+    let variance=sparseColumnVariances(x,w)
+    let scale=fitSparseStandardize(x,w); let ma=fitSparseMaxAbs(x,w)
+    for i,v in variance:
+      near(v,c["var"][i].getFloat,1e-9,1e-8)
+      near(scale.sparseScales[i],c["scale"][i].getFloat,1e-9,1e-8)
+      near(ma.sparseScales[i],c["maxabs"][i].getFloat,1e-9,1e-8)
+    compare(toDense(applySparseScale(scale,x)),c["standardized"])
+    compare(toDense(applySparseScale(ma,x)),c["maxscaled"])
+    compare(toDense(normalizeCsrRows(x,crnL1)),c["l1"])
+    compare(toDense(normalizeCsrRows(x,crnL2)),c["l2"])
+    compare(toDense(normalizeCsrRows(x,crnMax)),c["linf"])
+    let selection=fitSparseVarianceSelector(x,w,maxFeatures=min(3,x.cols))
+    check(selection.selectedSparseFeatures==ints(c["selected"]),"CSR variance selector order")
+    compare(toDense(applySparseSelection(selection,x)),c["selectedX"])
+  of "regression":
+    let y=tensor(c["y"]); let w=tensor(c["w"]); let q=toCSR(tensor(c["q"]))
+    let spec=sparsePipeline([sparseStandardizeStep()],sparseElasticNetEstimator(
+      alpha=c["alpha"].getFloat,l1Ratio=c["ratio"].getFloat,tolerance=1e-9))
+    let fitted=fitSparsePipeline(spec,x,y,w)
+    let restored=decodeClassicModel(encodeClassicModel(fitted),FittedSparsePipeline)
+    check(encodeClassicModel(restored)==encodeClassicModel(fitted),"CSR pipeline codec")
+    compare(fitted.predict(q),c["pred"],atol=5e-6,rtol=5e-6)
+    compare(restored.predict(q),c["pred"],atol=5e-6,rtol=5e-6)
+    check(fitted.transformSparseFeatures(q).nnz<=q.nnz,"no feature densification")
+    var fs:seq[FoldIndices]
+    for f in c["folds"]: fs.add(FoldIndices(train:ints(f["train"]),test:ints(f["test"])))
+    let cv=evaluateSparsePipelineSplits(spec,x,y,fs,weightedMeanAbsoluteError,w)
+    for i,v in cv.foldScores:
+      near(v,c["scores"][i].getFloat,5e-6,5e-6)
+      near(cv.foldWeights[i],c["masses"][i].getFloat)
+    near(cv.massWeightedMean,c["massMean"].getFloat,5e-6,5e-6)
+    let oof=sparseOutOfFoldPredict(spec,x,y,fs,w)
+    compare(oof.predictions,c["oof"],atol=5e-6,rtol=5e-6)
+    compare(oof.sampleWeight,c["w"])
+  of "logistic":
+    let y=tensor(c["y"]); let w=tensor(c["w"]); let q=toCSR(tensor(c["q"]))
+    let ids=ints(c["classes"])
+    for prob in [false,true]:
+      let spec=sparsePipeline([sparseMaxAbsStep()],sparseRegularizedLogisticEstimator(
+        alpha=c["alpha"].getFloat,l1Ratio=c["ratio"].getFloat,probabilities=prob,
+        classOrder=ids,maxIterations=10000,tolerance=1e-8))
+      let fitted=fitSparsePipeline(spec,x,y,w)
+      let restored=decodeClassicModel(encodeClassicModel(fitted),FittedSparsePipeline)
+      let expected=if prob: c["prob"] else: c["pred"]
+      compare(fitted.predict(q),expected,atol=6e-6,rtol=6e-6)
+      compare(restored.predict(q),expected,atol=6e-6,rtol=6e-6)
+  of "nb":
+    let y=tensor(c["y"]); let q=toCSR(tensor(c["q"])); let ids=ints(c["classes"])
+    for prob in [false,true]:
+      for e in [sparseMultinomialNBEstimator(alpha=c["alpha"].getFloat,probabilities=prob,classOrder=ids),
+          sparseIncrementalMultinomialNBEstimator(alpha=c["alpha"].getFloat,probabilities=prob,classOrder=ids)]:
+        let spec=sparsePipeline([sparseNormalizeStep()],e)
+        let fitted=fitSparsePipeline(spec,x,y)
+        let restored=decodeClassicModel(encodeClassicModel(fitted),FittedSparsePipeline)
+        let expected=if prob: c["prob"] else: c["pred"]
+        compare(fitted.predict(q),expected,atol=5e-6,rtol=5e-6)
+        compare(restored.predict(q),expected,atol=5e-6,rtol=5e-6)
+  else: check(false,"unknown sparse workflow kind")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -642,6 +706,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "regularized_logistic": regularizedLogisticCase(c)
         of "weighted_linear": weightedLinearCase(c)
         of "weighted_evaluation": weightedEvaluationCase(c)
+        of "sparse_workflows": sparseWorkflowCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)

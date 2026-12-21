@@ -48,8 +48,9 @@ explicit parameters/seed, not the sample distribution. Embedded Elastic
 Net/Lasso regression and regularized logistic feature selectors propagate
 weights. Unsupported preprocessing (PCA, kernel PCA, Nyström, incremental
 standardization, other selectors) is rejected explicitly instead of
-silently ignoring weights. Pipelines use dense feature matrices; individual
-weighted linear estimators still accept CSR. Existing fitted pipeline and
+silently ignoring weights. These original pipelines use dense feature matrices; individual
+weighted linear estimators still accept CSR. For the additive CSR-native
+workflow API, see [sparse workflows](SPARSE_WORKFLOWS.md). Existing fitted pipeline and
 preprocessing codecs are reused; no training weights are serialized.
 
 ## Metrics

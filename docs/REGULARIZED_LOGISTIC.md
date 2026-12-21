@@ -127,5 +127,5 @@ deterministic across thread counts.
 
 The original pipeline and selector signatures remain unweighted.
 Use the additive weighted selectors and [weighted pipeline APIs](WEIGHTED_EVALUATION.md)
-for weighted dense workflows. Standalone weighted classifiers can provide
+for weighted dense workflows, or [sparse workflows](SPARSE_WORKFLOWS.md) for weighted CSR. Standalone weighted classifiers can provide
 coefficient-based feature rankings and save/load normally, including CSR.

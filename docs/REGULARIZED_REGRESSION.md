@@ -165,4 +165,4 @@ Weights and CSR input do not change the stored model format or require
 the training weights at inference. The original Tensor-based pipeline and selector signatures remain
 unweighted. Use the additive weighted selectors and
 [weighted pipeline APIs](WEIGHTED_EVALUATION.md) for weighted dense
-workflows, and the standalone methods for CSR fitting and prediction.
+workflows, and [sparse workflows](SPARSE_WORKFLOWS.md) or the standalone methods for CSR fitting and prediction.

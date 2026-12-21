@@ -176,3 +176,103 @@ proc csrMatmul*(a:CsrMatrix;x:Tensor):Tensor =
             let v=float64(pv[i]); let off=int(ci[i])*k
             for j in 0..<k: pa[j]+=v*float64(px[off+j])
           for j in 0..<k: py[r*k+j]=Scalar(pa[j]))
+
+proc gatherCsrRows*(a:CsrMatrix;indices:openArray[int]):CsrMatrix =
+  ## Ordered row gather; repetitions are allowed (e.g. bootstrap). No dense
+  ## intermediate. Validate and bound counts before allocating output.
+  requireCsr(a)
+  if indices.len==high(int): raise newException(ValueError,"too many CSR rows")
+  var count=0
+  for r in indices:
+    let n=a.rowEnd(r)-a.rowStart(r)
+    if n>high(int)-count: raise newException(ValueError,"CSR gather size overflow")
+    count+=n
+  result=newCsr(indices.len,a.nCols,count)
+  var at=0
+  for k,r in indices:
+    let lo=a.rowStart(r); let hi=a.rowEnd(r)
+    for i in lo..<hi:
+      result.columns.basePtr[at]=a.columns.basePtr[i]
+      result.values.basePtr[at]=a.values.basePtr[i]
+      inc at
+    result.offsets.basePtr[k+1]=int64(at)
+
+proc selectCsrColumns*(a:CsrMatrix;indices:openArray[int]):CsrMatrix =
+  ## Sorted unique source columns; output is reindexed in source order.
+  ## No O(D) lookup table (important for very wide sparse inputs).
+  requireCsr(a)
+  var prev= -1
+  for c in indices:
+    if c<=prev or c>=a.nCols: raise newException(ValueError,"invalid CSR column selection")
+    prev=c
+  var count=0
+  for i in 0..<a.nnz:
+    let c=int(a.columns.basePtr[i]); let k=indices.lowerBound(c)
+    if k<indices.len and indices[k]==c: inc count
+  result=newCsr(a.nRows,indices.len,count)
+  var at=0
+  for r in 0..<a.nRows:
+    for i in a.rowStart(r)..<a.rowEnd(r):
+      let c=int(a.columns.basePtr[i]); let k=indices.lowerBound(c)
+      if k<indices.len and indices[k]==c:
+        result.columns.basePtr[at]=int64(k)
+        result.values.basePtr[at]=a.values.basePtr[i]; inc at
+    result.offsets.basePtr[r+1]=int64(at)
+
+proc scaledValue(v:Scalar;divisor:float64):Scalar {.inline.} =
+  let scaled=float64(v)/divisor
+  if not finiteSparse(scaled) or abs(scaled)>3.4028234663852886e38:
+    raise newException(ValueError,"scaled CSR entry exceeds Float32")
+  Scalar(scaled)
+
+proc divideCsrColumns*(a:CsrMatrix;divisors:openArray[float64]):CsrMatrix =
+  ## Column scaling by positive finite divisors, preserving implicit zeros.
+  ## Underflow to zero is removed to retain canonical representation.
+  requireCsr(a)
+  if divisors.len!=a.nCols: raise newException(ValueError,"CSR scale width mismatch")
+  for d in divisors:
+    if not finiteSparse(d) or d<=0: raise newException(ValueError,"invalid CSR scale")
+  var count=0
+  for i in 0..<a.nnz:
+    if scaledValue(a.values.basePtr[i],divisors[int(a.columns.basePtr[i])])!=0: inc count
+  result=newCsr(a.nRows,a.nCols,count)
+  var at=0
+  for r in 0..<a.nRows:
+    for i in a.rowStart(r)..<a.rowEnd(r):
+      let v=scaledValue(a.values.basePtr[i],divisors[int(a.columns.basePtr[i])])
+      if v!=0:
+        result.columns.basePtr[at]=a.columns.basePtr[i]
+        result.values.basePtr[at]=v; inc at
+    result.offsets.basePtr[r+1]=int64(at)
+
+type CsrRowNorm* = enum crnL1,crnL2,crnMax
+
+proc normalizeCsrRows*(a:CsrMatrix;norm=crnL2):CsrMatrix =
+  ## FP64 reductions, empty rows unchanged. Output storage O(N+nnz).
+  requireCsr(a)
+  let divisors=emptyOf[float64]([a.nRows])
+  let pd=divisors.basePtr; let rp=a.offsets.basePtr; let pv=a.values.basePtr
+  parallelForWork(a.nRows,float64(a.nnz)*2+float64(a.nRows),proc(lo,hi:int) {.gcsafe.} =
+    for r in lo..<hi:
+      var v=0.0
+      for i in int(rp[r])..<int(rp[r+1]):
+        let x=float64(pv[i])
+        case norm
+        of crnL1: v+=abs(x)
+        of crnL2: v+=x*x
+        of crnMax: v=max(v,abs(x))
+      if norm==crnL2: v=sqrt(v)
+      pd[r]=if v==0: 1.0 else: v)
+  var count=0
+  for r in 0..<a.nRows:
+    for i in a.rowStart(r)..<a.rowEnd(r):
+      if scaledValue(a.values.basePtr[i],pd[r])!=0: inc count
+  result=newCsr(a.nRows,a.nCols,count)
+  var at=0
+  for r in 0..<a.nRows:
+    for i in a.rowStart(r)..<a.rowEnd(r):
+      let v=scaledValue(a.values.basePtr[i],pd[r])
+      if v!=0:
+        result.columns.basePtr[at]=a.columns.basePtr[i]
+        result.values.basePtr[at]=v; inc at
+    result.offsets.basePtr[r+1]=int64(at)
