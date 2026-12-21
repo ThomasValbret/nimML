@@ -1,6 +1,7 @@
 # Weighted online learning: supervised SGD and mini-batch KMeans
 
-These are additive, resumable models for dense Float32 tensors. The existing
+Supervised SGD accepts dense Float32 tensors and canonical CSR matrices.
+Mini-batch KMeans accepts dense Float32 tensors. The existing
 `OnlineLinear` and `MiniBatchKMeans` behavior and wire tags 29/30 are unchanged.
 The new models keep Float64 parameters and raw observation mass.
 
@@ -120,6 +121,34 @@ This is weighted random initialization, **not weighted KMeans++**. Duplicate
 feature values are allowed. k cannot exceed positive rows; supply explicit
 centers when initialization matters.
 
+## Sparse supervised updates
+
+Pass a canonical `CsrMatrix` directly to `fitWeightedOnlineRegressor`,
+`fitWeightedOnlineClassifier`, `partialFitOnline`, `onlinePredict` or
+`onlineProbabilities` (classification only). Targets and weights stay dense.
+The same model can alternate between dense and CSR batches before and
+after serialization. Both paths use tag 44. For example, given CSR batches
+`x1` and `x2` with the same width and a CSR query matrix `q`,
+
+```nim
+var model = newWeightedOnlineClassifier(x1.cols, [-3, 1, 7])
+model.partialFitOnline(x1, y1, w1)
+let saved = encodeClassicModel(model)
+var restored = decodeClassicModel(saved, WeightedOnlineLinear)
+restored.partialFitOnline(x2, y2, w2)
+let probabilities = restored.onlineProbabilities(q)
+```
+
+Rows with no stored entries still contribute to the intercept when their
+weight is positive. Each nonempty update applies L2 to every feature
+coefficient, including absent columns. CSR traversal follows stored column
+order for scores and input row order for compensated gradients. A batch
+with Z stored entries costs O((Z + N + D) C) work and O(N C + D C)
+scratch. Parameters and gradients remain dense. No N-by-D copy is built.
+The work limit for a full fit includes the parameter sweep for each batch
+and epoch. The memory limit applies to batch scratch. These overloads
+are for direct estimators and leave sparse pipeline specifications unchanged.
+
 ## Persistence, resource limits and evidence
 
 Wire tags 44 (WeightedOnlineLinear) and 45 (WeightedMiniBatchKMeans) contain
@@ -130,7 +159,7 @@ shape, finite values, mass/count and centroid consistency are checked.
 Models retain no prior observations and do not serialize executable code,
 RNG state or a pipeline training process.
 
-For a batch of N rows, D features and C output columns, supervised update
+For a dense batch of N rows, D features and C output columns, supervised update
 work is O(NDC), auxiliary state O(ND + NC + DC) including the compact
 positive subset. Cluster work is O(NKD), auxiliary O(ND + N + KD)
 including compact data; the model has three FP64 K-by-D arrays (centers and
@@ -138,9 +167,8 @@ compensated sums), not the training history. Assignments are parallel by row
 and centroid reductions per independent cluster feature. Work is bounded
 before large temporary allocations. Exact continuation and one-/four-worker
 reproducibility are tested on one platform; cross-architecture bit-exactness
-and multicore speedup are not claimed. Current scope: dense inputs only,
-scalar regression or fixed-vocabulary softmax classification, no CSR or
-online update of fitted preprocessing pipelines.
+and multicore speedup are not claimed. Supervised tasks cover scalar regression and fixed-vocabulary softmax
+classification. Fitted preprocessing pipelines cannot be updated online.
 
 Scientific reference corpus: independently computed weighted mean gradients
 and historical-assignment weighted means with NumPy/math.fsum, and sklearn

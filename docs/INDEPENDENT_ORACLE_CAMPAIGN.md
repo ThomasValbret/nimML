@@ -19,6 +19,10 @@ Lot 30 adds weighted mergeable standardization and incremental Gaussian/multinom
 Lot 31 adds weighted nearest neighbors and Lloyd centroid clustering.
 Lot 32 adds weighted online SGD and mini-batch KMeans with per-update reference states.
 
+Lot 33 reuses the supervised cases from Lot 32 for CSR. It checks the
+encoded model after every batch against the dense reference path and
+compares sparse predictions and probabilities to the independent fixtures.
+
 ## Corpus and oracle conventions
 
 The twenty-one small JSON datasets in `tests/fixtures/independent_oracles/` are
