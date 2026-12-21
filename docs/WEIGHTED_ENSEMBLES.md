@@ -74,9 +74,10 @@ accepts an explicit sorted class order and fails if a fold lacks a
 positive-mass class; it returns probabilities but is not a persistent factory.
 Standalone boosting supports probability prediction after serialization.
 
-This lot does not introduce CSR-native trees, sample-weighted Naive Bayes or
-SVM, weighted incremental estimators, tree probability outputs, or new
+This lot does not introduce CSR-native trees, weighted incremental estimators, tree probability outputs, or new
 explainability APIs. Legacy ensemble code without sample weights is retained.
+
+For weighted batch Naive Bayes and SVM added in lot 29, see [weighted NB and SVM](WEIGHTED_NB_SVM.md).
 
 ## Verification
 

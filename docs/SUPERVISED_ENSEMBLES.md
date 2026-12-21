@@ -130,8 +130,7 @@ restricted post-hoc mapping; no automatic Platt or isotonic calibration.
 with the train-only preprocessing and cross-validation API. These
 adapters return predictions, not probability columns, so label-based
 scores work with arbitrary labels; use direct fitted models for margins,
-probabilities, diagnostics and calibration. Pipeline input is still
-dense; native CSR is a direct linear SVM API.
+probabilities, diagnostics and calibration. The weighted dense and native CSR linear SVM pipelines are described in [weighted NB and SVM](WEIGHTED_NB_SVM.md).
 
 The new analytical test is in portable, SIMD, strict bounds and ASan/UBSan
 tasks. `nimble benchSupervisedEnsembles` runs the deterministic synthetic

@@ -28,10 +28,9 @@ let restored = decodeClassicModel(encodeClassicModel(fitted), FittedSparsePipeli
 For unweighted training omit `sampleWeight`. The same weighted score
 callbacks can be used: held-out scores get unit mass. The explicit split API
 also accepts an ordinary `ScoreFn` callback. For weighted fitting use
-Elastic Net/Lasso or regularized logistic; a custom factory explicitly
-receives a possibly nil weight tensor. Multinomial NB (batch/incremental)
-and linear SVM do not support sample weighting and reject an explicit weight
-tensor rather than dropping it.
+Elastic Net/Lasso, regularized logistic, batch multinomial NB or linear SVM; a custom factory explicitly
+receives a possibly nil weight tensor. Incremental multinomial NB still rejects explicit weights.
+See [weighted NB and SVM](WEIGHTED_NB_SVM.md) for raw weight and cost semantics.
 
 ## CSR operations and preprocessing
 
@@ -71,10 +70,10 @@ the algorithm is not O(nnz) memory when the model itself is wide.
   multinomial. Probability output requires explicit sorted `classOrder`;
   actual fitted labels must match that order in each fold.
 - `sparseMultinomialNBEstimator`, `sparseIncrementalMultinomialNBEstimator`:
-  nonnegative features and unweighted fits; explicit sorted class order for
+  nonnegative features; batch supports weighted/unweighted fitting, incremental supports unweighted fitting; explicit sorted class order for
   probabilities. Incremental NB supports explicitly declared unseen classes
   as in the standalone API.
-- `sparseLinearSVMEstimator`: unweighted labels, same standalone solver.
+- `sparseLinearSVMEstimator`: weighted or unweighted labels, same standalone solver; weighted fit rejects nonconvergence.
 - `sparseCustomEstimator`: closure accepts immutable CSR, owned target and
   weight tensors, RNG; returns a CSR inference closure. Custom closures
   cannot be serialized.

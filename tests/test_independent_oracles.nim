@@ -708,13 +708,71 @@ proc weightedEnsembleCase(c:JsonNode) =
     compare(predictGradientBoostProba(decodeClassicModel(encodeClassicModel(m),GradientBoostClassifier),q),c["prob"])
   else: check(false,"unknown weighted ensemble kind")
 
+proc weightedNBSVMCase(c:JsonNode) =
+  let x=tensor(c["x"]); let y=tensor(c["y"]); let w=tensor(c["w"]); let q=tensor(c["q"])
+  let ids=ints(c["classes"])
+  case c["kind"].getStr
+  of "gaussian":
+    let smoothing=Scalar(c["smoothing"].getFloat)
+    let m=fitGaussianNB(x,y,w,smoothing)
+    check(m.classes==ids,"weighted Gaussian class order")
+    compare(m.mean,c["mean"],atol=0,rtol=0)
+    compare(m.varr,c["var"],atol=2e-6,rtol=2e-6)
+    for k,v in m.logPrior: near(v,c["prior"][k].getFloat,1e-12,1e-12)
+    compare(m.predictGaussianNB(q),c["pred"],atol=0,rtol=0)
+    compare(m.predictGaussianProba(q),c["prob"])
+    let spec=persistentWeightedPipeline([],persistentWeightedGaussianNBEstimator(smoothing=smoothing,
+      probabilities=true,classOrder=ids))
+    let fitted=fitWeightedPipeline(spec,x,y,w)
+    compare(decodeClassicModel(encodeClassicModel(fitted),FittedPipeline).predict(q),c["prob"])
+    compare(decodeClassicModel(encodeClassicModel(m),GaussianNB).predictGaussianProba(q),c["prob"])
+  of "multinomial":
+    let alpha=c["alpha"].getFloat
+    let m=fitMultinomialNB(x,y,w,alpha)
+    let sp=fitMultinomialNB(toCSR(x),y,w,alpha)
+    check(m.classes==ids and sp.classes==ids,"weighted multinomial class order")
+    check(encodeClassicModel(m)==encodeClassicModel(sp),"multinomial dense/CSR fitted parity")
+    compare(m.predictMultinomialNB(q),c["pred"],atol=0,rtol=0)
+    compare(sp.predictMultinomialProba(toCSR(q)),c["prob"])
+    let spec=sparsePipeline([],sparseMultinomialNBEstimator(alpha=alpha,probabilities=true,classOrder=ids))
+    let fitted=fitSparsePipeline(spec,toCSR(x),y,w)
+    compare(decodeClassicModel(encodeClassicModel(fitted),FittedSparsePipeline).predict(toCSR(q)),c["prob"])
+    let dense=persistentWeightedPipeline([],persistentWeightedMultinomialNBEstimator(alpha=alpha,probabilities=true,classOrder=ids))
+    compare(decodeClassicModel(encodeClassicModel(fitWeightedPipeline(dense,x,y,w)),FittedPipeline).predict(q),c["prob"])
+  of "linear_svm":
+    let cost=c["cost"].getFloat; let bias=c["bias"].getFloat
+    let m=fitLinearSVM(x,y,w,cost=cost,biasScale=bias,tol=1e-10,maxEpochs=30000)
+    let sp=fitLinearSVM(toCSR(x),y,w,cost=cost,biasScale=bias,tol=1e-10,maxEpochs=30000)
+    check(m.classes==ids and sp.classes==ids,"weighted linear SVM class order")
+    check(c["reference_kkt"].getFloat<1e-10,"independent KKT certificate")
+    for d in m.svmDiagnostics: check(d.converged and d.maxViolation<=1e-10,"weighted linear convergence")
+    for d in sp.svmDiagnostics: check(d.converged and d.maxViolation<=1e-10,"weighted CSR convergence")
+    compare(m.decisionLinearSVM(q),c["margin"],atol=2e-6,rtol=2e-6)
+    compare(sp.decisionLinearSVM(toCSR(q)),c["margin"],atol=2e-6,rtol=2e-6)
+    compare(m.predictLinearSVM(q),c["pred"],atol=0,rtol=0)
+    compare(decodeClassicModel(encodeClassicModel(m),LinearSVM).decisionLinearSVM(q),c["margin"])
+    let spec=sparsePipeline([],sparseLinearSVMEstimator(cost=cost,biasScale=bias,tol=1e-9,maxEpochs=30000))
+    let fitted=fitSparsePipeline(spec,toCSR(x),y,w)
+    compare(decodeClassicModel(encodeClassicModel(fitted),FittedSparsePipeline).predict(toCSR(q)),c["pred"],atol=0,rtol=0)
+  of "kernel_svm":
+    let m=fitKernelSVM(x,y,w,cost=c["cost"].getFloat,gamma=c["gamma"].getFloat,
+      biasScale=c["bias"].getFloat,tol=1e-10,maxEpochs=30000)
+    check(m.classes==ids,"weighted RBF SVM class order")
+    check(c["reference_kkt"].getFloat<1e-10,"independent KKT certificate")
+    for d in m.svmDiagnostics: check(d.converged and d.maxViolation<=1e-10,"weighted RBF convergence")
+    check(m.supportCount==c["support"].getInt,"union of positive support vectors")
+    compare(m.decisionKernelSVM(q),c["margin"],atol=2e-6,rtol=2e-6)
+    compare(m.predictKernelSVM(q),c["pred"],atol=0,rtol=0)
+    compare(decodeClassicModel(encodeClassicModel(m),KernelSVM).decisionKernelSVM(q),c["margin"])
+  else: check(false,"unknown weighted NB/SVM kind")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -738,6 +796,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "weighted_evaluation": weightedEvaluationCase(c)
         of "sparse_workflows": sparseWorkflowCase(c)
         of "weighted_ensembles": weightedEnsembleCase(c)
+        of "weighted_nb_svm": weightedNBSVMCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)

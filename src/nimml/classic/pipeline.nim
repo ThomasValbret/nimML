@@ -628,10 +628,12 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
     result.predictor=proc(x:Tensor):Tensor=predictForest(m,x)
   elif T is GaussianNB:
     result.kind=cmGaussianNB
-    result.predictor=proc(x:Tensor):Tensor=predictGaussianNB(m,x)
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictGaussianProba(m,x) else: predictGaussianNB(m,x)
   elif T is MultinomialNB:
     result.kind=cmMultinomialNB
-    result.predictor=proc(x:Tensor):Tensor=predictMultinomialNB(m,x)
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictMultinomialProba(m,x) else: predictMultinomialNB(m,x)
   elif T is LinearSVM:
     result.kind=cmLinearSVM
     result.predictor=proc(x:Tensor):Tensor=predictLinearSVM(m,x)
@@ -795,15 +797,15 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
 
 proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   let kind=r.readTag(); let mode=r.getBool()
-  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic],"invalid pipeline estimator mode")
+  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic,cmGaussianNB,cmMultinomialNB],"invalid pipeline estimator mode")
   case kind
   of cmLinear: builtin(r.decodeClassicPayload(LinearRegression))
   of cmLogistic: builtin(r.decodeClassicPayload(LogisticRegression),mode)
   of cmKNN: builtin(r.decodeClassicPayload(KNN),mode)
   of cmTree: builtin(r.decodeClassicPayload(DecisionTree))
   of cmForest: builtin(r.decodeClassicPayload(RandomForest))
-  of cmGaussianNB: builtin(r.decodeClassicPayload(GaussianNB))
-  of cmMultinomialNB: builtin(r.decodeClassicPayload(MultinomialNB))
+  of cmGaussianNB: builtin(r.decodeClassicPayload(GaussianNB),mode)
+  of cmMultinomialNB: builtin(r.decodeClassicPayload(MultinomialNB),mode)
   of cmLinearSVM: builtin(r.decodeClassicPayload(LinearSVM))
   of cmKernelSVM: builtin(r.decodeClassicPayload(KernelSVM))
   of cmBoostRegressor: builtin(r.decodeClassicPayload(GradientBoostRegressor))
@@ -1025,3 +1027,73 @@ proc weightedGradientBoostProbabilityEstimator*(classOrder:seq[int];nEstimators=
     let m=fitGradientBoostClassifier(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng,sampleWeight)
     if m.classes!=ids: raise newException(ValueError,"weighted training fold lacks or changes expected classes")
     result=proc(q:Tensor):Tensor=predictGradientBoostProba(m,q)
+
+proc checkNBOrder(ids:seq[int];probabilities:bool) =
+  if probabilities and ids.len==0:
+    raise newException(ValueError,"weighted NB probabilities require explicit sorted classes")
+  checkWeightedOrder(ids,false)
+proc checkNBClasses(actual,expected:seq[int]) =
+  if expected.len>0 and actual!=expected:
+    raise newException(ValueError,"weighted NB training fold lacks or changes expected classes")
+
+proc weightedGaussianNBEstimator*(smoothing=1e-9'f32;probabilities=false;
+    classOrder:seq[int]= @[]):WeightedEstimatorFactory =
+  let ids=classOrder
+  checkNBOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let m=fitGaussianNB(x,y,sampleWeight,smoothing)
+    checkNBClasses(m.classes,ids)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: predictGaussianProba(m,q) else: predictGaussianNB(m,q)
+proc persistentWeightedGaussianNBEstimator*(smoothing=1e-9'f32;probabilities=false;
+    classOrder:seq[int]= @[]):PersistentWeightedEstimatorFactory =
+  let ids=classOrder
+  checkNBOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    let m=fitGaussianNB(x,y,sampleWeight,smoothing)
+    checkNBClasses(m.classes,ids)
+    builtin(m,probabilities)
+proc weightedMultinomialNBEstimator*(alpha=1.0;probabilities=false;
+    classOrder:seq[int]= @[]):WeightedEstimatorFactory =
+  let ids=classOrder
+  checkNBOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let m=fitMultinomialNB(x,y,sampleWeight,alpha)
+    checkNBClasses(m.classes,ids)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: predictMultinomialProba(m,q) else: predictMultinomialNB(m,q)
+proc persistentWeightedMultinomialNBEstimator*(alpha=1.0;probabilities=false;
+    classOrder:seq[int]= @[]):PersistentWeightedEstimatorFactory =
+  let ids=classOrder
+  checkNBOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    let m=fitMultinomialNB(x,y,sampleWeight,alpha)
+    checkNBClasses(m.classes,ids)
+    builtin(m,probabilities)
+
+proc requireWeightedSVMConvergence(ds:seq[SVMDiagnostics]) =
+  for d in ds:
+    if not d.converged: raise newException(ValueError,"weighted SVM estimator did not converge")
+
+proc weightedLinearSVMEstimator*(cost=1.0;maxEpochs=1000;tol=1e-4;biasScale=1.0):WeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let m=fitLinearSVM(x,y,sampleWeight,cost,maxEpochs,tol,biasScale,rng)
+    requireWeightedSVMConvergence(m.svmDiagnostics)
+    result=proc(q:Tensor):Tensor=predictLinearSVM(m,q)
+proc persistentWeightedLinearSVMEstimator*(cost=1.0;maxEpochs=1000;tol=1e-4;biasScale=1.0):PersistentWeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    let m=fitLinearSVM(x,y,sampleWeight,cost,maxEpochs,tol,biasScale,rng)
+    requireWeightedSVMConvergence(m.svmDiagnostics)
+    builtin(m)
+proc weightedKernelSVMEstimator*(cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;biasScale=1.0;
+    maxKernelBytes=128*1024*1024):WeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let m=fitKernelSVM(x,y,sampleWeight,cost,gamma,maxEpochs,tol,biasScale,maxKernelBytes,rng)
+    requireWeightedSVMConvergence(m.svmDiagnostics)
+    result=proc(q:Tensor):Tensor=predictKernelSVM(m,q)
+proc persistentWeightedKernelSVMEstimator*(cost=1.0;gamma=0.0;maxEpochs=1000;tol=1e-4;biasScale=1.0;
+    maxKernelBytes=128*1024*1024):PersistentWeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    let m=fitKernelSVM(x,y,sampleWeight,cost,gamma,maxEpochs,tol,biasScale,maxKernelBytes,rng)
+    requireWeightedSVMConvergence(m.svmDiagnostics)
+    builtin(m)
