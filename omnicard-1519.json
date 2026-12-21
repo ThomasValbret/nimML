@@ -1,0 +1,41 @@
+{
+  "number": 1519,
+  "version": "0a26b700e3926ed9eb3057689eadeb444a1b9243",
+  "environment": "system",
+  "commands": [
+    [
+      "bash",
+      "tools/run_optimization_comparison.sh"
+    ],
+    [
+      "nimble",
+      "test",
+      "-y"
+    ],
+    [
+      "nimble",
+      "demos",
+      "-y"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "release",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "bounds",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "sanitize",
+      "all"
+    ]
+  ],
+  "timeout_seconds": 3600,
+  "stop_on_error": false
+}
