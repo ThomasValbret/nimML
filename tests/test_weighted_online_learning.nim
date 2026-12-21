@@ -64,6 +64,8 @@ rejects: discard fitWeightedOnlineRegressor(x,y,zero,batchSize=2)
 var explosive=newWeightedOnlineRegressor(1,learningRate=1e308)
 let before=encodeClassicModel(explosive)
 rejects: explosive.partialFitOnline(data([1,1],[1e30'f32]),data([1],[1e30'f32]),data([1],[3e38'f32]))
+rejects: explosive.partialFitOnline(csrFromCOO(1,1,[(0,0,1e30'f32)]),
+  data([1],[1e30'f32]),data([1],[3e38'f32]))
 doAssert encodeClassicModel(explosive)==before
 # Compensation across highly mixed-sign gradients, raw-weight extremes.
 var cancel=newWeightedOnlineRegressor(1,learningRate=1)
@@ -187,4 +189,51 @@ for threads in [1,4]:
     doAssert cm.onlinePredict(empty([0,64])).shape== @[0,1]
     doAssert clusters.predictMiniBatchKMeans(empty([0,64])).len==0
   shutdown(ctx)
+
+block sparseOnline:
+  let dense=data([5,3],[0'f32,0,0, 0,2,0, -1,0,4, 0,0,0, 3,0,0])
+  let csr=toCSR(dense)
+  let labels=data([5],[-3'f32,1,7,-3,1])
+  let weights=data([5],[2'f32,1,0,0,3])
+  let classes=[7,-3,1]
+  let fitted=fitWeightedOnlineClassifier(csr,labels,weights,classes,2,3,0.2,0.3,0.5)
+  let reference=fitWeightedOnlineClassifier(dense,labels,weights,classes,2,3,0.2,0.3,0.5)
+  doAssert encodeClassicModel(fitted)==encodeClassicModel(reference)
+  doAssert fitted.onlineUpdates==6 and fitted.onlineSampleCount==9
+  close(fitted.onlineProbabilities(csr),reference.onlineProbabilities(dense))
+  close(fitted.onlinePredict(csr),reference.onlinePredict(dense))
+  var resumed=decodeClassicModel(encodeClassicModel(fitted),WeightedOnlineLinear)
+  var baseline=reference
+  resumed.partialFitOnline(dense,labels,weights)
+  baseline.partialFitOnline(csr,labels,weights)
+  doAssert encodeClassicModel(resumed)==encodeClassicModel(baseline)
+  let before=encodeClassicModel(resumed)
+  let zero=zeros([5])
+  resumed.partialFitOnline(csr,labels,zero)
+  rejects: resumed.partialFitOnline(csr,data([5],[-3'f32,1,99,-3,1]),weights)
+  rejects: resumed.partialFitOnline(csr,labels,weights,maxWork=1)
+  rejects: resumed.partialFitOnline(csr,labels,weights,maxBytes=1)
+  rejects: resumed.partialFitOnline(toCSR(x),y,w)
+  rejects: discard fitWeightedOnlineRegressor(csr,labels,zero)
+  rejects: discard fitted.onlinePredict(csr,maxBytes=1)
+  rejects: discard fitted.onlineProbabilities(csr,maxWork=1)
+  doAssert before==encodeClassicModel(resumed)
+  let blank=csrFromCOO(0,3,[])
+  doAssert fitted.onlinePredict(blank).shape == @[0,1]
+  doAssert fitted.onlineProbabilities(blank).shape == @[0,3]
+
+block sparseWide:
+  # A dense Float32 copy would require 40 MB. Only two entries are stored.
+  let wide=csrFromCOO(1000,10000,[(0,9999,2'f32),(999,0,3'f32)])
+  let targets=zeros([1000]); targets.basePtr[0]=4; targets.basePtr[999]=2
+  let weights=zeros([1000]); weights.basePtr[0]=1; weights.basePtr[999]=1
+  let reg=fitWeightedOnlineRegressor(wide,targets,weights,1000,1,0.5,
+    maxWork=100000,maxBytes=300000)
+  let pred=reg.onlinePredict(wide,maxWork=10000,maxBytes=12000)
+  near(pred.basePtr[0],5.5)
+  near(pred.basePtr[1],1.5)
+  near(pred.basePtr[999],6.0)
+  rejects: discard reg.onlineProbabilities(wide)
+  rejects: discard fitWeightedOnlineRegressor(wide,targets,weights,1,1,maxWork=100000)
+
 echo "weighted online learning PASS"

@@ -3,6 +3,7 @@ import std/[math,algorithm,sets]
 import ../core/[alloc,tensor]
 import ../data/[class_labels,rng,sample_weights]
 import ../parallel/pool
+import ../ops/sparse
 import ./persist_codec
 
 const
@@ -154,17 +155,37 @@ proc queryScores(m:OnlineLinear;x:Tensor;maxWork,maxBytes:int):TensorOf[float64]
   bounded(nf*(df*cf+4*cf+df),nf*(4*df+12*cf+4),maxWork,maxBytes)
   result=m.logits(finiteInput(x))
 
-proc onlineProbabilities*(m:OnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
-                          maxBytes=DefaultOnlineBytes):Tensor =
-  require(m.classes.len>=2,"online probabilities require a classifier")
-  let s=queryScores(m,x,maxWork,maxBytes)
+proc sparseLogits(m:OnlineLinear;x:CsrMatrix;rows:openArray[int];start,n:int):TensorOf[float64] =
+  # Empty indices denote a full query. Training passes only positive rows.
+  let d=m.onlineWidth; let c=m.weights.shape[1]
+  result=emptyOf[float64]([n,c])
+  let w=m.weights.basePtr; let q=result.basePtr
+  for i in 0..<n:
+    let row=if rows.len==0: i else: start+rows[i]
+    for j in 0..<c: q[i*c+j]=w[d*c+j]
+    for t in x.rowStart(row)..<x.rowEnd(row):
+      let k=x.columnAt(t)*c; let v=float64(x.valueAt(t))
+      for j in 0..<c: q[i*c+j]+=v*w[k+j]
+  for i in 0..<result.numel:
+    require(finiteNumber(q[i]),"nonfinite sparse online score")
+
+proc queryScores(m:OnlineLinear;x:CsrMatrix;maxWork,maxBytes:int):TensorOf[float64] =
+  require(m.onlineWidth>0 and x.cols==m.onlineWidth,"invalid sparse online query")
+  let n=float64(x.rows); let c=float64(m.weights.shape[1])
+  bounded((float64(x.nnz)+5*n)*c,n*12*c,maxWork,maxBytes)
+  m.sparseLogits(x,[],0,x.rows)
+
+proc probabilities(m:OnlineLinear;s:TensorOf[float64]):Tensor =
   softmaxInPlace(s)
   result=empty(s.shape)
   for i in 0..<s.numel: result.basePtr[i]=Scalar(s.basePtr[i])
 
-proc onlinePredict*(m:OnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
-                    maxBytes=DefaultOnlineBytes):Tensor =
-  let s=queryScores(m,x,maxWork,maxBytes)
+proc onlineProbabilities*(m:OnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
+                          maxBytes=DefaultOnlineBytes):Tensor =
+  require(m.classes.len>=2,"online probabilities require a classifier")
+  m.probabilities(queryScores(m,x,maxWork,maxBytes))
+
+proc predictions(m:OnlineLinear;s:TensorOf[float64]):Tensor =
   let n=s.shape[0]; let c=s.shape[1]
   result=empty([n,1])
   for i in 0..<n:
@@ -177,6 +198,10 @@ proc onlinePredict*(m:OnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
       for j in 1..<c:
         if s.basePtr[i*c+j]>s.basePtr[i*c+best]: best=j
       result.basePtr[i]=Scalar(m.classes[best])
+
+proc onlinePredict*(m:OnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
+                    maxBytes=DefaultOnlineBytes):Tensor =
+  m.predictions(queryScores(m,x,maxWork,maxBytes))
 
 proc trainOnline(m:var OnlineLinear;x,y:Tensor;batchSize,epochs,maxWork,maxBytes:int) =
   let n=dimensions(x,m.onlineWidth)
@@ -387,12 +412,17 @@ proc scalarShape(v:Tensor;n:int):bool =
   v!=nil and v.shape.len in [1,2] and v.shape[0]==n and
     (v.shape.len==1 or v.shape[1]==1)
 
-proc activeBatch(x:Tensor;raw:openArray[float64]):tuple[x:Tensor,rows:seq[int],w:seq[float64],mass,correction:float64] =
+proc activeRows(raw:openArray[float64]):tuple[rows:seq[int],w:seq[float64],mass,correction:float64] =
   # x already validated, including zero-weight rows.
   for i,v in raw:
     if v>0:
       result.rows.add(i); result.w.add(v)
       accumulate(result.mass,result.correction,v)
+
+proc activeBatch(x:Tensor;raw:openArray[float64]):tuple[x:Tensor,rows:seq[int],w:seq[float64],mass,correction:float64] =
+  let active=activeRows(raw)
+  result.rows=active.rows; result.w=active.w
+  result.mass=active.mass; result.correction=active.correction
   let d=x.shape[1]
   result.x=empty([result.rows.len,d])
   for i,r in result.rows:
@@ -427,16 +457,39 @@ proc onlineProbabilities*(m:WeightedOnlineLinear;x:Tensor;maxWork=DefaultOnlineW
                           maxBytes=DefaultOnlineBytes):Tensor =
   m.core.onlineProbabilities(x,maxWork,maxBytes)
 
-proc partialFitOnline*(m:var WeightedOnlineLinear;x,y,sampleWeight:Tensor;
-                        maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes) =
-  ## One normalized weighted gradient step; raw mass retained separately.
-  ## Entirely zero-weight batches are validated no-ops (including decay).
-  let d=m.onlineWidth; let n=dimensions(x,d); let c=m.core.weights.shape[1]
+proc onlinePredict*(m:WeightedOnlineLinear;x:CsrMatrix;maxWork=DefaultOnlineWork;
+                    maxBytes=DefaultOnlineBytes):Tensor =
+  m.core.predictions(queryScores(m.core,x,maxWork,maxBytes))
+
+proc onlineProbabilities*(m:WeightedOnlineLinear;x:CsrMatrix;maxWork=DefaultOnlineWork;
+                          maxBytes=DefaultOnlineBytes):Tensor =
+  require(m.core.classes.len>=2,"online probabilities require a classifier")
+  m.core.probabilities(queryScores(m.core,x,maxWork,maxBytes))
+
+proc sparseUpdateWork(n,nnz,d,c,batches:float64):float64 =
+  2*nnz*c+n*(6*c+8)+4*batches*(d+1)*c
+
+proc updatedParameter(weight,step,gradient:float64):float64 {.inline.} =
+  # Keep the error on the caller thread: the shared finite check rejects
+  # overflow before publishing any parameters, even with Nim float checks.
+  const maxFinite=1.7976931348623157e308
+  if step>1 and abs(gradient)>maxFinite/step: return Inf
+  weight-step*gradient
+
+proc weightedStep[X:Tensor|CsrMatrix](m:var WeightedOnlineLinear;x:X;y,sampleWeight:Tensor;
+                                     start,n,maxWork,maxBytes:int) =
+  let d=m.onlineWidth; let c=m.core.weights.shape[1]
   require(scalarShape(y,n),"invalid weighted online targets")
   let nf=float64(n); let df=float64(d); let cf=float64(c)
-  bounded(nf*(2*(df+1)*cf+4*cf+3*df+8),
-    nf*(8*df+8*cf+64)+8*(df+1)*cf,maxWork,maxBytes)
-  let a=finiteInput(x); let b=finiteInput(y)
+  when X is CsrMatrix:
+    let nnz=x.rowEnd(start+n-1)-x.rowStart(start)
+    bounded(sparseUpdateWork(nf,float64(nnz),df,cf,1),
+      nf*(8*cf+96)+16*(df+1)*cf,maxWork,maxBytes)
+  else:
+    bounded(nf*(2*(df+1)*cf+4*cf+3*df+8),
+      nf*(8*df+8*cf+64)+8*(df+1)*cf,maxWork,maxBytes)
+    let a=finiteInput(x)
+  let b=finiteInput(y)
   let raw=checkedSampleWeights(sampleWeight,n,true)
   var targets:seq[int]
   if m.core.classes.len>0:
@@ -447,14 +500,20 @@ proc partialFitOnline*(m:var WeightedOnlineLinear;x,y,sampleWeight:Tensor;
       require(j<c and m.core.classes[j]==id,"unknown weighted online class")
       targets[i]=j
   if raw.total==0: return
-  let active=activeBatch(a,raw.values)
+  when X is CsrMatrix:
+    let active=activeRows(raw.values)
+  else:
+    let active=activeBatch(a,raw.values)
   let count=active.rows.len
   checkCounter(m.core.updates,m.core.samples,count)
   var mass=m.mass; var massCorrection=m.massCorrection
   for v in active.w: accumulate(mass,massCorrection,v)
   require(validMass(mass,massCorrection,m.core.samples+count),"weighted online mass overflow")
   let total=active.mass+active.correction
-  let residual=m.core.logits(active.x)
+  when X is CsrMatrix:
+    let residual=m.core.sparseLogits(x,active.rows,start,count)
+  else:
+    let residual=m.core.logits(active.x)
   let r=residual.basePtr
   if c>1:
     softmaxInPlace(residual)
@@ -467,36 +526,73 @@ proc partialFitOnline*(m:var WeightedOnlineLinear;x,y,sampleWeight:Tensor;
   let step=m.core.rate/sqrt(1+m.core.decay*float64(m.core.updates))
   require(finiteNumber(step) and step>0,"invalid weighted online learning step")
   let next=emptyOf[float64]([d+1,c])
-  let p=active.x.basePtr; let w=m.core.weights.basePtr; let q=next.basePtr
+  let w=m.core.weights.basePtr; let q=next.basePtr
   let penalty=m.core.l2
-  parallelForWork(next.numel,float64(count)*df*cf,proc(lo,hi:int) {.gcsafe.} =
-    for k in lo..<hi:
-      let f=k div c; let j=k mod c
-      var g,correction:float64
-      for i in 0..<count:
-        let v=if f==d: 1.0 else: float64(p[i*d+f])
-        accumulate(g,correction,v*r[i*c+j])
-      g+=correction
-      if f!=d: g+=penalty*w[k]
-      q[k]=w[k]-step*g)
+  when X is CsrMatrix:
+    # Accumulate in input order. Reuse the gradient buffer for the next state.
+    let correction=zerosOf[float64]([d+1,c])
+    let comp=correction.basePtr
+    for k in 0..<next.numel: q[k]=0
+    for i,index in active.rows:
+      let row=start+index
+      for t in x.rowStart(row)..<x.rowEnd(row):
+        let k=x.columnAt(t)*c; let v=float64(x.valueAt(t))
+        for j in 0..<c: accumulate(q[k+j],comp[k+j],v*r[i*c+j])
+      for j in 0..<c: accumulate(q[d*c+j],comp[d*c+j],r[i*c+j])
+    for k in 0..<next.numel:
+      var g=q[k]+comp[k]
+      if k<d*c: g+=penalty*w[k]
+      q[k]=updatedParameter(w[k],step,g)
+  else:
+    let p=active.x.basePtr
+    parallelForWork(next.numel,float64(count)*df*cf,proc(lo,hi:int) {.gcsafe.} =
+      for k in lo..<hi:
+        let f=k div c; let j=k mod c
+        var g,correction:float64
+        for i in 0..<count:
+          let v=if f==d: 1.0 else: float64(p[i*d+f])
+          accumulate(g,correction,v*r[i*c+j])
+        g+=correction
+        if f!=d: g+=penalty*w[k]
+        q[k]=updatedParameter(w[k],step,g))
   for k in 0..<next.numel: require(finiteNumber(q[k]),"nonfinite weighted online update")
   m.core.weights=next
   inc m.core.updates
   m.core.samples+=count
   m.mass=mass; m.massCorrection=massCorrection
 
-proc trainWeightedOnline(m:var WeightedOnlineLinear;x,y,sampleWeight:Tensor;batchSize,epochs,maxWork,maxBytes:int) =
-  let n=dimensions(x,m.onlineWidth)
+proc partialFitOnline*(m:var WeightedOnlineLinear;x,y,sampleWeight:Tensor;
+                        maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes) =
+  m.weightedStep(x,y,sampleWeight,0,dimensions(x,m.onlineWidth),maxWork,maxBytes)
+
+proc partialFitOnline*(m:var WeightedOnlineLinear;x:CsrMatrix;y,sampleWeight:Tensor;
+                        maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes) =
+  require(x.rows>0 and m.onlineWidth>0 and x.cols==m.onlineWidth,"invalid sparse online features")
+  m.weightedStep(x,y,sampleWeight,0,x.rows,maxWork,maxBytes)
+
+proc trainWeightedOnline[X:Tensor|CsrMatrix](m:var WeightedOnlineLinear;x:X;y,sampleWeight:Tensor;batchSize,epochs,maxWork,maxBytes:int) =
+  when X is CsrMatrix:
+    let n=x.rows
+    require(n>0,"empty sparse online fit")
+  else:
+    let n=dimensions(x,m.onlineWidth)
   require(batchSize>0 and epochs>0 and scalarShape(y,n) and scalarShape(sampleWeight,n),
     "invalid weighted online fit")
   let d=float64(m.onlineWidth); let c=float64(m.core.weights.shape[1])
-  bounded(float64(epochs)*float64(n)*(2*(d+1)*c+4*c+3*d+8),0,maxWork,maxBytes)
+  when X is CsrMatrix:
+    let batches=1+(n-1) div batchSize
+    bounded(float64(epochs)*sparseUpdateWork(float64(n),float64(x.nnz),d,c,float64(batches)),0,maxWork,maxBytes)
+  else:
+    bounded(float64(epochs)*float64(n)*(2*(d+1)*c+4*c+3*d+8),0,maxWork,maxBytes)
   for e in 0..<epochs:
     var start=0
     while start<n:
       let stop=start+min(batchSize,n-start)
-      m.partialFitOnline(x.slice(0,start,stop),y.slice(0,start,stop),
-        sampleWeight.slice(0,start,stop),maxWork,maxBytes)
+      let yy=y.slice(0,start,stop); let ww=sampleWeight.slice(0,start,stop)
+      when X is CsrMatrix:
+        m.weightedStep(x,yy,ww,start,stop-start,maxWork,maxBytes)
+      else:
+        m.partialFitOnline(x.slice(0,start,stop),yy,ww,maxWork,maxBytes)
       start=stop
   require(m.onlineMass>0,"zero weighted online fit mass")
 
@@ -511,6 +607,17 @@ proc fitWeightedOnlineClassifier*(x,y,sampleWeight:Tensor;classes:openArray[int]
   maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes):WeightedOnlineLinear =
   require(x!=nil and x.shape.len==2,"invalid weighted online features")
   result=newWeightedOnlineClassifier(x.shape[1],classes,learningRate,l2,decay)
+  result.trainWeightedOnline(x,y,sampleWeight,batchSize,epochs,maxWork,maxBytes)
+
+proc fitWeightedOnlineRegressor*(x:CsrMatrix;y,sampleWeight:Tensor;batchSize=64;epochs=10;
+  learningRate=0.01;l2=0.0;decay=0.0;maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes):WeightedOnlineLinear =
+  result=newWeightedOnlineRegressor(x.cols,learningRate,l2,decay)
+  result.trainWeightedOnline(x,y,sampleWeight,batchSize,epochs,maxWork,maxBytes)
+
+proc fitWeightedOnlineClassifier*(x:CsrMatrix;y,sampleWeight:Tensor;classes:openArray[int];
+  batchSize=64;epochs=10;learningRate=0.1;l2=0.0;decay=0.0;
+  maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes):WeightedOnlineLinear =
+  result=newWeightedOnlineClassifier(x.cols,classes,learningRate,l2,decay)
   result.trainWeightedOnline(x,y,sampleWeight,batchSize,epochs,maxWork,maxBytes)
 
 proc newWeightedMiniBatchKMeans*(initialCenters:Tensor):WeightedMiniBatchKMeans =

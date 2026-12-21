@@ -886,6 +886,7 @@ proc weightedOnlineCase(c:JsonNode) =
     let rate=c["rate"].getFloat; let l2=c["l2"].getFloat; let decay=c["decay"].getFloat
     var m=if ids.len==0: newWeightedOnlineRegressor(d,rate,l2,decay)
           else: newWeightedOnlineClassifier(d,ids,rate,l2,decay)
+    var sparse=m
     for e in 0..<epochs:
       for start in countup(0,n-1,batch):
         let stop=min(start+batch,n)
@@ -894,6 +895,8 @@ proc weightedOnlineCase(c:JsonNode) =
         var resumed=decodeClassicModel(prior,WeightedOnlineLinear)
         m.partialFitOnline(xx,yy,ww); resumed.partialFitOnline(xx,yy,ww)
         check(encodeClassicModel(m)==encodeClassicModel(resumed),"weighted online exact resume")
+        sparse.partialFitOnline(toCSR(xx),yy,ww)
+        check(encodeClassicModel(sparse)==encodeClassicModel(m),"CSR weighted online snapshot")
         let refStep=c["snapshots"][step]; inc step
         let actual=m.onlineWeights
         check(m.onlineUpdates==refStep["updates"].getInt and m.onlineSampleCount==refStep["count"].getInt,"weighted online counters")
@@ -907,6 +910,11 @@ proc weightedOnlineCase(c:JsonNode) =
     let fitted=if ids.len==0: fitWeightedOnlineRegressor(x,y,w,batch,epochs,rate,l2,decay)
                else: fitWeightedOnlineClassifier(x,y,w,ids,batch,epochs,rate,l2,decay)
     check(encodeClassicModel(fitted)==encodeClassicModel(m),"weighted online fit and partial fit agree")
+    let csrFit=if ids.len==0: fitWeightedOnlineRegressor(toCSR(x),y,w,batch,epochs,rate,l2,decay)
+               else: fitWeightedOnlineClassifier(toCSR(x),y,w,ids,batch,epochs,rate,l2,decay)
+    check(encodeClassicModel(csrFit)==encodeClassicModel(m),"CSR weighted online fit")
+    compare(csrFit.onlinePredict(toCSR(q)),c["pred"])
+    if ids.len>0: compare(csrFit.onlineProbabilities(toCSR(q)),c["prob"])
     let spec=if ids.len==0:
       persistentWeightedPipeline([],persistentWeightedOnlineRegressorEstimator(batch,epochs,rate,l2,decay))
       else:
