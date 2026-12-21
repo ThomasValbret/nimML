@@ -125,6 +125,7 @@ dense or sparse query matrices. Floating-point reduction order may
 differ across formats, but reductions within the same format remain
 deterministic across thread counts.
 
-The pipeline and selector factories still accept dense unweighted
-training data only. Standalone weighted classifiers can provide
-coefficient-based feature rankings and save/load normally.
+The original pipeline and selector signatures remain unweighted.
+Use the additive weighted selectors and [weighted pipeline APIs](WEIGHTED_EVALUATION.md)
+for weighted dense workflows, or [sparse workflows](SPARSE_WORKFLOWS.md) for weighted CSR. Standalone weighted classifiers can provide
+coefficient-based feature rankings and save/load normally, including CSR.

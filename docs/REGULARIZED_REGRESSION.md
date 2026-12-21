@@ -162,6 +162,7 @@ byte-identical parameters across formats. Within each format the
 multicore reductions use stable order.
 
 Weights and CSR input do not change the stored model format or require
-the training weights at inference. The existing Tensor-based pipeline
-and selector factories remain unweighted; use the standalone methods
-when sample weighting or CSR is needed.
+the training weights at inference. The original Tensor-based pipeline and selector signatures remain
+unweighted. Use the additive weighted selectors and
+[weighted pipeline APIs](WEIGHTED_EVALUATION.md) for weighted dense
+workflows, and [sparse workflows](SPARSE_WORKFLOWS.md) or the standalone methods for CSR fitting and prediction.

@@ -541,13 +541,150 @@ proc weightedLinearCase(c:JsonNode) =
       check(encodeClassicModel(restored)==encodeClassicModel(m),"weighted logistic codec")
       compare(restored.predictRegularizedLogisticProba(sq),c["prob"],atol=5e-6,rtol=5e-6)
 
+proc weightedReliability(r:WeightedReliabilityReport;j:JsonNode) =
+  near(r.ece,j["ece"].getFloat,1e-10,1e-10)
+  near(r.mce,j["mce"].getFloat,1e-10,1e-10)
+  check(r.bins.len==j["bins"].len,"weighted reliability bin count")
+  for i,b in r.bins:
+    let v=j["bins"][i]
+    check(b.count==v[0].getInt,"raw observations")
+    near(b.mass,v[1].getFloat,1e-10,1e-10)
+    near(b.meanConfidence,v[2].getFloat,1e-10,1e-10)
+    near(b.accuracy,v[3].getFloat,1e-10,1e-10)
+
+proc weightedEvaluationCase(c:JsonNode) =
+  let y=tensor(c["y"]); let w=tensor(c["w"])
+  case c["kind"].getStr
+  of "regression":
+    let p=tensor(c["p"])
+    near(weightedMeanAbsoluteError(p,y,w),c["mae"].getFloat,1e-10,1e-10)
+    near(weightedMeanSquaredError(p,y,w),c["mse"].getFloat,1e-10,1e-10)
+    near(weightedRootMeanSquaredError(p,y,w),sqrt(c["mse"].getFloat),1e-10,1e-10)
+  of "binary":
+    let p=tensor(c["p"])
+    ranking(weightedBinaryRanking(p,y,w),c["ranking"])
+    near(weightedBinaryLogLoss(p,y,w),c["logloss"].getFloat,1e-10,1e-10)
+    weightedReliability(weightedBinaryReliability(p,y,w,bins=5),c["reliability"])
+  of "multiclass":
+    let p=tensor(c["p"]); let pred=tensor(c["pred"]); let ids=ints(c["order"])
+    let r=weightedClassificationReport(pred,y,ids,w)
+    near(r.accuracy,c["acc"].getFloat)
+    near(r.balancedAccuracy,c["balanced"].getFloat)
+    near(weightedBalancedAccuracy(pred,y,w),r.balancedAccuracy)
+    near(weightedLabelAccuracy(pred,y,w),r.accuracy)
+    scores(r.macroAverage,c["macro"]); scores(r.weightedAverage,c["weighted"])
+    for i,e in r.classes:
+      near(e.support,c["report"][i][3].getFloat)
+      scores(e.scores,c["report"][i])
+      for j in 0..<ids.len: near(r.confusion.basePtr[i*ids.len+j],c["confusion"][i][j].getFloat)
+    let pr=weightedMulticlassProbabilityReport(p,y,ids,w)
+    near(pr.logLoss,c["logloss"].getFloat,1e-10,1e-10)
+    near(pr.brierScore,c["brier"].getFloat,1e-10,1e-10)
+    near(pr.accuracy,r.accuracy)
+    near(weightedTopKAccuracy(p,y,ids,w,2),c["top2"].getFloat)
+    near(weightedMulticlassLogitNll(tensor(c["logits"]),y,ids,w),c["nll"].getFloat,1e-10,1e-10)
+    let rank=weightedMulticlassRanking(p,y,ids,w)
+    for i,e in rank.classes: ranking(e.scores,c["ranking"][i])
+    ranking(rank.macroAverage.scores,c["macroRanking"])
+    ranking(rank.weightedAverage.scores,c["weightedRanking"])
+    ranking(rank.microAverage,c["micro"])
+    weightedReliability(weightedMulticlassReliability(p,y,ids,w,bins=5),c["reliability"])
+  of "pipeline":
+    let x=tensor(c["x"]); let q=tensor(c["q"])
+    let s=fitStandardizeMatrix(x,w)
+    for j in 0..<x.shape[1]:
+      near(s.mean.basePtr[j],c["mean"][j].getFloat,1e-5,1e-7)
+      near(s.std.basePtr[j],c["scale"][j].getFloat,1e-6,1e-6)
+    let spec=persistentWeightedPipeline([standardizeStep()],
+      persistentWeightedElasticNetEstimator(alpha=c["alpha"].getFloat,l1Ratio=c["ratio"].getFloat,tolerance=1e-9))
+    let fitted=fitWeightedPipeline(spec,x,y,w)
+    let restored=decodeClassicModel(encodeClassicModel(fitted),FittedPipeline)
+    check(encodeClassicModel(restored)==encodeClassicModel(fitted),"weighted pipeline codec")
+    compare(fitted.predict(q),c["pred"],atol=5e-6,rtol=5e-6)
+    compare(restored.predict(q),c["pred"],atol=5e-6,rtol=5e-6)
+    var fs:seq[FoldIndices]
+    for f in c["folds"]: fs.add(FoldIndices(train:ints(f["train"]),test:ints(f["test"])))
+    let evaluation=crossValidateWeightedPipeline(spec,x,y,w,fs,weightedMeanAbsoluteError)
+    for i,v in evaluation.foldScores:
+      near(v,c["scores"][i].getFloat,5e-6,5e-6)
+      near(evaluation.foldWeights[i],c["masses"][i].getFloat)
+    near(evaluation.massWeightedMean,c["massMean"].getFloat,5e-6,5e-6)
+    let oof=weightedOutOfFoldPredict(spec,x,y,w,fs)
+    compare(oof.predictions,c["oof"],atol=5e-6,rtol=5e-6)
+    compare(oof.sampleWeight,c["w"])
+  else: check(false,"unknown weighted evaluation kind")
+
+proc sparseWorkflowCase(c:JsonNode) =
+  let x=toCSR(tensor(c["x"]))
+  case c["kind"].getStr
+  of "transform":
+    let w=tensor(c["w"])
+    let variance=sparseColumnVariances(x,w)
+    let scale=fitSparseStandardize(x,w); let ma=fitSparseMaxAbs(x,w)
+    for i,v in variance:
+      near(v,c["var"][i].getFloat,1e-9,1e-8)
+      near(scale.sparseScales[i],c["scale"][i].getFloat,1e-9,1e-8)
+      near(ma.sparseScales[i],c["maxabs"][i].getFloat,1e-9,1e-8)
+    compare(toDense(applySparseScale(scale,x)),c["standardized"])
+    compare(toDense(applySparseScale(ma,x)),c["maxscaled"])
+    compare(toDense(normalizeCsrRows(x,crnL1)),c["l1"])
+    compare(toDense(normalizeCsrRows(x,crnL2)),c["l2"])
+    compare(toDense(normalizeCsrRows(x,crnMax)),c["linf"])
+    let selection=fitSparseVarianceSelector(x,w,maxFeatures=min(3,x.cols))
+    check(selection.selectedSparseFeatures==ints(c["selected"]),"CSR variance selector order")
+    compare(toDense(applySparseSelection(selection,x)),c["selectedX"])
+  of "regression":
+    let y=tensor(c["y"]); let w=tensor(c["w"]); let q=toCSR(tensor(c["q"]))
+    let spec=sparsePipeline([sparseStandardizeStep()],sparseElasticNetEstimator(
+      alpha=c["alpha"].getFloat,l1Ratio=c["ratio"].getFloat,tolerance=1e-9))
+    let fitted=fitSparsePipeline(spec,x,y,w)
+    let restored=decodeClassicModel(encodeClassicModel(fitted),FittedSparsePipeline)
+    check(encodeClassicModel(restored)==encodeClassicModel(fitted),"CSR pipeline codec")
+    compare(fitted.predict(q),c["pred"],atol=5e-6,rtol=5e-6)
+    compare(restored.predict(q),c["pred"],atol=5e-6,rtol=5e-6)
+    check(fitted.transformSparseFeatures(q).nnz<=q.nnz,"no feature densification")
+    var fs:seq[FoldIndices]
+    for f in c["folds"]: fs.add(FoldIndices(train:ints(f["train"]),test:ints(f["test"])))
+    let cv=evaluateSparsePipelineSplits(spec,x,y,fs,weightedMeanAbsoluteError,w)
+    for i,v in cv.foldScores:
+      near(v,c["scores"][i].getFloat,5e-6,5e-6)
+      near(cv.foldWeights[i],c["masses"][i].getFloat)
+    near(cv.massWeightedMean,c["massMean"].getFloat,5e-6,5e-6)
+    let oof=sparseOutOfFoldPredict(spec,x,y,fs,w)
+    compare(oof.predictions,c["oof"],atol=5e-6,rtol=5e-6)
+    compare(oof.sampleWeight,c["w"])
+  of "logistic":
+    let y=tensor(c["y"]); let w=tensor(c["w"]); let q=toCSR(tensor(c["q"]))
+    let ids=ints(c["classes"])
+    for prob in [false,true]:
+      let spec=sparsePipeline([sparseMaxAbsStep()],sparseRegularizedLogisticEstimator(
+        alpha=c["alpha"].getFloat,l1Ratio=c["ratio"].getFloat,probabilities=prob,
+        classOrder=ids,maxIterations=10000,tolerance=1e-8))
+      let fitted=fitSparsePipeline(spec,x,y,w)
+      let restored=decodeClassicModel(encodeClassicModel(fitted),FittedSparsePipeline)
+      let expected=if prob: c["prob"] else: c["pred"]
+      compare(fitted.predict(q),expected,atol=6e-6,rtol=6e-6)
+      compare(restored.predict(q),expected,atol=6e-6,rtol=6e-6)
+  of "nb":
+    let y=tensor(c["y"]); let q=toCSR(tensor(c["q"])); let ids=ints(c["classes"])
+    for prob in [false,true]:
+      for e in [sparseMultinomialNBEstimator(alpha=c["alpha"].getFloat,probabilities=prob,classOrder=ids),
+          sparseIncrementalMultinomialNBEstimator(alpha=c["alpha"].getFloat,probabilities=prob,classOrder=ids)]:
+        let spec=sparsePipeline([sparseNormalizeStep()],e)
+        let fitted=fitSparsePipeline(spec,x,y)
+        let restored=decodeClassicModel(encodeClassicModel(fitted),FittedSparsePipeline)
+        let expected=if prob: c["prob"] else: c["pred"]
+        compare(fitted.predict(q),expected,atol=5e-6,rtol=5e-6)
+        compare(restored.predict(q),expected,atol=5e-6,rtol=5e-6)
+  else: check(false,"unknown sparse workflow kind")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -568,6 +705,8 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "incremental_statistics": incrementalCase(c)
         of "regularized_logistic": regularizedLogisticCase(c)
         of "weighted_linear": weightedLinearCase(c)
+        of "weighted_evaluation": weightedEvaluationCase(c)
+        of "sparse_workflows": sparseWorkflowCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)
