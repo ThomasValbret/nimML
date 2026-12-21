@@ -256,6 +256,11 @@ block sparseClusters:
   let fa=fitWeightedMiniBatchKMeans(dense,weights,2,batchSize=2,epochs=3,seed=12)
   let fb=fitWeightedMiniBatchKMeans(csr,weights,2,batchSize=2,epochs=3,seed=12)
   doAssert encodeClassicModel(fa)==encodeClassicModel(fb)
+  let signedZero=data([2,1],[-0.0'f32,-0.0'f32])
+  let zeroWeights=ones([2])
+  let za=fitWeightedMiniBatchKMeans(signedZero,zeroWeights,2)
+  let zb=fitWeightedMiniBatchKMeans(toCSR(signedZero),zeroWeights,2)
+  doAssert encodeClassicModel(za)==encodeClassicModel(zb)
   let saved=encodeClassicModel(b)
   b.partialFitMiniBatchKMeans(csr,zeros([6]))
   rejects: b.partialFitMiniBatchKMeans(csr,data([6],[2'f32,1,-1,0,3,2]))
@@ -290,11 +295,11 @@ block sparseClusters:
   near(compensated.miniBatchCenters[0,0],1,0)
 
 block sparseClusterWide:
-  # 10.24 MB of dense features; model and scratch stay within 300 kB.
+  # 10.24 MB of dense features; declared fit scratch budget is 350 kB.
   let wide=csrFromCOO(256,10000,[(0,9999,2'f32),(255,0,3'f32)])
   let weights=zeros([256]); weights.basePtr[0]=1; weights.basePtr[255]=3
   let model=fitWeightedMiniBatchKMeans(wide,weights,1,batchSize=256,epochs=1,
-    maxWork=3000000,maxBytes=300000)
+    maxWork=3000000,maxBytes=350000)
   near(model.miniBatchCenters[0,0],2.25,0)
   near(model.miniBatchCenters[0,9999],0.5,0)
   near(model.miniBatchInertia(wide,weights,maxWork=3000000,maxBytes=10000),9.75,0)

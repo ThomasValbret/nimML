@@ -154,6 +154,8 @@ are for direct estimators and leave sparse pipeline specifications unchanged.
 The overloads of `partialFitMiniBatchKMeans`, `fitWeightedMiniBatchKMeans`,
 `predictMiniBatchKMeans` and `miniBatchInertia` accept canonical CSR features.
 Initial centers are still dense, and the same tag 45 stores both paths.
+Seeded weighted initialization canonicalizes signed zero to positive zero,
+which CSR requires. Explicit initial centers remain unchanged.
 A model can alternate dense and CSR batches and resume either from a checkpoint.
 
 Assignments are frozen for each batch; ties retain the lowest center index.
@@ -172,7 +174,8 @@ initial implementation. This is a memory-saving path, not a measured
 sparse-complexity or throughput improvement. The dense weighted path uses
 the same arithmetic primitives for checkpoint parity; legacy unweighted
 KMeans is unchanged. Exact tie/rounding behavior is qualified on the same
-platform, not promised between compiler/ISA combinations.
+platform is a test target, not a result established before qualification or a
+promise between compiler/ISA combinations.
 
 ```nim
 var model = newWeightedMiniBatchKMeans(initialCenters)

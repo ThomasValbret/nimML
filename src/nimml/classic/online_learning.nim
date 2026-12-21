@@ -912,7 +912,10 @@ proc fitWeightedMiniBatchKMeans*(x,sampleWeight:Tensor;k:int;batchSize=256;epoch
   for j in 0..<k:
     let pick=pickWeightedRow(r,raw)
     raw[pick]=0
-    for f in 0..<d: initial.basePtr[j*d+f]=x[pick,f]
+    for f in 0..<d:
+      let v=x[pick,f]
+      # Canonical CSR cannot preserve the sign of a zero feature.
+      initial.basePtr[j*d+f]=if v==0: 0'f32 else: v
   result=newWeightedMiniBatchKMeans(initial)
   # Release the selection scratch before training; every batch validates its
   # full contents, including zero-weight rows.
