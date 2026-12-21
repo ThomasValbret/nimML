@@ -2,13 +2,15 @@
 ## Each fit returns a distinct fitted object; specs hold configuration only.
 import std/math
 import ../core/[alloc,tensor]
-import ../data/[dataset,transform,rng,validation,class_labels]
+import ../data/[dataset,transform,rng,validation,class_labels,sample_weights]
 import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning,regularized_regression,incremental_statistics,regularized_logistic]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
   EstimatorFactory* = proc(x,y:Tensor; rng:Rng):PredictFn {.closure.}
   ScoreFn* = proc(pred,truth:Tensor):float64 {.closure.}
+  WeightedEstimatorFactory* = proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn {.closure.}
+  WeightedScoreFn* = proc(pred,truth,sampleWeight:Tensor):float64 {.closure.}
   BuiltinEncoder = proc(w:var ClassicWriter) {.closure.}
   FittedBuiltin = object
     kind:ClassicModelTag
@@ -17,6 +19,7 @@ type
     predictor:PredictFn
     encoder:BuiltinEncoder
   PersistentEstimatorFactory* = proc(x,y:Tensor;rng:Rng):FittedBuiltin {.closure.}
+  PersistentWeightedEstimatorFactory* = proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin {.closure.}
   PreprocessKind* = enum ppStandardize,ppMinMax,ppPCA,ppFeatureSelect,ppKernelPCA,ppRandomProjection,ppRandomFourierFeatures,ppNystrom,ppIncrementalStandardize
   PreprocessSpec* = object
     kind*:PreprocessKind
@@ -41,6 +44,8 @@ type
     steps*:seq[PreprocessSpec]
     estimator*:EstimatorFactory
     persistent:PersistentEstimatorFactory
+    weighted:WeightedEstimatorFactory
+    weightedPersistent:PersistentWeightedEstimatorFactory
   FittedStep = object
     case kind:PreprocessKind
     of ppStandardize: standard:StandardizeParams
@@ -63,6 +68,10 @@ type
     foldScores*:seq[float64]
     foldSizes*:seq[int]
     mean*,stddev*:float64
+  WeightedCrossValidationResult* = object
+    foldScores*,foldWeights*:seq[float64]
+    foldSizes*:seq[int]
+    mean*,stddev*,massWeightedMean*:float64
 
 proc standardizeStep*():PreprocessSpec = PreprocessSpec(kind:ppStandardize)
 proc incrementalStandardizeStep*(batchSize=256;minScale=1e-7):PreprocessSpec =
@@ -137,6 +146,13 @@ proc persistentPipeline*(steps:openArray[PreprocessSpec];estimator:PersistentEst
   if estimator==nil: raise newException(ValueError,"pipeline requires a persistent estimator")
   PipelineSpec(steps: @steps,persistent:estimator)
 
+proc weightedPipeline*(steps:openArray[PreprocessSpec];estimator:WeightedEstimatorFactory):PipelineSpec =
+  if estimator==nil: raise newException(ValueError,"weighted pipeline requires an estimator")
+  PipelineSpec(steps: @steps,weighted:estimator)
+proc persistentWeightedPipeline*(steps:openArray[PreprocessSpec];estimator:PersistentWeightedEstimatorFactory):PipelineSpec =
+  if estimator==nil: raise newException(ValueError,"weighted pipeline requires a persistent estimator")
+  PipelineSpec(steps: @steps,weightedPersistent:estimator)
+
 proc checkXY(x,y:Tensor) =
   if x==nil or y==nil or x.shape.len!=2 or x.shape[0]<=0 or x.shape[1]<=0 or
      y.shape.len notin [1,2] or (y.shape.len==2 and y.shape[1]!=1) or
@@ -160,7 +176,7 @@ proc apply(s:FittedStep;x:Tensor):Tensor =
   of ppIncrementalStandardize: incrementalStandardize(s.onlineStandardizer,x)
 
 proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline =
-  if (spec.estimator==nil)==(spec.persistent==nil):
+  if spec.weighted!=nil or spec.weightedPersistent!=nil or (spec.estimator==nil)==(spec.persistent==nil):
     raise newException(ValueError,"pipeline requires exactly one estimator")
   var features=x
   result=FittedPipeline(inputWidth:x.shape[1])
@@ -214,6 +230,52 @@ proc fitPipeline*(spec:PipelineSpec;x,y:Tensor; rng:Rng=nil):FittedPipeline =
   ## fresh model state and must not capture mutable state from other fits.
   checkXY(x,y)
   fitOwnedPipeline(spec,owned(x),owned(y).reshape([x.shape[0],1]),rng)
+
+proc fitOwnedWeightedPipeline(spec:PipelineSpec;x,target,weights:Tensor;rng:Rng):FittedPipeline =
+  if spec.estimator!=nil or spec.persistent!=nil or (spec.weighted==nil)==(spec.weightedPersistent==nil):
+    raise newException(ValueError,"weighted pipeline requires exactly one weighted estimator")
+  discard checkedSampleWeights(weights,x.shape[0])
+  # Reject unsupported data-dependent transforms rather than dropping weights.
+  for step in spec.steps:
+    if step.kind notin {ppStandardize,ppMinMax,ppFeatureSelect,ppRandomProjection,ppRandomFourierFeatures} or
+        (step.kind==ppFeatureSelect and step.selectionKind notin {fsElasticNetRegression,fsElasticNetClassification}):
+      raise newException(ValueError,"preprocessing step has no weighted fit")
+  var features=x
+  result=FittedPipeline(inputWidth:x.shape[1])
+  for step in spec.steps:
+    let fitted=case step.kind
+      of ppStandardize: FittedStep(kind:ppStandardize,standard:fitStandardizeMatrix(features,weights))
+      of ppMinMax: FittedStep(kind:ppMinMax,minmax:fitMinMaxMatrix(features,weights))
+      of ppFeatureSelect:
+        let selector=if step.selectionKind==fsElasticNetRegression:
+            fitElasticNetSelector(features,target,weights,step.selectionAlpha,step.selectionL1Ratio,step.components,
+              step.selectionMinAbs,step.selectionMaxSweeps,step.selectionTolerance)
+          else:
+            fitRegularizedLogisticSelector(features,target,weights,step.selectionAlpha,step.selectionL1Ratio,step.components,
+              step.selectionMinAbs,step.selectionMaxSweeps,step.selectionTolerance)
+        FittedStep(kind:ppFeatureSelect,selector:selector)
+      of ppRandomProjection: FittedStep(kind:ppRandomProjection,projection:fitRandomProjection(features,step.components,step.projectionKind,step.projectionSeed))
+      of ppRandomFourierFeatures: FittedStep(kind:ppRandomFourierFeatures,fourier:fitRandomFourierFeatures(features,step.components,step.projectionGamma,step.projectionSeed))
+      else: raise newException(ValueError,"preprocessing step has no weighted fit")
+    features=fitted.apply(features)
+    result.steps.add(fitted)
+  result.transformedWidth=features.shape[1]
+  let r=if rng==nil: newRng(0) else: rng
+  if spec.weightedPersistent!=nil:
+    result.builtin=spec.weightedPersistent(features,target,weights,r)
+    if result.builtin.width!=result.transformedWidth or result.builtin.encoder==nil:
+      raise newException(ValueError,"weighted persistent estimator returned incompatible state")
+    result.predictor=result.builtin.predictor
+  else:
+    result.predictor=spec.weighted(features,target,weights,r)
+  if result.predictor==nil: raise newException(ValueError,"weighted estimator returned no predictor")
+
+proc fitWeightedPipeline*(spec:PipelineSpec;x,y,sampleWeight:Tensor;rng:Rng=nil):FittedPipeline =
+  ## Own data and weights; custom factories must return fresh model state.
+  checkXY(x,y)
+  discard checkedSampleWeights(sampleWeight,x.shape[0])
+  fitOwnedWeightedPipeline(spec,owned(x),owned(y).reshape([x.shape[0],1]),
+    owned(sampleWeight).reshape([x.shape[0],1]),rng)
 
 proc transformFeatures*(p:FittedPipeline;x:Tensor):Tensor =
   if p==nil or p.predictor==nil or x==nil or x.shape.len!=2 or x.shape[1]!=p.inputWidth:
@@ -413,6 +475,106 @@ proc crossValidatePipeline*(spec:PipelineSpec;x,y:Tensor;k:int;score:ScoreFn;
       raise newException(ValueError,"group ID required for every row")
     folds=groupedFoldIndices(groups,k,r)
   crossValidatePipeline(spec,x,y,folds,score,seed xor 0xd1b54a32d192ed03'u64)
+
+proc summarizeWeightedFolds*(r:var WeightedCrossValidationResult) =
+  if r.foldScores.len==0 or r.foldScores.len!=r.foldWeights.len or r.foldScores.len!=r.foldSizes.len:
+    raise newException(ValueError,"invalid weighted fold summary")
+  r.mean=0; r.stddev=0; r.massWeightedMean=0
+  var total=0.0
+  for i,v in r.foldScores:
+    if not finiteNumber(v) or not finiteNumber(r.foldWeights[i]) or r.foldWeights[i]<=0 or r.foldSizes[i]<=0:
+      raise newException(ValueError,"invalid weighted fold score or mass")
+    total+=r.foldWeights[i]
+    r.mean+=v/float64(r.foldScores.len)
+  for i,v in r.foldScores:
+    r.stddev+=(v-r.mean)*(v-r.mean)/float64(r.foldScores.len)
+    r.massWeightedMean+=v*(r.foldWeights[i]/total)
+  r.stddev=sqrt(r.stddev)
+  if not finiteNumber(total) or not finiteNumber(r.mean) or not finiteNumber(r.stddev) or not finiteNumber(r.massWeightedMean):
+    raise newException(ValueError,"nonfinite weighted fold summary")
+
+proc validateWeightedSplits*(folds:openArray[FoldIndices];sampleWeight:Tensor;n:int) =
+  validatePipelineSplits(folds,n)
+  let w=checkedSampleWeights(sampleWeight,n)
+  for f in folds:
+    var train=0.0; var test=0.0
+    for i in f.train: train+=w.values[i]
+    for i in f.test: test+=w.values[i]
+    if train<=0 or test<=0: raise newException(ValueError,"weighted fold has zero train or test mass")
+
+proc evaluateWeightedPipelineSplits*(spec:PipelineSpec;x,y,sampleWeight:Tensor;
+    folds:openArray[FoldIndices];score:WeightedScoreFn;seed=0'u64):WeightedCrossValidationResult =
+  checkXY(x,y)
+  if score==nil: raise newException(ValueError,"missing weighted score")
+  validateWeightedSplits(folds,sampleWeight,x.shape[0])
+  let rng=newRng(seed)
+  let xc=x.contiguous; let yc=y.contiguous; let wc=sampleWeight.contiguous
+  for f in folds:
+    let fitSeed=uint64(rng.nextU32()) or (uint64(rng.nextU32()) shl 32)
+    let m=fitOwnedWeightedPipeline(spec,gather(xc,f.train),gather(yc,f.train),gather(wc,f.train),newRng(fitSeed))
+    let wt=gather(wc,f.test)
+    let total=checkedSampleWeights(wt,f.test.len).total
+    let v=score(m.predict(gather(xc,f.test)),gather(yc,f.test),wt)
+    if not finiteNumber(v): raise newException(ValueError,"nonfinite weighted fold score")
+    result.foldScores.add(v); result.foldSizes.add(f.test.len); result.foldWeights.add(total)
+  result.summarizeWeightedFolds()
+
+proc crossValidateWeightedPipeline*(spec:PipelineSpec;x,y,sampleWeight:Tensor;folds:openArray[FoldIndices];
+    score:WeightedScoreFn;seed=0'u64):WeightedCrossValidationResult =
+  checkXY(x,y)
+  validateFolds(folds,x.shape[0])
+  evaluateWeightedPipelineSplits(spec,x,y,sampleWeight,folds,score,seed)
+
+proc crossValidateWeightedPipeline*(spec:PipelineSpec;x,y,sampleWeight:Tensor;k:int;score:WeightedScoreFn;
+    mode=cvKFold;groups:Tensor=nil;seed=0'u64;shuffle=true):WeightedCrossValidationResult =
+  checkXY(x,y)
+  let r=if shuffle: newRng(seed) else: nil
+  var folds:seq[FoldIndices]
+  case mode
+  of cvKFold:
+    for (train,test) in kFoldSplits(tensorDataset(x,y),k,r):
+      folds.add(FoldIndices(train:train.indices,test:test.indices))
+  of cvStratified: folds=stratifiedFoldIndices(y,k,r)
+  of cvGrouped:
+    if groups==nil or groups.numel!=x.shape[0]: raise newException(ValueError,"group ID required for every row")
+    folds=groupedFoldIndices(groups,k,r)
+  crossValidateWeightedPipeline(spec,x,y,sampleWeight,folds,score,seed xor 0xd1b54a32d192ed03'u64)
+
+proc crossValidateWeightedTimeSeriesPipeline*(spec:PipelineSpec;x,y,sampleWeight:Tensor;nSplits:int;
+    score:WeightedScoreFn;testSize=0;gap=0;maxTrainSize=0;minTrainSize=1;seed=0'u64):WeightedCrossValidationResult =
+  checkXY(x,y)
+  evaluateWeightedPipelineSplits(spec,x,y,sampleWeight,timeSeriesFoldIndices(x.shape[0],nSplits,testSize,gap,maxTrainSize,minTrainSize),score,seed)
+
+type WeightedOutOfFoldPredictions* = object
+  rows*,foldIds*:seq[int]
+  predictions*,truth*,sampleWeight*:Tensor
+
+proc weightedOutOfFoldPredict*(spec:PipelineSpec;x,y,sampleWeight:Tensor;folds:openArray[FoldIndices];
+    seed=0'u64):WeightedOutOfFoldPredictions =
+  checkXY(x,y)
+  let n=x.shape[0]
+  validateWeightedSplits(folds,sampleWeight,n)
+  var owners=newSeq[int](n); var positions=newSeq[int](n)
+  for f,s in folds:
+    for row in s.test: owners[row]=f+1
+  for i,f in owners:
+    if f>0:
+      positions[i]=result.rows.len; result.rows.add(i); result.foldIds.add(f-1)
+  let xc=x.contiguous; let yc=y.contiguous; let wc=sampleWeight.contiguous
+  result.truth=gather(yc,result.rows)
+  result.sampleWeight=gather(wc,result.rows)
+  let rng=newRng(seed)
+  var width=0
+  for f in folds:
+    let fitSeed=uint64(rng.nextU32()) or (uint64(rng.nextU32()) shl 32)
+    let m=fitOwnedWeightedPipeline(spec,gather(xc,f.train),gather(yc,f.train),gather(wc,f.train),newRng(fitSeed))
+    let pred=m.predict(gather(xc,f.test)).contiguous
+    let d=if pred.shape.len==1: 1 else: pred.shape[1]
+    if d<1 or (width>0 and d!=width): raise newException(ValueError,"inconsistent fold output width")
+    if width==0:
+      width=d; result.predictions=empty([result.rows.len,d])
+    for i,row in f.test:
+      copyMem(offsetPtr(result.predictions.basePtr,positions[row]*d),offsetPtr(pred.basePtr,i*d),d*sizeof(Scalar))
 
 proc linearSVMEstimator*(cost=1.0;maxEpochs=1000;tol=1e-4;biasScale=1.0):EstimatorFactory =
   result=proc(x,y:Tensor;rng:Rng):PredictFn =
@@ -766,3 +928,48 @@ proc persistentRegularizedLogisticEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=
                                              maxIterations=2000;tolerance=1e-7):PersistentEstimatorFactory =
   result=proc(x,y:Tensor;rng:Rng):FittedBuiltin =
     builtin(fitRegularizedLogistic(x,y,alpha,l1Ratio,fitIntercept,maxIterations,tolerance),probabilities)
+
+
+proc weightedElasticNetEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;maxSweeps=1000;
+    tolerance=1e-7):WeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let model=fitElasticNet(x,y,sampleWeight,alpha,l1Ratio,fitIntercept,maxSweeps,tolerance)
+    if not model.regularizedConverged: raise newException(ValueError,"weighted Elastic Net estimator did not converge")
+    result=proc(q:Tensor):Tensor=regularizedPredict(model,q)
+proc weightedLassoEstimator*(alpha=0.1;fitIntercept=true;maxSweeps=1000;tolerance=1e-7):WeightedEstimatorFactory =
+  weightedElasticNetEstimator(alpha,1.0,fitIntercept,maxSweeps,tolerance)
+proc persistentWeightedElasticNetEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;maxSweeps=1000;
+    tolerance=1e-7):PersistentWeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitElasticNet(x,y,sampleWeight,alpha,l1Ratio,fitIntercept,maxSweeps,tolerance))
+proc persistentWeightedLassoEstimator*(alpha=0.1;fitIntercept=true;maxSweeps=1000;tolerance=1e-7):PersistentWeightedEstimatorFactory =
+  persistentWeightedElasticNetEstimator(alpha,1.0,fitIntercept,maxSweeps,tolerance)
+
+proc checkWeightedOrder(order:seq[int];probabilities:bool) =
+  if probabilities and order.len<2:
+    raise newException(ValueError,"weighted probability factories require explicit sorted classes")
+  for i,id in order:
+    if checkedClassId(float64(Scalar(id)))!=id or (i>0 and order[i-1]>=id):
+      raise newException(ValueError,"invalid weighted classifier class order")
+proc checkWeightedModelOrder(m:RegularizedLogistic;order:seq[int]) =
+  if order.len>0 and m.regularizedLogisticClasses!=order:
+    raise newException(ValueError,"weighted training fold lacks or changes expected classes")
+
+proc weightedRegularizedLogisticEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;probabilities=false;
+    maxIterations=2000;tolerance=1e-7;classOrder:seq[int]= @[]):WeightedEstimatorFactory =
+  let ids=classOrder
+  checkWeightedOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let m=fitRegularizedLogistic(x,y,sampleWeight,alpha,l1Ratio,fitIntercept,maxIterations,tolerance)
+    if not m.regularizedLogisticConverged: raise newException(ValueError,"weighted logistic estimator did not converge")
+    checkWeightedModelOrder(m,ids)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: m.predictRegularizedLogisticProba(q) else: m.predictRegularizedLogistic(q)
+proc persistentWeightedRegularizedLogisticEstimator*(alpha=0.1;l1Ratio=0.5;fitIntercept=true;probabilities=false;
+    maxIterations=2000;tolerance=1e-7;classOrder:seq[int]= @[]):PersistentWeightedEstimatorFactory =
+  let ids=classOrder
+  checkWeightedOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    let m=fitRegularizedLogistic(x,y,sampleWeight,alpha,l1Ratio,fitIntercept,maxIterations,tolerance)
+    checkWeightedModelOrder(m,ids)
+    builtin(m,probabilities)

@@ -11,10 +11,11 @@ Lot 19 adds empirical MI and mRMR selection references.
 Lots 20–24 add scalable projections, online learning, regularized regression,
 incremental statistics and regularized logistic classification.
 Lot 25 adds weighted dense/CSR penalized regression and classification.
+Lot 26 adds weighted evaluation, preprocessing and model-selection workflows.
 
 ## Corpus and oracle conventions
 
-The fourteen small JSON datasets in `tests/fixtures/independent_oracles/` are
+The fifteen small JSON datasets in `tests/fixtures/independent_oracles/` are
 self-contained. All feature inputs are rounded to the binary32 values NimML
 actually receives. References are calculated in binary64, then checked against
 NimML with explicit absolute/relative tolerances. An input fingerprint manifest
@@ -36,7 +37,8 @@ is checked before each run. Expected results are never recalculated by NimML.
 | incremental_statistics.json | 6 | NumPy batch statistics, sklearn multinomial NB and log-domain Gaussian NB |
 | regularized_logistic.json | 8 | sklearn SAGA and independent KKT verification |
 | weighted_linear.json | 11 | weighted sklearn Lasso/ElasticNet/SAGA, NumPy weighted ridge, independent KKT checks; both native dense and CSR training/prediction |
-| **Total** | **87** | |
+| weighted_evaluation.json | 9 | weighted metrics, sklearn weighted confusion/ROC/AP and Elastic Net/StandardScaler, NumPy calibration reliability and independent fold references |
+| **Total** | **96** | |
 
 The regression and PCA cases include rank deficiency, underdetermination,
 strong regularization, noise, anisotropy, and large offsets. Evaluation includes
@@ -98,11 +100,11 @@ Override the compiler via `NIM=/path/to/nim`; `NIMML_QA_PARALLEL_BUILD`
 defaults to 4. Each profile has a separate build directory. Select
 `evaluation`, `numerics`, `estimators` `neural` `clustering` `anomaly_selection` `projections`, `multivariate_selection`, `scalable_projections`, `online_learning`,
 `regularized_regression`, `incremental_statistics`, `regularized_logistic` or
-`weighted_linear` in place of `all`
+`weighted_linear` or `weighted_evaluation` in place of `all`
 to run only that category. Each successful case prints its name, thread
 budget and backend. Any assertion or compilation failure exits nonzero.
 
-Each profile checks the 87 cases in three contexts: scalar 1 thread,
+Each profile checks the 96 cases in three contexts: scalar 1 thread,
 scalar 4 threads, automatic ISA 4 threads. The source does not infer a
 particular ISA merely from the automatic backend. A successful local x86
 run does not imply a native ARM64 qualification; rerun the same corpus
@@ -117,6 +119,7 @@ Use the same versions and a single BLAS thread for reproducible generation.
 ```bash
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_independent_oracles.py
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_weighted_linear_oracles.py
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python tools/generate_weighted_evaluation_oracles.py
 sha256sum -c tests/fixtures/independent_oracles/SHA256SUMS
 ```
 

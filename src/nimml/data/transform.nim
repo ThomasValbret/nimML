@@ -2,6 +2,8 @@
 import std/math
 import ../core/[alloc, tensor]
 import ./dataset
+import ./sample_weights
+import ../parallel/pool
 import ../classic/persist_codec
 
 type
@@ -148,6 +150,54 @@ proc fitMinMaxMatrix*(x:Tensor):MinMaxParams =
       if not finite(v): raise newException(ValueError,"minmax: non-finite value")
       if v<lo[j]: lo[j]=v
       if v>hi[j]: hi[j]=v
+  for j in 0..<d:
+    if float64(hi[j])-float64(lo[j])<1e-7: hi[j]=lo[j]+1'f32
+
+proc fitStandardizeMatrix*(x,sampleWeight:Tensor):StandardizeParams =
+  ## Weighted population moments; zero mass does not contribute to fit.
+  if x==nil or x.shape.len!=2 or x.shape[0]<=0 or x.shape[1]<=0:
+    raise newException(ValueError,"weighted standardize expects nonempty matrix")
+  let n=x.shape[0]; let d=x.shape[1]; let t=x.contiguous
+  let w=checkedSampleWeights(sampleWeight,n)
+  let px=t.basePtr
+  for i in 0..<t.numel:
+    if not finite(px[i]): raise newException(ValueError,"standardize: non-finite value")
+  var first=0
+  while w.values[first]==0: inc first
+  let anchor=first
+  result.mean=empty([d]); result.std=empty([d]); result.preciseMean=emptyOf[float64]([d])
+  let pm=result.preciseMean.basePtr; let mu=result.mean.basePtr; let sd=result.std.basePtr
+  parallelForWork(d,float64(n)*float64(d)*2,proc(lo,hi:int) {.gcsafe.} =
+    for j in lo..<hi:
+      let a=float64(px[anchor*d+j])
+      var offset=0.0
+      for i in 0..<n: offset+=w.values[i]/w.total*(float64(px[i*d+j])-a)
+      var variance=0.0
+      for i in 0..<n:
+        let delta=float64(px[i*d+j])-a-offset
+        variance+=w.values[i]/w.total*delta*delta
+      pm[j]=a+offset; mu[j]=Scalar(pm[j])
+      let std=sqrt(max(0.0,variance))
+      sd[j]=if std<1e-7: 1'f32 else: Scalar(std))
+  for j in 0..<d:
+    if not finite(mu[j]) or not finite(sd[j]) or sd[j]<=0:
+      raise newException(ValueError,"weighted standardize outside Float32 range")
+
+proc fitMinMaxMatrix*(x,sampleWeight:Tensor):MinMaxParams =
+  ## Extrema of positive-mass observations only; all inputs must be finite.
+  if x==nil or x.shape.len!=2 or x.shape[0]<=0 or x.shape[1]<=0:
+    raise newException(ValueError,"weighted minmax expects nonempty matrix")
+  let n=x.shape[0]; let d=x.shape[1]; let t=x.contiguous
+  let w=checkedSampleWeights(sampleWeight,n)
+  result.lo=empty([d]); result.hi=empty([d])
+  let lo=result.lo.basePtr; let hi=result.hi.basePtr; let px=t.basePtr
+  for j in 0..<d: lo[j]=Inf; hi[j]= -Inf
+  for i in 0..<n:
+    for j in 0..<d:
+      let v=px[i*d+j]
+      if not finite(v): raise newException(ValueError,"minmax: non-finite value")
+      if w.values[i]>0:
+        lo[j]=min(lo[j],v); hi[j]=max(hi[j],v)
   for j in 0..<d:
     if float64(hi[j])-float64(lo[j])<1e-7: hi[j]=lo[j]+1'f32
 

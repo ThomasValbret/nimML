@@ -1,28 +1,9 @@
 ## Shared sample mass validation and sparse centered-column statistics.
 ## Internal helpers; no change to the model serialization.
-import ../core/tensor
 import ../ops/sparse
 import ../parallel/pool
-import ./persist_codec
-
-proc sampleMass*(weights:Tensor;n:int):seq[float64] =
-  if n<=0: raise newException(ValueError,"empty sample mass")
-  result=newSeq[float64](n)
-  if weights==nil:
-    for i in 0..<n: result[i]=1.0/float64(n)
-    return
-  if weights.shape.len notin [1,2] or weights.shape[0]!=n or
-      (weights.shape.len==2 and weights.shape[1]!=1):
-    raise newException(ValueError,"sampleWeight must have shape [N] or [N,1]")
-  let w=weights.contiguous
-  var total=0.0
-  for i in 0..<n:
-    let v=float64(w.basePtr[i])
-    if not finiteNumber(v) or v<0: raise newException(ValueError,"invalid sample weight")
-    result[i]=v
-    total+=v
-  if not finiteNumber(total) or total<=0: raise newException(ValueError,"zero sample mass")
-  for i in 0..<n: result[i]/=total
+import ../data/sample_weights
+export sample_weights
 
 proc gapWork*(n,nnz,d:int):float64 =
   ## At most two nodes per level for each gap between explicit entries.

@@ -2,7 +2,7 @@
 ## Trials are sequential; each estimator may use the current CPU context.
 import std/[math,sets,algorithm]
 import ../core/[alloc,tensor]
-import ../data/[validation,rng]
+import ../data/[validation,rng,sample_weights]
 import ./pipeline
 
 type
@@ -187,3 +187,94 @@ proc nestedSearchPipelines*(candidates:openArray[PipelineCandidate];x,y:Tensor;
   result.outer.stddev=sqrt(result.outer.stddev)
   if not finite(result.outer.mean) or not finite(result.outer.stddev):
     raise newException(ValueError,"nonfinite outer summary")
+
+type
+  WeightedScoreAggregation* = enum wsaMeanFold,wsaMeanByMass,wsaMeanByRows
+  WeightedPipelineTrial* = object
+    candidateIndex*:int
+    name*:string
+    parameters*:seq[float64]
+    evaluation*:WeightedCrossValidationResult
+    objective*:float64
+  WeightedPipelineSearchResult* = object
+    trials*:seq[WeightedPipelineTrial]
+    bestIndex*:int
+    bestScore*:float64
+    bestModel*:FittedPipeline
+  WeightedInnerSplitBuilder* = proc(trainTruth,trainWeight:Tensor;trainRows:seq[int];seed:uint64):seq[FoldIndices] {.closure.}
+  WeightedNestedSearchResult* = object
+    outer*:WeightedCrossValidationResult
+    selectedIndices*:seq[int]
+    innerSearches*:seq[WeightedPipelineSearchResult]
+
+proc runWeightedSearch(candidates:openArray[PipelineCandidate];indices:seq[int];x,y,sampleWeight:Tensor;
+    folds:openArray[FoldIndices];score:WeightedScoreFn;direction:SearchDirection;
+    aggregation:WeightedScoreAggregation;seed:uint64;refit:bool):WeightedPipelineSearchResult =
+  if x==nil or x.shape.len!=2 or x.shape[1]<1 or y==nil or y.shape.len notin [1,2] or
+      (y.shape.len==2 and y.shape[1]!=1) or y.shape[0]!=x.shape[0] or score==nil:
+    raise newException(ValueError,"invalid weighted search input")
+  validateWeightedSplits(folds,sampleWeight,x.shape[0])
+  result.bestIndex= -1
+  for i in indices:
+    let c=candidates[i]
+    let evaluation=evaluateWeightedPipelineSplits(c.spec,x,y,sampleWeight,folds,score,seed)
+    var objective=case aggregation
+      of wsaMeanFold: evaluation.mean
+      of wsaMeanByMass: evaluation.massWeightedMean
+      of wsaMeanByRows: 0.0
+    if aggregation==wsaMeanByRows:
+      var n=0
+      for size in evaluation.foldSizes: n+=size
+      for f,v in evaluation.foldScores: objective+=v*float64(evaluation.foldSizes[f])/float64(n)
+    if not finite(objective): raise newException(ValueError,"nonfinite weighted search objective")
+    result.trials.add(WeightedPipelineTrial(candidateIndex:i,name:c.name,parameters:c.parameters,
+      evaluation:evaluation,objective:objective))
+    if result.bestIndex<0 or (direction==sdMinimize and objective<result.bestScore) or
+        (direction==sdMaximize and objective>result.bestScore):
+      result.bestIndex=i; result.bestScore=objective
+  if refit: result.bestModel=fitWeightedPipeline(candidates[result.bestIndex].spec,x,y,sampleWeight,newRng(seed))
+
+proc gridSearchWeightedPipelines*(candidates:openArray[PipelineCandidate];x,y,sampleWeight:Tensor;
+    folds:openArray[FoldIndices];score:WeightedScoreFn;direction=sdMinimize;
+    aggregation=wsaMeanByMass;seed=0'u64;refit=false;maxCandidates=10_000):WeightedPipelineSearchResult =
+  checkCandidates(candidates,maxCandidates)
+  var indices=newSeq[int](candidates.len)
+  for i in 0..<indices.len: indices[i]=i
+  runWeightedSearch(candidates,indices,x,y,sampleWeight,folds,score,direction,aggregation,seed,refit)
+
+proc randomSearchWeightedPipelines*(candidates:openArray[PipelineCandidate];x,y,sampleWeight:Tensor;
+    folds:openArray[FoldIndices];score:WeightedScoreFn;nTrials:int;direction=sdMinimize;
+    aggregation=wsaMeanByMass;seed=0'u64;refit=false;maxCandidates=10_000):WeightedPipelineSearchResult =
+  checkCandidates(candidates,maxCandidates)
+  runWeightedSearch(candidates,sampleIndices(candidates.len,nTrials,seed xor 0x9e3779b97f4a7c15'u64),
+    x,y,sampleWeight,folds,score,direction,aggregation,seed,refit)
+
+proc nestedSearchWeightedPipelines*(candidates:openArray[PipelineCandidate];x,y,sampleWeight:Tensor;
+    outerFolds:openArray[FoldIndices];inner:WeightedInnerSplitBuilder;score:WeightedScoreFn;
+    direction=sdMinimize;aggregation=wsaMeanByMass;seed=0'u64;maxCandidates=10_000):WeightedNestedSearchResult =
+  ## Inner split builder gets independent copies restricted to outer training.
+  ## Returned indices must be local; no held-out labels/weights may enter fit.
+  checkCandidates(candidates,maxCandidates)
+  if x==nil or y==nil or x.shape.len!=2 or x.shape[1]<1 or
+      y.shape.len notin [1,2] or (y.shape.len==2 and y.shape[1]!=1) or
+      x.shape[0]!=y.shape[0] or inner==nil or score==nil:
+    raise newException(ValueError,"invalid weighted nested search input")
+  validateWeightedSplits(outerFolds,sampleWeight,x.shape[0])
+  let rng=newRng(seed)
+  for f in outerFolds:
+    let foldSeed=uint64(rng.nextU32()) or (uint64(rng.nextU32()) shl 32)
+    let xt=rows(x,f.train); let yt=rows(y,f.train); let wt=rows(sampleWeight,f.train)
+    var local=newSeq[int](f.train.len)
+    for i in 0..<local.len: local[i]=i
+    let splits=inner(rows(yt,local),rows(wt,local),@(f.train),foldSeed)
+    var search=gridSearchWeightedPipelines(candidates,xt,yt,wt,splits,score,direction,
+      aggregation,foldSeed,true,maxCandidates)
+    let wtest=rows(sampleWeight,f.test)
+    let total=checkedSampleWeights(wtest,f.test.len).total
+    let v=score(search.bestModel.predict(rows(x,f.test)),rows(y,f.test),wtest)
+    if not finite(v): raise newException(ValueError,"nonfinite weighted outer score")
+    search.bestModel=nil
+    result.selectedIndices.add(search.bestIndex)
+    result.innerSearches.add(move(search))
+    result.outer.foldScores.add(v); result.outer.foldSizes.add(f.test.len); result.outer.foldWeights.add(total)
+  result.outer.summarizeWeightedFolds()
