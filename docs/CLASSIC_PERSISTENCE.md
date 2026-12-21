@@ -50,6 +50,8 @@ use a new version, not reinterpret v1 fields.
 | WeightedIncrementalStandardizer | FP64 raw mass and anchored population moments, positive row count (tag 39; resumable) |
 | WeightedIncrementalGaussianNB | FP64 raw class masses and moments, positive row counts and vocabulary (tag 40; resumable) |
 | WeightedIncrementalMultinomialNB | FP64 raw class masses and feature counts, positive row counts and vocabulary (tag 41; resumable) |
+| WeightedKNN | Owned positive-mass training rows, targets, weights, k and task type (tag 42) |
+| WeightedKMeans | FP64 centers, raw cluster masses, inertia and convergence diagnostics (tag 43) |
 | KNN | Training feature and target tensors, k |
 | GaussianNB, MultinomialNB | Classes, means/variances or FP64 log probabilities, priors |
 | DecisionTree, RandomForest | Fitted feature width, tree kind, depth and split metadata, ordered nodes/trees |
@@ -216,6 +218,8 @@ count followed by elements. Counts are nonnegative. Ordered fields below:
 | 39 WeightedIncrementalStandardizer | G minScale, WeightedMoments |
 | 40 WeightedIncrementalGaussianNB | G smoothing, L(I) sorted classes, WeightedMoments |
 | 41 WeightedIncrementalMultinomialNB | I width, G alpha, L(I) sorted classes, L(I) positive row counts, L(G) masses, L(G) weighted feature sums |
+| 42 WeightedKNN | I k, B classification, T32 positive training matrix, T32 scalar target column, L(G) positive weights |
+| 43 WeightedKMeans | T64 centers, L(G) cluster masses, G inertia, I center updates, B stable assignments |
 
 Moments = I width, L(I) counts, L(G) anchors, L(G) offsets, L(G) M2.
 WeightedMoments = I width, L(I) positive row counts, L(G) masses, L(G) anchors, L(G) offsets, L(G) M2.

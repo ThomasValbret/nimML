@@ -841,13 +841,48 @@ proc weightedIncrementalCase(c:JsonNode) =
       compare(decodeClassicModel(encodeClassicModel(fitSparsePipeline(spec,toCSR(x),y,w)),FittedSparsePipeline).predict(toCSR(q)),c["prob"])
     else: check(false,"unknown weighted incremental kind")
 
+proc weightedNeighborsCase(c:JsonNode) =
+  let x=tensor(c["x"]); let w=tensor(c["w"])
+  if c["kind"].getStr=="knn":
+    let y=tensor(c["y"]); let q=tensor(c["q"]); let k=c["k"].getInt
+    let classification=c["classification"].getBool
+    let m=fitWeightedKNN(x,y,w,k,classification)
+    let restored=decodeClassicModel(encodeClassicModel(m),WeightedKNN)
+    let ids=ints(c["ids"])
+    for model in [m,restored]:
+      check(model.weightedKNNClasses==ids,"weighted KNN class order")
+      compare(model.predictWeightedKNN(q),c["pred"])
+      if classification: compare(model.predictWeightedKNNProba(q),c["prob"])
+    if classification and ids.len>=2:
+      let spec=persistentWeightedPipeline([],persistentWeightedKNNEstimator(k,probabilities=true,classOrder=ids))
+      compare(decodeClassicModel(encodeClassicModel(fitWeightedPipeline(spec,x,y,w)),FittedPipeline).predict(q),c["prob"])
+    else:
+      let spec=persistentWeightedPipeline([],persistentWeightedKNNEstimator(k,classify=classification))
+      compare(decodeClassicModel(encodeClassicModel(fitWeightedPipeline(spec,x,y,w)),FittedPipeline).predict(q),c["pred"])
+  elif c["kind"].getStr=="kmeans":
+    let init=tensor(c["init"])
+    let m=fitWeightedKMeans(x,w,init.shape[0],iters=c["iters"].getInt,initialCenters=init)
+    let restored=decodeClassicModel(encodeClassicModel(m),WeightedKMeans)
+    for model in [m,restored]:
+      let centers=model.weightedKMeansCenters
+      check(centers.shape==init.shape,"weighted KMeans center shape")
+      for i in 0..<centers.shape[0]:
+        near(model.weightedKMeansMasses[i],c["masses"][i].getFloat,0,1e-14)
+        for j in 0..<centers.shape[1]:
+          near(centers[i,j],c["centers"][i][j].getFloat,1e-8,1e-14)
+      near(model.weightedKMeansInertia,c["inertia"].getFloat,1e-8,1e-12)
+      check(model.weightedKMeansConverged==c["converged"].getBool,"weighted KMeans convergence")
+      check(model.weightedKMeansIterations==c["iterations"].getInt,"weighted KMeans update count")
+      check(model.predictWeightedKMeans(x)==ints(c["pred"]),"weighted KMeans assignments")
+  else: check(false,"unknown weighted neighbors kind")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental","weighted_neighbors"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental","weighted_neighbors"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -873,6 +908,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "weighted_ensembles": weightedEnsembleCase(c)
         of "weighted_nb_svm": weightedNBSVMCase(c)
         of "weighted_incremental": weightedIncrementalCase(c)
+        of "weighted_neighbors": weightedNeighborsCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)

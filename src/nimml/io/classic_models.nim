@@ -4,7 +4,7 @@ import std/[os,tempfiles]
 import ./atomic_fs
 when defined(posix):
   from posix import fsync
-import ../classic/[persist_codec,public_model_codecs,linear,kmeans,knn,naivebayes,
+import ../classic/[persist_codec,public_model_codecs,linear,kmeans,knn,weighted_neighbors,naivebayes,
                    multinomial_nb,tree,pca,svm,boosting,calibration,binary_calibration,pipeline,clustering,anomaly,feature_selection,projections,nystrom,online_learning,regularized_regression,incremental_statistics,regularized_logistic,sparse_transform,sparse_pipeline]
 import ../data/transform
 
@@ -15,6 +15,8 @@ template modelTag(T:typedesc):ClassicModelTag =
   elif T is LogisticRegression: cmLogistic
   elif T is KMeans: cmKMeans
   elif T is KNN: cmKNN
+  elif T is WeightedKNN: cmWeightedKNN
+  elif T is WeightedKMeans: cmWeightedKMeans
   elif T is GaussianNB: cmGaussianNB
   elif T is MultinomialNB: cmMultinomialNB
   elif T is DecisionTree: cmTree

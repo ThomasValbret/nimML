@@ -3,7 +3,7 @@
 import std/math
 import ../core/[alloc,tensor]
 import ../data/[dataset,transform,rng,validation,class_labels,sample_weights]
-import ./[linear,pca,knn,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning,regularized_regression,incremental_statistics,regularized_logistic]
+import ./[linear,pca,knn,weighted_neighbors,tree,naivebayes,multinomial_nb,svm,boosting,persist_codec,public_model_codecs,feature_selection,projections,nystrom,online_learning,regularized_regression,incremental_statistics,regularized_logistic]
 
 type
   PredictFn* = proc(x:Tensor):Tensor {.closure.}
@@ -613,6 +613,7 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
   elif T is RegularizedRegression: result.width=m.regularizedWidth
   elif T is RegularizedLogistic: result.width=m.regularizedLogisticWidth
   elif T is IncrementalGaussianNB or T is IncrementalMultinomialNB or T is WeightedIncrementalGaussianNB or T is WeightedIncrementalMultinomialNB: result.width=m.incrementalWidth
+  elif T is WeightedKNN: result.width=m.weightedKNNWidth
   else: result.width=classicWidth(m)
   result.mode=mode
   when T is LinearRegression:
@@ -626,6 +627,11 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
     result.kind=cmKNN
     if mode: discard classIds(m.y)
     result.predictor=proc(x:Tensor):Tensor=knnPredict(m,x,mode)
+  elif T is WeightedKNN:
+    result.kind=cmWeightedKNN
+    codecCheck(not mode or m.weightedKNNClassifier,"weighted KNN probabilities require classification")
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictWeightedKNNProba(m,x) else: predictWeightedKNN(m,x)
   elif T is DecisionTree:
     result.kind=cmTree
     result.predictor=proc(x:Tensor):Tensor=predictTree(m,x)
@@ -819,11 +825,12 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
 
 proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   let kind=r.readTag(); let mode=r.getBool()
-  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic,cmGaussianNB,cmMultinomialNB,cmWeightedIncrementalGaussianNB,cmWeightedIncrementalMultinomialNB],"invalid pipeline estimator mode")
+  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic,cmGaussianNB,cmMultinomialNB,cmWeightedIncrementalGaussianNB,cmWeightedIncrementalMultinomialNB,cmWeightedKNN],"invalid pipeline estimator mode")
   case kind
   of cmLinear: builtin(r.decodeClassicPayload(LinearRegression))
   of cmLogistic: builtin(r.decodeClassicPayload(LogisticRegression),mode)
   of cmKNN: builtin(r.decodeClassicPayload(KNN),mode)
+  of cmWeightedKNN: builtin(r.decodeClassicPayload(WeightedKNN),mode)
   of cmTree: builtin(r.decodeClassicPayload(DecisionTree))
   of cmForest: builtin(r.decodeClassicPayload(RandomForest))
   of cmGaussianNB: builtin(r.decodeClassicPayload(GaussianNB),mode)
@@ -1160,4 +1167,28 @@ proc persistentWeightedIncrementalMultinomialNBEstimator*(batchSize=256;alpha=1.
   result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
     let m=fitWeightedIncrementalMultinomialNB(x,y,sampleWeight,batchSize,alpha)
     checkNBClasses(m.incrementalClasses,ids)
+    builtin(m,probabilities)
+
+proc checkWeightedKNNOrder(k:int;classify,probabilities:bool;ids:seq[int]) =
+  if k<1 or (not classify and (probabilities or ids.len>0)):
+    raise newException(ValueError,"invalid weighted KNN pipeline configuration")
+  checkWeightedOrder(ids,probabilities)
+
+proc weightedKNNEstimator*(k:int;classify=true;probabilities=false;
+    classOrder:seq[int]= @[]):WeightedEstimatorFactory =
+  let ids=classOrder
+  checkWeightedKNNOrder(k,classify,probabilities,ids)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let m=fitWeightedKNN(x,y,sampleWeight,k,classify)
+    checkNBClasses(m.weightedKNNClasses,ids)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: predictWeightedKNNProba(m,q) else: predictWeightedKNN(m,q)
+
+proc persistentWeightedKNNEstimator*(k:int;classify=true;probabilities=false;
+    classOrder:seq[int]= @[]):PersistentWeightedEstimatorFactory =
+  let ids=classOrder
+  checkWeightedKNNOrder(k,classify,probabilities,ids)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    let m=fitWeightedKNN(x,y,sampleWeight,k,classify)
+    checkNBClasses(m.weightedKNNClasses,ids)
     builtin(m,probabilities)
