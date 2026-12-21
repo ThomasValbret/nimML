@@ -678,13 +678,43 @@ proc sparseWorkflowCase(c:JsonNode) =
         compare(restored.predict(q),expected,atol=5e-6,rtol=5e-6)
   else: check(false,"unknown sparse workflow kind")
 
+proc weightedEnsembleCase(c:JsonNode) =
+  let x=tensor(c["x"]); let y=tensor(c["y"]); let w=tensor(c["w"]); let q=tensor(c["q"])
+  let depth=c["depth"].getInt
+  case c["kind"].getStr
+  of "classification","regression":
+    let kind=if c["kind"].getStr=="classification": tkClassify else: tkRegress
+    let m=fitDecisionTree(x,y,kind,maxDepth=depth,sampleWeight=w)
+    compare(predictTree(m,q),c["pred"])
+    let restored=decodeClassicModel(encodeClassicModel(m),DecisionTree)
+    compare(predictTree(restored,q),c["pred"])
+  of "boost_regression":
+    let m=fitGradientBoostRegressor(x,y,nEstimators=c["steps"].getInt,maxDepth=depth,
+      learningRate=c["rate"].getFloat,sampleWeight=w)
+    compare(predictGradientBoostRegressor(m,q),c["pred"])
+    let h=lossHistory(m)
+    check(h.len==c["history"].len,"weighted history length")
+    for i,v in h: near(v,c["history"][i].getFloat,2e-6,2e-6)
+    compare(predictGradientBoostRegressor(decodeClassicModel(encodeClassicModel(m),GradientBoostRegressor),q),c["pred"])
+  of "boost_classification":
+    let m=fitGradientBoostClassifier(x,y,nEstimators=c["steps"].getInt,maxDepth=depth,
+      learningRate=c["rate"].getFloat,sampleWeight=w)
+    check(classes(m)==ints(c["classes"]),"positive-mass class order")
+    compare(predictGradientBoostClassifier(m,q),c["pred"])
+    compare(predictGradientBoostProba(m,q),c["prob"])
+    let h=lossHistory(m)
+    check(h.len==c["history"].len,"weighted history length")
+    for i,v in h: near(v,c["history"][i].getFloat,2e-6,2e-6)
+    compare(predictGradientBoostProba(decodeClassicModel(encodeClassicModel(m),GradientBoostClassifier),q),c["prob"])
+  else: check(false,"unknown weighted ensemble kind")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -707,6 +737,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "weighted_linear": weightedLinearCase(c)
         of "weighted_evaluation": weightedEvaluationCase(c)
         of "sparse_workflows": sparseWorkflowCase(c)
+        of "weighted_ensembles": weightedEnsembleCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)

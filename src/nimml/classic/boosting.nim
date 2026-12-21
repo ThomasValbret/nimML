@@ -3,7 +3,7 @@
 ## residual tree per class and stage (probabilities frozen before updates).
 import std/[math,algorithm,tables]
 import ../core/[alloc,tensor]
-import ../data/[class_labels,rng]
+import ../data/[class_labels,rng,sample_weights]
 import ../parallel/pool
 import ./tree
 import ./persist_codec
@@ -53,32 +53,43 @@ proc classes*(m:GradientBoostClassifier):seq[int] =
   if m==nil: raise newException(ValueError,"unfitted boosting model")
   for v in m.ids: result.add(v)
 
-proc squaredLoss(y:Tensor;pred:TensorOf[float64]):float64 =
+proc squaredLoss(y:Tensor;pred:TensorOf[float64];mass:seq[float64]):float64 =
   for i in 0..<y.numel:
+    if mass.len>0 and mass[i]==0: continue
     let e=float64(y.basePtr[i])-pred.basePtr[i]
-    result+=e*e/float64(y.numel)
+    if mass.len==0: result+=e*e/float64(y.numel)
+    else: result+=e*e*mass[i]
 
 proc fitGradientBoostRegressor*(raw,y:Tensor;nEstimators=50;maxDepth=3;minSamples=2;
-                               learningRate=0.1;maxFeatures=0;rng:Rng=nil):GradientBoostRegressor =
+                               learningRate=0.1;maxFeatures=0;rng:Rng=nil;sampleWeight:Tensor):GradientBoostRegressor =
   let x=features(raw,true); let n=x.shape[0]; let d=x.shape[1]
   let y=targets(y,n)
   validate(nEstimators,maxDepth,minSamples,maxFeatures,d,learningRate)
   let r=if rng==nil: newRng(0) else: rng
   result=GradientBoostRegressor(width:d,depth:maxDepth,rate:learningRate)
-  for i in 0..<n: result.initial+=float64(y.basePtr[i])/float64(n)
+  let mass=if sampleWeight==nil: newSeq[float64]() else: sampleMass(sampleWeight,n)
+  for i in 0..<n:
+    if mass.len==0: result.initial+=float64(y.basePtr[i])/float64(n)
+    else: result.initial+=float64(y.basePtr[i])*mass[i]
   let pred=emptyOf[float64]([n])
   let residual=empty([n,1])
   for i in 0..<n: pred.basePtr[i]=result.initial
-  result.history.add(squaredLoss(y,pred))
+  result.history.add(squaredLoss(y,pred,mass))
   for step in 0..<nEstimators:
-    for i in 0..<n: residual.basePtr[i]=score(float64(y.basePtr[i])-pred.basePtr[i])
-    let t=fitDecisionTree(x,residual,tkRegress,maxDepth,minSamples,maxFeatures,r)
+    for i in 0..<n:
+      residual.basePtr[i]=if mass.len>0 and mass[i]==0: 0'f32
+                          else: score(float64(y.basePtr[i])-pred.basePtr[i])
+    let t=fitDecisionTree(x,residual,tkRegress,maxDepth,minSamples,maxFeatures,r,sampleWeight)
     let delta=predictTree(t,x)
     for i in 0..<n:
       pred.basePtr[i]+=learningRate*float64(delta.basePtr[i])
       discard score(pred.basePtr[i])
     result.trees.add(t)
-    result.history.add(squaredLoss(y,pred))
+    result.history.add(squaredLoss(y,pred,mass))
+
+proc fitGradientBoostRegressor*(raw,y:Tensor;nEstimators=50;maxDepth=3;minSamples=2;
+    learningRate=0.1;maxFeatures=0;rng:Rng=nil):GradientBoostRegressor =
+  fitGradientBoostRegressor(raw,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng,nil)
 
 proc predictGradientBoostRegressor*(m:GradientBoostRegressor;raw:Tensor):Tensor =
   let x=features(raw,false)
@@ -104,14 +115,15 @@ proc softmax(row,output:ptr UncheckedArray[float64];nc:int):float64 =
   for k in 0..<nc: output[k]/=sum
   hi+ln(sum)
 
-proc fillProbs(logits,probs:TensorOf[float64];indices:seq[int];nc:int):float64 =
+proc fillProbs(logits,probs:TensorOf[float64];indices:seq[int];nc:int;mass:seq[float64]):float64 =
   for i,k in indices:
     let row=offsetPtr(logits.basePtr,i*nc)
     let lse=softmax(row,offsetPtr(probs.basePtr,i*nc),nc)
-    result+=(lse-row[k])/float64(indices.len)
+    if mass.len==0: result+=(lse-row[k])/float64(indices.len)
+    elif mass[i]>0: result+=(lse-row[k])*mass[i]
 
 proc fitGradientBoostClassifier*(raw,y:Tensor;nEstimators=50;maxDepth=3;minSamples=2;
-                                learningRate=0.1;maxFeatures=0;rng:Rng=nil):GradientBoostClassifier =
+                                learningRate=0.1;maxFeatures=0;rng:Rng=nil;sampleWeight:Tensor):GradientBoostClassifier =
   let x=features(raw,true); let n=x.shape[0]; let d=x.shape[1]
   let lab=classIds(y)
   if lab.len!=n: raise newException(ValueError,"boosting label count mismatch")
@@ -119,7 +131,9 @@ proc fitGradientBoostClassifier*(raw,y:Tensor;nEstimators=50;maxDepth=3;minSampl
   let r=if rng==nil: newRng(0) else: rng
   result=GradientBoostClassifier(width:d,depth:maxDepth,rate:learningRate)
   var mapping=initTable[int,int]()
-  for v in lab:
+  let mass=if sampleWeight==nil: newSeq[float64]() else: sampleMass(sampleWeight,n)
+  for i,v in lab:
+    if mass.len>0 and mass[i]==0: continue
     if v notin mapping:
       mapping[v]=0
       result.ids.add(v)
@@ -127,27 +141,34 @@ proc fitGradientBoostClassifier*(raw,y:Tensor;nEstimators=50;maxDepth=3;minSampl
   let nc=result.ids.len
   if nc<2: raise newException(ValueError,"boosting needs at least two classes")
   if nEstimators>high(int) div nc: raise newException(ValueError,"too many boosting trees")
-  var count=newSeq[int](nc); var indices=newSeq[int](n)
+  var count=newSeq[int](nc); var weightedCount=newSeq[float64](nc); var indices=newSeq[int](n)
   for k,v in result.ids: mapping[v]=k
   for i,v in lab:
+    if mass.len>0 and mass[i]==0: continue
     indices[i]=mapping[v]
     inc count[indices[i]]
-  for c in count: result.initial.add(ln(float64(c)/float64(n)))
+    if mass.len>0: weightedCount[indices[i]]+=mass[i]
+  for k,c in count:
+    result.initial.add(if mass.len==0: ln(float64(c)/float64(n)) else: ln(weightedCount[k]))
   let logits=emptyOf[float64]([n,nc]); let probs=emptyOf[float64]([n,nc])
   for i in 0..<n:
     for k in 0..<nc: logits.basePtr[i*nc+k]=result.initial[k]
   let residual=empty([n,1])
-  result.history.add(fillProbs(logits,probs,indices,nc))
+  result.history.add(fillProbs(logits,probs,indices,nc,mass))
   for step in 0..<nEstimators:
     # Each tree in a stage uses the same pre-stage probability tensor.
     for k in 0..<nc:
       for i in 0..<n:
         residual.basePtr[i]=Scalar(float64(ord(indices[i]==k))-probs.basePtr[i*nc+k])
-      let t=fitDecisionTree(x,residual,tkRegress,maxDepth,minSamples,maxFeatures,r)
+      let t=fitDecisionTree(x,residual,tkRegress,maxDepth,minSamples,maxFeatures,r,sampleWeight)
       let delta=predictTree(t,x)
       for i in 0..<n: logits.basePtr[i*nc+k]+=learningRate*float64(delta.basePtr[i])
       result.trees.add(t)
-    result.history.add(fillProbs(logits,probs,indices,nc))
+    result.history.add(fillProbs(logits,probs,indices,nc,mass))
+
+proc fitGradientBoostClassifier*(raw,y:Tensor;nEstimators=50;maxDepth=3;minSamples=2;
+    learningRate=0.1;maxFeatures=0;rng:Rng=nil):GradientBoostClassifier =
+  fitGradientBoostClassifier(raw,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng,nil)
 
 type OutputKind = enum outLabels,outLogits,outProbabilities
 proc classifierOutput(m:GradientBoostClassifier;raw:Tensor;kind:OutputKind):Tensor =

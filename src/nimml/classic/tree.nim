@@ -5,7 +5,7 @@ import std/[math, algorithm, sets]
 import ../core/[alloc, tensor]
 import ../data/rng
 import ../parallel/pool
-import ../data/class_labels
+import ../data/[class_labels,sample_weights]
 import ./persist_codec
 
 const MaxTreeDepth* = 64
@@ -236,9 +236,146 @@ proc buildTree(t: DecisionTree, X, y: Tensor, idx: seq[int]): Node =
     stack.add((n.right, split.right, depth + 1))
     stack.add((n.left, split.left, depth + 1))
 
+# Weighted CART uses the improvement identity between child means (or
+# class probability vectors), avoiding subtraction of nearly equal impurities.
+# Suffix masses/sums are accumulated independently, never total-minus-prefix.
+proc weightedRows(X,y:Tensor;kind:TreeKind;sampleWeight:Tensor):
+    tuple[weights:seq[float64],rows,ids:seq[int]] =
+  if X.shape[1]<=0 or y.shape.len notin [1,2] or y.numel!=X.shape[0]:
+    raise newException(ValueError,"weighted tree requires scalar targets and nonempty features")
+  result.weights=checkedSampleWeights(sampleWeight,X.shape[0]).values
+  for i in 0..<X.numel:
+    if not finiteNumber(X.basePtr[i]): raise newException(ValueError,"nonfinite tree feature")
+  var labels:seq[int]
+  if kind==tkClassify: labels=classIds(y)
+  for i in 0..<X.shape[0]:
+    if not finiteNumber(y.basePtr[i]): raise newException(ValueError,"nonfinite tree target")
+    if result.weights[i]>0:
+      result.rows.add(i)
+      if kind==tkClassify: result.ids.add(labels[i])
+  result.ids.sort()
+  var count=0
+  for i in 0..<result.ids.len:
+    if count==0 or result.ids[i]!=result.ids[count-1]:
+      result.ids[count]=result.ids[i]
+      inc count
+  result.ids.setLen(count)
+
+proc compensatedAdd(sum,correction:var float64;v:float64) {.inline.} =
+  let next=sum+v
+  if abs(sum)>=abs(v): correction+=(sum-next)+v
+  else: correction+=(v-next)+sum
+  sum=next
+
+proc weightedLeaf(y:Tensor;ix,ids:seq[int];w:seq[float64];kind:TreeKind):Scalar =
+  var mass=0.0; var sum=0.0; var correction=0.0
+  if kind==tkRegress:
+    for i in ix:
+      mass+=w[i]
+      compensatedAdd(sum,correction,w[i]*float64(y.basePtr[i]))
+    return Scalar((sum+correction)/mass)
+  var counts=newSeq[float64](ids.len)
+  for i in ix: counts[lowerBound(ids,int(y.basePtr[i]))]+=w[i]
+  var best=0
+  for k in 1..<counts.len:
+    if counts[k]>counts[best]: best=k
+  Scalar(ids[best])
+
+proc weightedSplit(t:DecisionTree;X,y:Tensor;ix,ids:seq[int];w:seq[float64]):
+    tuple[ok:bool,feat:int,thr:Scalar,left,right:seq[int]] =
+  if ix.len<2: return
+  let d=X.shape[1]; let px=X.basePtr; let py=y.basePtr
+  let kind=t.kind; let nc=ids.len
+  var feats=newSeq[int](d)
+  for f in 0..<d: feats[f]=f
+  if t.maxFeatures>0 and t.maxFeatures<d:
+    shuffle(t.rng,feats)
+    feats.setLen(t.maxFeatures)
+  type Winner=object
+    gain:float64
+    feat,pos:int
+    sorted:seq[int]
+  var winners=newSeq[Winner](feats.len)
+  let wp=cast[ptr UncheckedArray[Winner]](addr winners[0])
+  parallelForWork(feats.len,float64(feats.len)*float64(ix.len)*float64(max(8,nc)),
+    proc(first,last:int) {.gcsafe.} =
+      var winner:Winner
+      for j in first..<last:
+        let f=feats[j]
+        var order=ix
+        sort(order,proc(a,b:int):int=cmp(px[a*d+f],px[b*d+f]))
+        let n=order.len
+        var suffixMass=newSeq[float64](n+1)
+        var suffixStat=newSeq[float64](n+1)
+        var cls=newSeq[int](if kind==tkClassify: n else: 0)
+        var right=newSeq[float64](nc)
+        var left=newSeq[float64](nc)
+        var rs=0.0; var rc=0.0
+        for pos in countdown(n-1,0):
+          let i=order[pos]
+          suffixMass[pos]=suffixMass[pos+1]+w[i]
+          if kind==tkRegress:
+            compensatedAdd(rs,rc,w[i]*float64(py[i]))
+            suffixStat[pos]=rs+rc
+          else:
+            let k=lowerBound(ids,int(py[i]))
+            cls[pos]=k
+            # Remaining class mass AFTER moving this occurrence left.
+            suffixStat[pos]=right[k]
+            right[k]+=w[i]
+        var lm=0.0; var ls=0.0; var lc=0.0; var best=0.0; var bestPos = -1
+        for pos in 0..<n-1:
+          let i=order[pos]
+          lm+=w[i]
+          if kind==tkRegress: compensatedAdd(ls,lc,w[i]*float64(py[i]))
+          else:
+            let k=cls[pos]
+            left[k]+=w[i]
+            right[k]=suffixStat[pos]
+          if px[i*d+f]==px[order[pos+1]*d+f]: continue
+          let rm=suffixMass[pos+1]
+          let total=lm+rm
+          var separation=0.0
+          if kind==tkRegress:
+            let delta=(ls+lc)/lm-suffixStat[pos+1]/rm
+            separation=delta*delta
+          else:
+            for k in 0..<nc:
+              let delta=left[k]/lm-right[k]/rm
+              separation+=delta*delta
+          let gain=(lm/total)*(rm/total)*separation
+          if gain>best:
+            best=gain; bestPos=pos
+        if bestPos>=0 and best>winner.gain:
+          winner=Winner(gain:best,feat:f,pos:bestPos,sorted:move(order))
+      wp[first]=move(winner))
+  var best=0.0
+  for win in winners:
+    if win.gain>best:
+      best=win.gain
+      result=(true,win.feat,px[win.sorted[win.pos]*d+win.feat],
+              win.sorted[0..win.pos],win.sorted[win.pos+1..^1])
+
+proc buildWeightedTree(t:DecisionTree;X,y:Tensor;ix,ids:seq[int];w:seq[float64]):Node =
+  result=Node()
+  var stack = @[(node:result,rows:ix,depth:0)]
+  while stack.len>0:
+    let job=stack.pop()
+    let node=job.node
+    if job.depth<t.maxDepth and job.rows.len>=t.minSamples:
+      let split=weightedSplit(t,X,y,job.rows,ids,w)
+      if split.ok:
+        node.feat=split.feat; node.thr=split.thr
+        node.left=Node(); node.right=Node()
+        stack.add((node.right,split.right,job.depth+1))
+        stack.add((node.left,split.left,job.depth+1))
+        continue
+    node.leaf=true
+    node.value=weightedLeaf(y,job.rows,ids,w,t.kind)
+
 proc fitDecisionTree*(X, y: Tensor, kind: TreeKind,
                       maxDepth = 8, minSamples = 2,
-                      maxFeatures = 0, rng: Rng = nil): DecisionTree =
+                      maxFeatures = 0, rng: Rng = nil, sampleWeight:Tensor): DecisionTree =
   if X==nil or y==nil or X.shape.len!=2 or y.shape.len<1 or
      X.shape[0]<=0 or y.shape[0]!=X.shape[0] or y.numel div X.shape[0]<1:
     raise newException(ValueError,"tree: incompatible data dimensions")
@@ -254,7 +391,17 @@ proc fitDecisionTree*(X, y: Tensor, kind: TreeKind,
   result = DecisionTree(kind: kind, maxDepth: maxDepth,
                         minSamples: minSamples, maxFeatures: maxFeatures,width: X.shape[1],
                         rng: (if not rng.isNil: rng else: globalRng()))
-  result.root = buildTree(result, X, y, idx)
+  if sampleWeight==nil:
+    result.root = buildTree(result, X, y, idx)
+  else:
+    if maxFeatures<0 or maxFeatures>X.shape[1]:
+      raise newException(ValueError,"invalid weighted tree maxFeatures")
+    let data=weightedRows(X,y,kind,sampleWeight)
+    result.root=buildWeightedTree(result,X,y,data.rows,data.ids,data.weights)
+
+proc fitDecisionTree*(X, y:Tensor;kind:TreeKind;maxDepth=8;minSamples=2;
+                      maxFeatures=0;rng:Rng=nil):DecisionTree =
+  fitDecisionTree(X,y,kind,maxDepth,minSamples,maxFeatures,rng,nil)
 
 proc treePredictOne*(n: Node, x: ptr UncheckedArray[Scalar], D: int): float32 =
   # Borrow raw node pointers: the owning root/tree stays alive for the
@@ -284,7 +431,7 @@ proc strideOf(y: Tensor): int =
 
 proc fitRandomForest*(X, y: Tensor, kind: TreeKind, nTrees = 20,
                       maxDepth = 8, minSamples = 2,
-                      rng: Rng = nil): RandomForest =
+                      rng: Rng = nil, sampleWeight:Tensor): RandomForest =
   if X==nil or y==nil or X.shape.len!=2 or y.shape.len<1 or
      X.shape[0]<=0 or y.shape[0]!=X.shape[0] or nTrees<0 or
      maxDepth<0 or maxDepth>MaxTreeDepth or minSamples<1 or
@@ -297,6 +444,10 @@ proc fitRandomForest*(X, y: Tensor, kind: TreeKind, nTrees = 20,
   result.kind=kind
   let nFeat=max(1,int(sqrt(float64(D))))
   result.trees=newSeq[DecisionTree](nTrees)
+  let weighted=sampleWeight!=nil
+  let data=if weighted: weightedRows(X,y,kind,sampleWeight)
+           else: (weights:newSeq[float64](),rows:newSeq[int](),ids:newSeq[int]())
+  let drawCount=if weighted: data.rows.len else: N
   if nTrees==0: return
   let pt=cast[ptr UncheckedArray[DecisionTree]](addr result.trees[0])
   # Draw bootstrap and each tree seed in the original sequential order.
@@ -310,8 +461,10 @@ proc fitRandomForest*(X, y: Tensor, kind: TreeKind, nTrees = 20,
     var plans=newSeq[seq[int]](count)
     var seeds=newSeq[uint64](count)
     for j in 0..<count:
-      plans[j]=newSeq[int](N)
-      for i in 0..<N: plans[j][i]=r.choice(N)
+      plans[j]=newSeq[int](drawCount)
+      for i in 0..<drawCount:
+        let index=r.choice(drawCount)
+        plans[j][i]=if weighted: data.rows[index] else: index
       seeds[j]=uint64(r.nextU32())
     let start=first
     parallelForWork(count,float64(N)*float64(nFeat)*float64(count)*8.0,
@@ -321,9 +474,14 @@ proc fitRandomForest*(X, y: Tensor, kind: TreeKind, nTrees = 20,
                                 maxFeatures:nFeat,width:D,rng:newRng(seeds[j]))
           # Bootstrap indices (including duplicates) carry exactly the old
           # order. Build directly against original rows, no Xt/yt copies.
-          tree.root=buildTree(tree,X,y,plans[j])
+          if weighted: tree.root=buildWeightedTree(tree,X,y,plans[j],data.ids,data.weights)
+          else: tree.root=buildTree(tree,X,y,plans[j])
           pt[start+j]=tree)
     first+=count
+
+proc fitRandomForest*(X,y:Tensor;kind:TreeKind;nTrees=20;maxDepth=8;minSamples=2;
+                      rng:Rng=nil):RandomForest =
+  fitRandomForest(X,y,kind,nTrees,maxDepth,minSamples,rng,nil)
 
 proc predictForest*(rf: RandomForest, X: Tensor): Tensor =
   if X==nil or X.shape.len!=2 or rf.trees.len==0:

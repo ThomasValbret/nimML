@@ -973,3 +973,55 @@ proc persistentWeightedRegularizedLogisticEstimator*(alpha=0.1;l1Ratio=0.5;fitIn
     let m=fitRegularizedLogistic(x,y,sampleWeight,alpha,l1Ratio,fitIntercept,maxIterations,tolerance)
     checkWeightedModelOrder(m,ids)
     builtin(m,probabilities)
+
+proc weightedTreeEstimator*(kind:TreeKind;maxDepth=8;minSamples=2;maxFeatures=0):WeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    let m=fitDecisionTree(x,y,kind,maxDepth,minSamples,maxFeatures,rng,sampleWeight)
+    result=proc(q:Tensor):Tensor=predictTree(m,q)
+proc persistentWeightedTreeEstimator*(kind:TreeKind;maxDepth=8;minSamples=2;maxFeatures=0):PersistentWeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    builtin(fitDecisionTree(x,y,kind,maxDepth,minSamples,maxFeatures,rng,sampleWeight))
+
+proc weightedForestEstimator*(kind:TreeKind;nTrees=20;maxDepth=8;minSamples=2):WeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    if nTrees<1: raise newException(ValueError,"empty forest")
+    let m=fitRandomForest(x,y,kind,nTrees,maxDepth,minSamples,rng,sampleWeight)
+    result=proc(q:Tensor):Tensor=predictForest(m,q)
+proc persistentWeightedForestEstimator*(kind:TreeKind;nTrees=20;maxDepth=8;minSamples=2):PersistentWeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    if nTrees<1: raise newException(ValueError,"empty forest")
+    builtin(fitRandomForest(x,y,kind,nTrees,maxDepth,minSamples,rng,sampleWeight))
+
+proc weightedGradientBoostRegressorEstimator*(nEstimators=50;maxDepth=3;minSamples=2;learningRate=0.1;maxFeatures=0):WeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    let m=fitGradientBoostRegressor(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng,sampleWeight)
+    result=proc(q:Tensor):Tensor=predictGradientBoostRegressor(m,q)
+proc persistentWeightedGradientBoostRegressorEstimator*(nEstimators=50;maxDepth=3;minSamples=2;learningRate=0.1;maxFeatures=0):PersistentWeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    builtin(fitGradientBoostRegressor(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng,sampleWeight))
+
+proc weightedGradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;learningRate=0.1;maxFeatures=0):WeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    let m=fitGradientBoostClassifier(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng,sampleWeight)
+    result=proc(q:Tensor):Tensor=predictGradientBoostClassifier(m,q)
+proc persistentWeightedGradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;learningRate=0.1;maxFeatures=0):PersistentWeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    builtin(fitGradientBoostClassifier(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng,sampleWeight))
+
+proc weightedGradientBoostProbabilityEstimator*(classOrder:seq[int];nEstimators=50;maxDepth=3;
+    minSamples=2;learningRate=0.1;maxFeatures=0):WeightedEstimatorFactory =
+  let ids=classOrder
+  checkWeightedOrder(ids,true)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    discard checkedSampleWeights(sampleWeight,x.shape[0])
+    let m=fitGradientBoostClassifier(x,y,nEstimators,maxDepth,minSamples,learningRate,maxFeatures,rng,sampleWeight)
+    if m.classes!=ids: raise newException(ValueError,"weighted training fold lacks or changes expected classes")
+    result=proc(q:Tensor):Tensor=predictGradientBoostProba(m,q)
