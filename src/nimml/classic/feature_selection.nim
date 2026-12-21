@@ -356,7 +356,7 @@ proc fitMrmrSelector*(x,y:Tensor;k:int;target=miClassification;bins=16;
           ps[f]+=mutualInfo(pc,pc,f*n,selected*n,n,pl[f],pl[selected],joint,ma,mb))
   result.indices.sort()
 
-proc fitElasticNetSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+proc fitElasticNetSelectorCore(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
                             minAbsCoefficient=0.0;maxSweeps=1000;tolerance=1e-7;
                             maxWork=DefaultRegularizedWork;maxBytes=DefaultRegularizedBytes):FeatureSelector =
   ## Embedded regression selection from fitted absolute coefficient sizes.
@@ -367,7 +367,8 @@ proc fitElasticNetSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
     raise newException(ValueError,"invalid Elastic Net selector parameters")
   if x==nil or x.shape.len!=2 or maxFeatures>x.shape[1]:
     raise newException(ValueError,"invalid Elastic Net selector width")
-  let m=fitElasticNet(x,y,alpha,l1Ratio,true,maxSweeps,tolerance,maxWork,maxBytes)
+  let m=if sampleWeight==nil: fitElasticNet(x,y,alpha,l1Ratio,true,maxSweeps,tolerance,maxWork,maxBytes)
+        else: fitElasticNet(x,y,sampleWeight,alpha,l1Ratio,true,maxSweeps,tolerance,maxWork,maxBytes)
   if not m.regularizedConverged: raise newException(ValueError,"Elastic Net selector did not converge")
   var scores=m.regularizedCoefficients
   for v in scores.mitems: v=abs(v)
@@ -381,13 +382,28 @@ proc fitElasticNetSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
     indices.sort()
   FeatureSelector(kind:fsElasticNetRegression,width:scores.len,indices:indices,statistics:scores)
 
+proc fitElasticNetSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+                            minAbsCoefficient=0.0;maxSweeps=1000;tolerance=1e-7;
+                            maxWork=DefaultRegularizedWork;maxBytes=DefaultRegularizedBytes):FeatureSelector =
+  fitElasticNetSelectorCore(x,y,nil,alpha,l1Ratio,maxFeatures,minAbsCoefficient,maxSweeps,tolerance,maxWork,maxBytes)
+
+proc fitElasticNetSelector*(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+                            minAbsCoefficient=0.0;maxSweeps=1000;tolerance=1e-7;
+                            maxWork=DefaultRegularizedWork;maxBytes=DefaultRegularizedBytes):FeatureSelector =
+  fitElasticNetSelectorCore(x,y,sampleWeight,alpha,l1Ratio,maxFeatures,minAbsCoefficient,maxSweeps,tolerance,maxWork,maxBytes)
+
 proc fitLassoSelector*(x,y:Tensor;alpha=0.1;maxFeatures=0;minAbsCoefficient=0.0;
                        maxSweeps=1000;tolerance=1e-7;maxWork=DefaultRegularizedWork;
                        maxBytes=DefaultRegularizedBytes):FeatureSelector =
   fitElasticNetSelector(x,y,alpha,1.0,maxFeatures,minAbsCoefficient,maxSweeps,tolerance,maxWork,maxBytes)
 
 
-proc fitRegularizedLogisticSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+proc fitLassoSelector*(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;maxFeatures=0;minAbsCoefficient=0.0;
+                       maxSweeps=1000;tolerance=1e-7;maxWork=DefaultRegularizedWork;
+                       maxBytes=DefaultRegularizedBytes):FeatureSelector =
+  fitElasticNetSelector(x,y,sampleWeight,alpha,1.0,maxFeatures,minAbsCoefficient,maxSweeps,tolerance,maxWork,maxBytes)
+
+proc fitRegularizedLogisticSelectorCore(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
                                        minAbsCoefficient=0.0;maxIterations=2000;tolerance=1e-7;
                                        maxWork=DefaultLogisticWork;maxBytes=DefaultLogisticBytes):FeatureSelector =
   ## Embedded classification selection by max absolute coefficient over heads.
@@ -395,7 +411,8 @@ proc fitRegularizedLogisticSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeature
      not finiteNumber(minAbsCoefficient) or minAbsCoefficient<0 or x==nil or
      x.shape.len!=2 or maxFeatures>x.shape[1]:
     raise newException(ValueError,"invalid regularized logistic selector parameters")
-  let m=fitRegularizedLogistic(x,y,alpha,l1Ratio,true,maxIterations,tolerance,maxWork,maxBytes)
+  let m=if sampleWeight==nil: fitRegularizedLogistic(x,y,alpha,l1Ratio,true,maxIterations,tolerance,maxWork,maxBytes)
+        else: fitRegularizedLogistic(x,y,sampleWeight,alpha,l1Ratio,true,maxIterations,tolerance,maxWork,maxBytes)
   if not m.regularizedLogisticConverged: raise newException(ValueError,"logistic selector did not converge")
   let scores=m.regularizedLogisticFeatureScores
   var indices=m.regularizedLogisticSelectedFeatures(minAbsCoefficient)
@@ -407,6 +424,16 @@ proc fitRegularizedLogisticSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeature
     indices.setLen(maxFeatures)
     indices.sort()
   FeatureSelector(kind:fsElasticNetClassification,width:scores.len,indices:indices,statistics:scores)
+
+proc fitRegularizedLogisticSelector*(x,y:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+                                       minAbsCoefficient=0.0;maxIterations=2000;tolerance=1e-7;
+                                       maxWork=DefaultLogisticWork;maxBytes=DefaultLogisticBytes):FeatureSelector =
+  fitRegularizedLogisticSelectorCore(x,y,nil,alpha,l1Ratio,maxFeatures,minAbsCoefficient,maxIterations,tolerance,maxWork,maxBytes)
+
+proc fitRegularizedLogisticSelector*(x,y:Tensor;sampleWeight:Tensor;alpha=0.1;l1Ratio=0.5;maxFeatures=0;
+                                       minAbsCoefficient=0.0;maxIterations=2000;tolerance=1e-7;
+                                       maxWork=DefaultLogisticWork;maxBytes=DefaultLogisticBytes):FeatureSelector =
+  fitRegularizedLogisticSelectorCore(x,y,sampleWeight,alpha,l1Ratio,maxFeatures,minAbsCoefficient,maxIterations,tolerance,maxWork,maxBytes)
 
 proc validateSelector(m:FeatureSelector) =
   codecCheck(m.width>0 and m.statistics.len==m.width and m.indices.len>0 and
