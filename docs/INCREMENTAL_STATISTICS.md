@@ -71,8 +71,9 @@ There are at most 1M feature-group pairs, 4096 groups, and counts must fit
 both host int and exact FP64 integer range. Results returned to Tensor
 callers remain Float32. Extreme Gaussian score arithmetic that cannot
 produce finite normalized posteriors is rejected rather than silently
-returning an arbitrary class. No sample weights, decay, missing-value
-imputation, or automatic class-vocabulary expansion are provided.
+returning an arbitrary class. The original types have no sample weights; use the additive [weighted
+incremental states](WEIGHTED_INCREMENTAL.md) for that. Neither type supports
+decay, missing-value imputation, or automatic class-vocabulary expansion.
 
 ## Pipelines
 

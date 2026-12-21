@@ -97,14 +97,16 @@ unregularized-intercept C-SVC.
   and multinomial standalone probability outputs are serializable.
 - Existing `sparseMultinomialNBEstimator` and `sparseLinearSVMEstimator`
   accept weight tensors through `fitSparsePipeline` and the weighted
-  sparse CV/OOF/search APIs. Incremental multinomial still rejects them.
+  sparse CV/OOF/search APIs. Lot 30 extends incremental multinomial separately
+  (see [weighted incremental statistics](WEIGHTED_INCREMENTAL.md)).
 - No training weights are serialized. Standalone tags/payloads and
   existing label-mode pipeline encodings stay unchanged. New dense
   persistent NB probability mode uses the existing mode flag, newly
   allowed for those tags; readers predating this lot reject that new
   mode rather than silently treating probability outputs as labels.
-- No sample-weight support is introduced for incremental NB, KNN,
-  unsupervised methods or CSR RBF SVM in this lot.
+- This lot does not introduce weighted KNN, unsupervised estimators or CSR
+  RBF SVM. Weighted incremental NB is covered by the subsequent
+  [incremental statistics](WEIGHTED_INCREMENTAL.md) lot.
 
 ## Tests
 

@@ -47,6 +47,9 @@ use a new version, not reinterpret v1 fields.
 | IncrementalGaussianNB | FP64 class-wise population moments and fixed vocabulary (tag 33; resumable) |
 | IncrementalMultinomialNB | FP64 class feature sums, counts, vocabulary (tag 34; resumable) |
 | RegularizedLogistic | FP64 coefficients and centered biases, classes, penalty and convergence diagnostics (tag 35) |
+| WeightedIncrementalStandardizer | FP64 raw mass and anchored population moments, positive row count (tag 39; resumable) |
+| WeightedIncrementalGaussianNB | FP64 raw class masses and moments, positive row counts and vocabulary (tag 40; resumable) |
+| WeightedIncrementalMultinomialNB | FP64 raw class masses and feature counts, positive row counts and vocabulary (tag 41; resumable) |
 | KNN | Training feature and target tensors, k |
 | GaussianNB, MultinomialNB | Classes, means/variances or FP64 log probabilities, priors |
 | DecisionTree, RandomForest | Fitted feature width, tree kind, depth and split metadata, ordered nodes/trees |
@@ -210,17 +213,21 @@ count followed by elements. Counts are nonnegative. Ordered fields below:
 | 33 IncrementalGaussianNB | G smoothing, L(I) sorted classes, Moments |
 | 34 IncrementalMultinomialNB | I width, G alpha, L(I) sorted classes, L(I) counts, L(G) sums |
 | 35 RegularizedLogistic | L(I) classes, L(G) anchors, L(G) offsets, L(G) parameters (one binary or K multinomial heads, row-major features then bias), G alpha, G ratio, G tolerance, B fitIntercept, I iterations, G objective, G KKT |
+| 39 WeightedIncrementalStandardizer | G minScale, WeightedMoments |
+| 40 WeightedIncrementalGaussianNB | G smoothing, L(I) sorted classes, WeightedMoments |
+| 41 WeightedIncrementalMultinomialNB | I width, G alpha, L(I) sorted classes, L(I) positive row counts, L(G) masses, L(G) weighted feature sums |
 
 Moments = I width, L(I) counts, L(G) anchors, L(G) offsets, L(G) M2.
+WeightedMoments = I width, L(I) positive row counts, L(G) masses, L(G) anchors, L(G) offsets, L(G) M2.
 Class-group arrays are row-major. The standalone incremental states may
 be unfitted and resumable; fitted pipelines reject unfitted estimators.
 
-Tags 25–35 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
+Tags 25–35 and 39–41 are additive: previous payloads and version 1 remain unchanged; older readers reject these new types.
 
 Node = B leaf; when leaf, F value; otherwise I feature index, F threshold,
 then left and right node in preorder. Diagnostics = I count followed by
 (I epochs, G maxViolation, B converged). Pipeline output mode is true for
-logistic probability, KNN classification, incremental Naive Bayes and regularized logistic
+logistic probability, KNN classification, Gaussian/multinomial Naive Bayes (including incremental weighted states) and regularized logistic
 probability output; false for their other modes and other supported estimators. Embedded payloads have
 no additional header or digest. Stable wire IDs must never be reassigned.
 These are format semantics, not a promise to accept arbitrary non-fitted

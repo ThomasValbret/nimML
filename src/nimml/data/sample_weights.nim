@@ -5,7 +5,7 @@ import ./class_labels
 
 proc finite(v:float64):bool {.inline.} = classify(v) notin {fcNan,fcInf,fcNegInf}
 
-proc checkedSampleWeights*(weights:Tensor;n:int):tuple[values:seq[float64],total:float64] =
+proc checkedSampleWeights*(weights:Tensor;n:int;allowZero:bool):tuple[values:seq[float64],total:float64] =
   ## Raw weights are required at public weighted entry points. Retain mass
   ## for reports and fold aggregation; normalize only within a consumer.
   if n<=0 or weights==nil:
@@ -20,8 +20,11 @@ proc checkedSampleWeights*(weights:Tensor;n:int):tuple[values:seq[float64],total
     if not finite(v) or v<0: raise newException(ValueError,"invalid sample weight")
     result.values[i]=v
     result.total+=v
-  if not finite(result.total) or result.total<=0:
+  if not finite(result.total) or (not allowZero and result.total<=0):
     raise newException(ValueError,"zero sample mass")
+
+proc checkedSampleWeights*(weights:Tensor;n:int):tuple[values:seq[float64],total:float64] =
+  checkedSampleWeights(weights,n,false)
 
 proc sampleMass*(weights:Tensor;n:int):seq[float64] =
   if n<=0: raise newException(ValueError,"empty sample mass")

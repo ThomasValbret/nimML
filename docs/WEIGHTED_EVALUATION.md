@@ -46,12 +46,14 @@ with an anchored mean. Min-max uses extrema over positive-weight rows.
 Random projection and random Fourier features depend only on width and
 explicit parameters/seed, not the sample distribution. Embedded Elastic
 Net/Lasso regression and regularized logistic feature selectors propagate
-weights. Unsupported preprocessing (PCA, kernel PCA, Nyström, incremental
-standardization, other selectors) is rejected explicitly instead of
+weights. Incremental standardization also supports raw weights via the
+[weighted incremental state](WEIGHTED_INCREMENTAL.md). Unsupported preprocessing
+(PCA, kernel PCA, Nyström, other selectors) is rejected explicitly instead of
 silently ignoring weights. These original pipelines use dense feature matrices; individual
 weighted linear estimators still accept CSR. For the additive CSR-native
 workflow API, see [sparse workflows](SPARSE_WORKFLOWS.md). Existing fitted pipeline and
-preprocessing codecs are reused; no training weights are serialized.
+preprocessing codecs are reused, with additive tags for weighted incremental
+statistics; individual training weights are never serialized.
 
 ## Metrics
 

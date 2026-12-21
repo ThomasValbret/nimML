@@ -56,7 +56,9 @@ type
     of ppRandomProjection: projection:RandomProjection
     of ppRandomFourierFeatures: fourier:RandomFourierFeatures
     of ppNystrom: nystrom:Nystrom
-    of ppIncrementalStandardize: onlineStandardizer:IncrementalStandardizer
+    of ppIncrementalStandardize:
+      onlineStandardizer:IncrementalStandardizer
+      weightedOnlineStandardizer:WeightedIncrementalStandardizer
   FittedPipeline* = ref object
     inputWidth:int
     transformedWidth:int
@@ -173,7 +175,9 @@ proc apply(s:FittedStep;x:Tensor):Tensor =
   of ppRandomProjection: randomProjectionTransform(s.projection,x)
   of ppRandomFourierFeatures: randomFourierTransform(s.fourier,x)
   of ppNystrom: nystromTransform(s.nystrom,x)
-  of ppIncrementalStandardize: incrementalStandardize(s.onlineStandardizer,x)
+  of ppIncrementalStandardize:
+    if s.weightedOnlineStandardizer.incrementalWidth>0: incrementalStandardize(s.weightedOnlineStandardizer,x)
+    else: incrementalStandardize(s.onlineStandardizer,x)
 
 proc fitOwnedPipeline(spec:PipelineSpec;x,target:Tensor;rng:Rng):FittedPipeline =
   if spec.weighted!=nil or spec.weightedPersistent!=nil or (spec.estimator==nil)==(spec.persistent==nil):
@@ -237,7 +241,7 @@ proc fitOwnedWeightedPipeline(spec:PipelineSpec;x,target,weights:Tensor;rng:Rng)
   discard checkedSampleWeights(weights,x.shape[0])
   # Reject unsupported data-dependent transforms rather than dropping weights.
   for step in spec.steps:
-    if step.kind notin {ppStandardize,ppMinMax,ppFeatureSelect,ppRandomProjection,ppRandomFourierFeatures} or
+    if step.kind notin {ppStandardize,ppMinMax,ppFeatureSelect,ppRandomProjection,ppRandomFourierFeatures,ppIncrementalStandardize} or
         (step.kind==ppFeatureSelect and step.selectionKind notin {fsElasticNetRegression,fsElasticNetClassification}):
       raise newException(ValueError,"preprocessing step has no weighted fit")
   var features=x
@@ -245,6 +249,8 @@ proc fitOwnedWeightedPipeline(spec:PipelineSpec;x,target,weights:Tensor;rng:Rng)
   for step in spec.steps:
     let fitted=case step.kind
       of ppStandardize: FittedStep(kind:ppStandardize,standard:fitStandardizeMatrix(features,weights))
+      of ppIncrementalStandardize:
+        FittedStep(kind:ppIncrementalStandardize,weightedOnlineStandardizer:fitWeightedIncrementalStandardizer(features,weights,step.standardizerBatchSize,step.standardizerMinScale))
       of ppMinMax: FittedStep(kind:ppMinMax,minmax:fitMinMaxMatrix(features,weights))
       of ppFeatureSelect:
         let selector=if step.selectionKind==fsElasticNetRegression:
@@ -606,7 +612,7 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
   when T is OnlineLinear: result.width=m.onlineWidth
   elif T is RegularizedRegression: result.width=m.regularizedWidth
   elif T is RegularizedLogistic: result.width=m.regularizedLogisticWidth
-  elif T is IncrementalGaussianNB or T is IncrementalMultinomialNB: result.width=m.incrementalWidth
+  elif T is IncrementalGaussianNB or T is IncrementalMultinomialNB or T is WeightedIncrementalGaussianNB or T is WeightedIncrementalMultinomialNB: result.width=m.incrementalWidth
   else: result.width=classicWidth(m)
   result.mode=mode
   when T is LinearRegression:
@@ -668,6 +674,16 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
   elif T is IncrementalMultinomialNB:
     result.kind=cmIncrementalMultinomialNB
     codecCheck(m.incrementalSampleCount>0,"unfitted incremental multinomial pipeline")
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictIncrementalMultinomialProba(m,x) else: predictIncrementalMultinomialNB(m,x)
+  elif T is WeightedIncrementalGaussianNB:
+    result.kind=cmWeightedIncrementalGaussianNB
+    codecCheck(m.incrementalMass>0,"unfitted weighted incremental Gaussian pipeline")
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: predictIncrementalGaussianProba(m,x) else: predictIncrementalGaussianNB(m,x)
+  elif T is WeightedIncrementalMultinomialNB:
+    result.kind=cmWeightedIncrementalMultinomialNB
+    codecCheck(m.incrementalMass>0,"unfitted weighted incremental multinomial pipeline")
     result.predictor=proc(x:Tensor):Tensor =
       if mode: predictIncrementalMultinomialProba(m,x) else: predictIncrementalMultinomialNB(m,x)
   else:
@@ -759,7 +775,10 @@ proc stepWidth(s:FittedStep;width:int):int =
     codecCheck(s.nystrom.nystromWidth==width,"Nyström pipeline width mismatch")
     s.nystrom.nystromComponents
   of ppIncrementalStandardize:
-    codecCheck(s.onlineStandardizer.incrementalWidth==width and s.onlineStandardizer.incrementalSampleCount>0,"invalid incremental standardizer pipeline")
+    if s.weightedOnlineStandardizer.incrementalWidth>0:
+      codecCheck(s.weightedOnlineStandardizer.incrementalWidth==width and s.weightedOnlineStandardizer.incrementalMass>0,"invalid weighted incremental standardizer pipeline")
+    else:
+      codecCheck(s.onlineStandardizer.incrementalWidth==width and s.onlineStandardizer.incrementalSampleCount>0,"invalid incremental standardizer pipeline")
     width
 
 proc classicWidth*(p:FittedPipeline):int =
@@ -791,13 +810,16 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
     of ppNystrom:
       w.writeTag(cmNystrom); w.encodeClassicPayload(s.nystrom)
     of ppIncrementalStandardize:
-      w.writeTag(cmIncrementalStandardizer); w.encodeClassicPayload(s.onlineStandardizer)
+      if s.weightedOnlineStandardizer.incrementalWidth>0:
+        w.writeTag(cmWeightedIncrementalStandardizer); w.encodeClassicPayload(s.weightedOnlineStandardizer)
+      else:
+        w.writeTag(cmIncrementalStandardizer); w.encodeClassicPayload(s.onlineStandardizer)
   w.writeTag(p.builtin.kind); w.putBool(p.builtin.mode)
   p.builtin.encoder(w)
 
 proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   let kind=r.readTag(); let mode=r.getBool()
-  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic,cmGaussianNB,cmMultinomialNB],"invalid pipeline estimator mode")
+  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic,cmGaussianNB,cmMultinomialNB,cmWeightedIncrementalGaussianNB,cmWeightedIncrementalMultinomialNB],"invalid pipeline estimator mode")
   case kind
   of cmLinear: builtin(r.decodeClassicPayload(LinearRegression))
   of cmLogistic: builtin(r.decodeClassicPayload(LogisticRegression),mode)
@@ -815,6 +837,8 @@ proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   of cmRegularizedLogistic: builtin(r.decodeClassicPayload(RegularizedLogistic),mode)
   of cmIncrementalGaussianNB: builtin(r.decodeClassicPayload(IncrementalGaussianNB),mode)
   of cmIncrementalMultinomialNB: builtin(r.decodeClassicPayload(IncrementalMultinomialNB),mode)
+  of cmWeightedIncrementalGaussianNB: builtin(r.decodeClassicPayload(WeightedIncrementalGaussianNB),mode)
+  of cmWeightedIncrementalMultinomialNB: builtin(r.decodeClassicPayload(WeightedIncrementalMultinomialNB),mode)
   else: raise newException(ClassicFormatError,"unsupported pipeline estimator kind")
 
 proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):FittedPipeline =
@@ -834,6 +858,7 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedPipeline]):Fitte
       of cmRandomFourierFeatures: FittedStep(kind:ppRandomFourierFeatures,fourier:r.decodeClassicPayload(RandomFourierFeatures))
       of cmNystrom: FittedStep(kind:ppNystrom,nystrom:r.decodeClassicPayload(Nystrom))
       of cmIncrementalStandardizer: FittedStep(kind:ppIncrementalStandardize,onlineStandardizer:r.decodeClassicPayload(IncrementalStandardizer))
+      of cmWeightedIncrementalStandardizer: FittedStep(kind:ppIncrementalStandardize,weightedOnlineStandardizer:r.decodeClassicPayload(WeightedIncrementalStandardizer))
       else: raise newException(ClassicFormatError,"unsupported pipeline transform")
     width=stepWidth(step,width)
     result.steps.add(step)
@@ -1097,3 +1122,42 @@ proc persistentWeightedKernelSVMEstimator*(cost=1.0;gamma=0.0;maxEpochs=1000;tol
     let m=fitKernelSVM(x,y,sampleWeight,cost,gamma,maxEpochs,tol,biasScale,maxKernelBytes,rng)
     requireWeightedSVMConvergence(m.svmDiagnostics)
     builtin(m)
+
+
+proc weightedIncrementalGaussianNBEstimator*(batchSize=256;smoothing=1e-9;probabilities=false;
+    classOrder:seq[int]= @[]):WeightedEstimatorFactory =
+  let ids=classOrder
+  checkNBOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let m=fitWeightedIncrementalGaussianNB(x,y,sampleWeight,batchSize,smoothing)
+    checkNBClasses(m.incrementalClasses,ids)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: predictIncrementalGaussianProba(m,q) else: predictIncrementalGaussianNB(m,q)
+
+proc persistentWeightedIncrementalGaussianNBEstimator*(batchSize=256;smoothing=1e-9;probabilities=false;
+    classOrder:seq[int]= @[]):PersistentWeightedEstimatorFactory =
+  let ids=classOrder
+  checkNBOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    let m=fitWeightedIncrementalGaussianNB(x,y,sampleWeight,batchSize,smoothing)
+    checkNBClasses(m.incrementalClasses,ids)
+    builtin(m,probabilities)
+
+proc weightedIncrementalMultinomialNBEstimator*(batchSize=256;alpha=1.0;probabilities=false;
+    classOrder:seq[int]= @[]):WeightedEstimatorFactory =
+  let ids=classOrder
+  checkNBOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let m=fitWeightedIncrementalMultinomialNB(x,y,sampleWeight,batchSize,alpha)
+    checkNBClasses(m.incrementalClasses,ids)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: predictIncrementalMultinomialProba(m,q) else: predictIncrementalMultinomialNB(m,q)
+
+proc persistentWeightedIncrementalMultinomialNBEstimator*(batchSize=256;alpha=1.0;probabilities=false;
+    classOrder:seq[int]= @[]):PersistentWeightedEstimatorFactory =
+  let ids=classOrder
+  checkNBOrder(ids,probabilities)
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    let m=fitWeightedIncrementalMultinomialNB(x,y,sampleWeight,batchSize,alpha)
+    checkNBClasses(m.incrementalClasses,ids)
+    builtin(m,probabilities)
