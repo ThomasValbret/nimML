@@ -23,6 +23,9 @@ Lot 33 reuses the supervised cases from Lot 32 for CSR. It checks the
 encoded model after every batch against the dense reference path and
 compares sparse predictions and probabilities to the independent fixtures.
 
+Lot 34 extends the existing independent weighted online clustering cases to CSR,
+including exact per-batch checkpoint comparison and sparse query labels/inertia.
+
 ## Corpus and oracle conventions
 
 The twenty-one small JSON datasets in `tests/fixtures/independent_oracles/` are

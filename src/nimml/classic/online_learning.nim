@@ -674,53 +674,148 @@ proc centerFromMass(s,c,mass:float64):float64 {.inline.} =
   # only possible FP64 rounding at its representable extreme.
   clamp((s+c)/mass,-MaxF32,MaxF32)
 
-proc partialFitMiniBatchKMeans*(m:var WeightedMiniBatchKMeans;x,sampleWeight:Tensor;
-  maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes) =
-  let d=m.miniBatchWidth; let n=dimensions(x,d); let k=m.core.counts.len
+proc weightedDistanceAdd(sum,feature,center:float64):float64 {.noinline.} =
+  # Keep the same ordered arithmetic for both layouts. Do not subtract norms:
+  # nearly equal large vectors would lose their small squared distance.
+  let delta=feature-center
+  sum+delta*delta
+
+proc weightedDenseAssignments(m:MiniBatchKMeans;a:Tensor;labels:var seq[int];distances:var seq[float64]) =
+  let n=a.shape[0]; let d=m.miniBatchWidth; let k=m.counts.len
+  labels=newSeq[int](n); distances=newSeq[float64](n)
+  if n==0: return
+  let p=a.basePtr; let c=m.centers.basePtr
+  let ids=cast[ptr UncheckedArray[int]](addr labels[0])
+  let ds=cast[ptr UncheckedArray[float64]](addr distances[0])
+  parallelForWork(n,float64(n)*float64(k)*float64(d),proc(lo,hi:int) {.gcsafe.} =
+    for i in lo..<hi:
+      var best=Inf
+      for j in 0..<k:
+        var dist=0.0
+        for f in 0..<d:
+          dist=weightedDistanceAdd(dist,float64(p[i*d+f]),c[j*d+f])
+        if dist<best:
+          best=dist
+          ids[i]=j
+      ds[i]=best)
+  for v in distances: require(finiteNumber(v),"nonfinite weighted mini-batch distance")
+
+proc weightedSparseAssignments(m:MiniBatchKMeans;x:CsrMatrix;rows:openArray[int];
+  start,n:int;labels:var seq[int];distances:var seq[float64]) =
+  let d=m.miniBatchWidth; let k=m.counts.len
+  labels=newSeq[int](n); distances=newSeq[float64](n)
+  if n==0: return
+  let centers=m.centers.basePtr
+  # The zero row has the same distances everywhere in a frozen batch.
+  var zeroBest=Inf
+  var zeroLabel=0
+  var zeroReady=false
+  for i in 0..<n:
+    let row=if rows.len==0: start+i else: start+rows[i]
+    let lo=x.rowStart(row); let hi=x.rowEnd(row)
+    if lo==hi and zeroReady:
+      labels[i]=zeroLabel; distances[i]=zeroBest
+      continue
+    var best=Inf
+    for j in 0..<k:
+      var dist=0.0
+      var f=0
+      let off=j*d
+      for t in lo..<hi:
+        let col=x.columnAt(t)
+        while f<col:
+          dist=weightedDistanceAdd(dist,0.0,centers[off+f])
+          inc f
+        dist=weightedDistanceAdd(dist,float64(x.valueAt(t)),centers[off+col])
+        f=col+1
+      while f<d:
+        dist=weightedDistanceAdd(dist,0.0,centers[off+f])
+        inc f
+      if dist<best:
+        best=dist
+        labels[i]=j
+    require(finiteNumber(best),"nonfinite sparse mini-batch distance")
+    distances[i]=best
+    if lo==hi:
+      zeroReady=true; zeroBest=best; zeroLabel=labels[i]
+
+proc sparseClusterWork(n,nnz,d,k,batches:float64):float64 =
+  # Exact ordered distances visit implicit zeros. Accumulation is sparse.
+  n*k*d+2*nnz+4*batches*k*d+16*n
+
+proc weightedClusterStep[X:Tensor|CsrMatrix](m:var WeightedMiniBatchKMeans;x:X;
+  sampleWeight:Tensor;start,n,maxWork,maxBytes:int) =
+  let d=m.miniBatchWidth; let k=m.core.counts.len
   let nf=float64(n); let df=float64(d); let kf=float64(k)
-  bounded(nf*(kf+5)*df+3*kf*df,
-    nf*(8*df+64)+24*kf*df+64*kf,maxWork,maxBytes)
-  let a=finiteInput(x)
+  when X is CsrMatrix:
+    let nnz=x.rowEnd(start+n-1)-x.rowStart(start)
+    bounded(sparseClusterWork(nf,float64(nnz),df,kf,1),
+      nf*96+24*kf*df+64*kf,maxWork,maxBytes)
+  else:
+    bounded(nf*(kf+5)*df+3*kf*df,
+      nf*(8*df+64)+24*kf*df+64*kf,maxWork,maxBytes)
+    let a=finiteInput(x)
   let raw=checkedSampleWeights(sampleWeight,n,true)
   if raw.total==0: return
-  let active=activeBatch(a,raw.values)
+  when X is CsrMatrix:
+    let active=activeRows(raw.values)
+  else:
+    let active=activeBatch(a,raw.values)
   let count=active.rows.len
   checkCounter(m.core.updates,m.core.samples,count)
   var labels:seq[int]; var distances:seq[float64]
-  m.core.assignments(active.x,labels,distances)
+  when X is CsrMatrix:
+    m.core.weightedSparseAssignments(x,active.rows,start,count,labels,distances)
+  else:
+    m.core.weightedDenseAssignments(active.x,labels,distances)
   var counts=m.core.counts
   var masses=m.mass; var corrections=m.massCorrection
-  var offsets=newSeq[int](k+1); var rows=newSeq[int](count)
-  var cursor=newSeq[int](k)
   for i,j in labels:
-    inc counts[j]; inc offsets[j+1]
+    inc counts[j]
     accumulate(masses[j],corrections[j],active.w[i])
   for j in 0..<k:
     require(validMass(masses[j],corrections[j],counts[j]),"weighted mini-batch mass overflow")
-    offsets[j+1]+=offsets[j]; cursor[j]=offsets[j]
-  for i,j in labels: rows[cursor[j]]=i; inc cursor[j]
   let next=m.core.miniBatchCenters
   let sums=emptyOf[float64](next.shape); sums.copyInto(m.sums)
   let comps=emptyOf[float64](next.shape); comps.copyInto(m.sumCorrection)
-  let xp=active.x.basePtr; let cp=next.basePtr
-  let sp=sums.basePtr; let ep=comps.basePtr
-  let op=cast[ptr UncheckedArray[int]](addr offsets[0])
-  let rp=cast[ptr UncheckedArray[int]](addr rows[0])
-  let wp=cast[ptr UncheckedArray[float64]](unsafeAddr active.w[0])
-  let mp=cast[ptr UncheckedArray[float64]](addr masses[0])
-  let mc=cast[ptr UncheckedArray[float64]](addr corrections[0])
-  # Frozen batch assignments; per-feature cumulative compensated weighted sums
-  # in original row order. No snapshot or worker touches another parameter.
-  parallelForWork(next.numel,float64(count)*df,proc(lo,hi:int) {.gcsafe.} =
-    for t in lo..<hi:
-      let j=t div d; let f=t mod d
-      if op[j]<op[j+1]:
-        var s=sp[t]; var e=ep[t]
-        for ri in op[j]..<op[j+1]:
-          let i=rp[ri]
-          accumulate(s,e,wp[i]*float64(xp[i*d+f]))
-        sp[t]=s; ep[t]=e
-        cp[t]=centerFromMass(s,e,mp[j]+mc[j]))
+  let cp=next.basePtr; let sp=sums.basePtr; let ep=comps.basePtr
+  when X is CsrMatrix:
+    # Each coordinate sees nonzero contributions in original row order.
+    # Implicit zeros still contribute to cluster mass and hence the mean.
+    for i,j in labels:
+      let row=start+active.rows[i]
+      for t in x.rowStart(row)..<x.rowEnd(row):
+        let pos=j*d+x.columnAt(t)
+        weightedGradientAdd(sp[pos],ep[pos],float64(x.valueAt(t)),active.w[i])
+    for j in 0..<k:
+      if counts[j]>m.core.counts[j]:
+        let mass=masses[j]+corrections[j]
+        for f in 0..<d:
+          let pos=j*d+f
+          cp[pos]=centerFromMass(sp[pos],ep[pos],mass)
+  else:
+    var offsets=newSeq[int](k+1); var rows=newSeq[int](count)
+    var cursor=newSeq[int](k)
+    for j in labels: inc offsets[j+1]
+    for j in 0..<k:
+      offsets[j+1]+=offsets[j]; cursor[j]=offsets[j]
+    for i,j in labels: rows[cursor[j]]=i; inc cursor[j]
+    let xp=active.x.basePtr
+    let op=cast[ptr UncheckedArray[int]](addr offsets[0])
+    let rp=cast[ptr UncheckedArray[int]](addr rows[0])
+    let wp=cast[ptr UncheckedArray[float64]](unsafeAddr active.w[0])
+    let mp=cast[ptr UncheckedArray[float64]](addr masses[0])
+    let mc=cast[ptr UncheckedArray[float64]](addr corrections[0])
+    parallelForWork(next.numel,float64(count)*df,proc(lo,hi:int) {.gcsafe.} =
+      for t in lo..<hi:
+        let j=t div d; let f=t mod d
+        if op[j]<op[j+1]:
+          var s=sp[t]; var e=ep[t]
+          for ri in op[j]..<op[j+1]:
+            let i=rp[ri]
+            weightedGradientAdd(s,e,float64(xp[i*d+f]),wp[i])
+          sp[t]=s; ep[t]=e
+          cp[t]=centerFromMass(s,e,mp[j]+mc[j]))
   for i in 0..<next.numel:
     require(finiteNumber(sp[i]) and finiteNumber(ep[i]) and finiteNumber(sp[i]+ep[i]) and
       finiteNumber(cp[i]),"nonfinite weighted mini-batch update")
@@ -729,9 +824,39 @@ proc partialFitMiniBatchKMeans*(m:var WeightedMiniBatchKMeans;x,sampleWeight:Ten
   m.mass=masses; m.massCorrection=corrections
   inc m.core.updates; m.core.samples+=count
 
+proc partialFitMiniBatchKMeans*(m:var WeightedMiniBatchKMeans;x,sampleWeight:Tensor;
+  maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes) =
+  m.weightedClusterStep(x,sampleWeight,0,dimensions(x,m.miniBatchWidth),maxWork,maxBytes)
+
+proc partialFitMiniBatchKMeans*(m:var WeightedMiniBatchKMeans;x:CsrMatrix;sampleWeight:Tensor;
+  maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes) =
+  require(x.rows>0 and m.miniBatchWidth>0 and x.cols==m.miniBatchWidth,"invalid sparse mini-batch features")
+  m.weightedClusterStep(x,sampleWeight,0,x.rows,maxWork,maxBytes)
+
+proc weightedClusterQuery(m:WeightedMiniBatchKMeans;x:Tensor;maxWork,maxBytes:int;
+  labels:var seq[int];distances:var seq[float64]) =
+  let n=dimensions(x,m.miniBatchWidth,true)
+  let nf=float64(n); let df=float64(m.miniBatchWidth); let kf=float64(m.mass.len)
+  bounded(nf*df*(kf+1),nf*(4*df+16),maxWork,maxBytes)
+  m.core.weightedDenseAssignments(finiteInput(x),labels,distances)
+
+proc weightedClusterQuery(m:WeightedMiniBatchKMeans;x:CsrMatrix;maxWork,maxBytes:int;
+  labels:var seq[int];distances:var seq[float64]) =
+  require(m.miniBatchWidth>0 and x.cols==m.miniBatchWidth,"invalid sparse mini-batch query")
+  let n=float64(x.rows); let d=float64(x.cols); let k=float64(m.mass.len)
+  bounded(n*(k*d+4),n*16,maxWork,maxBytes)
+  m.core.weightedSparseAssignments(x,[],0,x.rows,labels,distances)
+
 proc predictMiniBatchKMeans*(m:WeightedMiniBatchKMeans;x:Tensor;maxWork=DefaultOnlineWork;
   maxBytes=DefaultOnlineBytes):seq[int] =
-  m.core.predictMiniBatchKMeans(x,maxWork,maxBytes)
+  var ds:seq[float64]
+  m.weightedClusterQuery(x,maxWork,maxBytes,result,ds)
+
+proc predictMiniBatchKMeans*(m:WeightedMiniBatchKMeans;x:CsrMatrix;maxWork=DefaultOnlineWork;
+  maxBytes=DefaultOnlineBytes):seq[int] =
+  var ds:seq[float64]
+  m.weightedClusterQuery(x,maxWork,maxBytes,result,ds)
+
 proc miniBatchInertia*(m:WeightedMiniBatchKMeans;x,sampleWeight:Tensor;maxWork=DefaultOnlineWork;
   maxBytes=DefaultOnlineBytes):float64 =
   let n=dimensions(x,m.miniBatchWidth)
@@ -739,9 +864,21 @@ proc miniBatchInertia*(m:WeightedMiniBatchKMeans;x,sampleWeight:Tensor;maxWork=D
   bounded(nf*df*(kf+1)+nf,nf*(4*df+32),maxWork,maxBytes)
   let raw=checkedSampleWeights(sampleWeight,n,true)
   var ids:seq[int]; var ds:seq[float64]
-  m.core.queryClusters(x,maxWork,maxBytes,ids,ds)
+  m.weightedClusterQuery(x,maxWork,maxBytes,ids,ds)
   var correction:float64
-  for i,v in ds: accumulate(result,correction,raw.values[i]*v)
+  for i,v in ds: weightedGradientAdd(result,correction,raw.values[i],v)
+  result+=correction
+
+proc miniBatchInertia*(m:WeightedMiniBatchKMeans;x:CsrMatrix;sampleWeight:Tensor;maxWork=DefaultOnlineWork;
+  maxBytes=DefaultOnlineBytes):float64 =
+  require(x.rows>0 and m.miniBatchWidth>0 and x.cols==m.miniBatchWidth,"invalid sparse mini-batch inertia")
+  let n=float64(x.rows); let d=float64(x.cols); let k=float64(m.mass.len)
+  bounded(n*(k*d+5),n*32,maxWork,maxBytes)
+  let raw=checkedSampleWeights(sampleWeight,x.rows,true)
+  var ids:seq[int]; var ds:seq[float64]
+  m.weightedClusterQuery(x,maxWork,maxBytes,ids,ds)
+  var correction:float64
+  for i,v in ds: weightedGradientAdd(result,correction,raw.values[i],v)
   result+=correction
 
 proc pickWeightedRow(r:Rng;p:openArray[float64]):int =
@@ -786,6 +923,36 @@ proc fitWeightedMiniBatchKMeans*(x,sampleWeight:Tensor;k:int;batchSize=256;epoch
       let stop=start+min(batchSize,n-start)
       result.partialFitMiniBatchKMeans(x.slice(0,start,stop),
         sampleWeight.slice(0,start,stop),maxWork,maxBytes)
+      start=stop
+
+proc fitWeightedMiniBatchKMeans*(x:CsrMatrix;sampleWeight:Tensor;k:int;batchSize=256;
+  epochs=1;seed=0'u64;maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes):WeightedMiniBatchKMeans =
+  let n=x.rows; let d=x.cols
+  require(k>0 and k<=n and d>0 and k<=MaxOnlineParameters div d and
+    batchSize>0 and epochs>0,"invalid sparse weighted mini-batch fit")
+  let nf=float64(n); let df=float64(d); let kf=float64(k)
+  let batches=float64(1+(n-1) div batchSize)
+  bounded(float64(epochs)*sparseClusterWork(nf,float64(x.nnz),df,kf,batches)+nf*kf+kf*df,
+    nf*16+32*kf*df+64*kf,maxWork,maxBytes)
+  var raw=checkedSampleWeights(sampleWeight,n).values
+  var positive=0
+  for w in raw:
+    if w>0: inc positive
+  require(k<=positive,"k exceeds positive-weight rows")
+  let r=newRng(seed)
+  let initial=zeros([k,d])
+  for j in 0..<k:
+    let pick=pickWeightedRow(r,raw)
+    raw[pick]=0
+    for t in x.rowStart(pick)..<x.rowEnd(pick):
+      initial.basePtr[j*d+x.columnAt(t)]=x.valueAt(t)
+  result=newWeightedMiniBatchKMeans(initial)
+  raw= @[]
+  for e in 0..<epochs:
+    var start=0
+    while start<n:
+      let stop=start+min(batchSize,n-start)
+      result.weightedClusterStep(x,sampleWeight.slice(0,start,stop),start,stop-start,maxWork,maxBytes)
       start=stop
 
 proc checkState(m:WeightedOnlineLinear) =

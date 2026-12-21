@@ -1,7 +1,7 @@
 # Weighted online learning: supervised SGD and mini-batch KMeans
 
 Supervised SGD accepts dense Float32 tensors and canonical CSR matrices.
-Mini-batch KMeans accepts dense Float32 tensors. The existing
+Mini-batch KMeans accepts dense Float32 tensors and canonical CSR matrices. The existing
 `OnlineLinear` and `MiniBatchKMeans` behavior and wire tags 29/30 are unchanged.
 The new models keep Float64 parameters and raw observation mass.
 
@@ -148,6 +148,40 @@ scratch. Parameters and gradients remain dense. No N-by-D copy is built.
 The work limit for a full fit includes the parameter sweep for each batch
 and epoch. The memory limit applies to batch scratch. These overloads
 are for direct estimators and leave sparse pipeline specifications unchanged.
+
+## Sparse weighted mini-batch KMeans (lot 34)
+
+The overloads of `partialFitMiniBatchKMeans`, `fitWeightedMiniBatchKMeans`,
+`predictMiniBatchKMeans` and `miniBatchInertia` accept canonical CSR features.
+Initial centers are still dense, and the same tag 45 stores both paths.
+A model can alternate dense and CSR batches and resume either from a checkpoint.
+
+Assignments are frozen for each batch; ties retain the lowest center index.
+Distances use direct coordinate differences in the same order for dense and CSR
+rather than the cancellation-prone norm identity. Implicit zeros count in the
+distance and the raw mass, but not in the numerator of the compensated mean.
+All-zero query rows reuse their assignment within a frozen batch.
+The sparse updates visit stored entries in input order and refresh affected
+dense centers; validation and publication remain transactional.
+
+No N-by-D feature copy is materialized. Sparse training scratch is O(N+KD),
+with conservative work accounting O(NKD+Z+KD) for a batch of N rows, D
+features, K centers and Z stored entries. Distances still have a worst-case
+dense-coordinate sweep; sparse assignment and accumulation are serial in this
+initial implementation. This is a memory-saving path, not a measured
+sparse-complexity or throughput improvement. The dense weighted path uses
+the same arithmetic primitives for checkpoint parity; legacy unweighted
+KMeans is unchanged. Exact tie/rounding behavior is qualified on the same
+platform, not promised between compiler/ISA combinations.
+
+```nim
+var model = newWeightedMiniBatchKMeans(initialCenters)
+model.partialFitMiniBatchKMeans(xCsr, weights)
+let saved = encodeClassicModel(model)
+var restored = decodeClassicModel(saved, WeightedMiniBatchKMeans)
+restored.partialFitMiniBatchKMeans(nextCsr, nextWeights)
+let labels = restored.predictMiniBatchKMeans(queryCsr)
+```
 
 ## Persistence, resource limits and evidence
 
