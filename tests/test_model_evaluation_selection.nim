@@ -229,3 +229,161 @@ withContext(multi): multiOutput=applyPlattScaling(platt,many)
 exact(singleOutput,multiOutput)
 shutdown(single); shutdown(multi)
 echo "model evaluation, calibration and selection: OK"
+
+# Fractional mass, explicit class order, and undefined mass-based support.
+block:
+  let w=data([4],[0.5'f32,1.5,2,0])
+  let r=weightedClassificationReport(pred,y,[9,-3,42],w)
+  near(r.totalWeight,4); near(r.accuracy,0.625); near(r.balancedAccuracy,0.625)
+  for i,v in [0.5,1.5,0.0,0.0,2.0,0.0,0.0,0.0,0.0]:
+    near(r.confusion.basePtr[i],v)
+  doAssert not r.classes[2].scores.f1Defined
+  near(weightedLabelAccuracy(pred,y,w),r.accuracy)
+  near(weightedBalancedAccuracy(pred,y,w),r.balancedAccuracy)
+  let a=data([4],[1'f32,3,6,999])
+  let b=data([4],[0'f32,1,6,-999])
+  near(weightedMeanAbsoluteError(a,b,w),0.875)
+  near(weightedMeanSquaredError(a,b,w),1.625)
+  near(weightedRootMeanSquaredError(a,b,w),sqrt(1.625))
+  let probReport=weightedMulticlassProbabilityReport(p,y,order,w)
+  near(probReport.logLoss,-(0.5*ln(0.8)+1.5*ln(0.3)+2*ln(0.7))/4)
+  near(probReport.accuracy,0.625)
+  near(weightedTopKAccuracy(p,y,order,w,2),1)
+  near(weightedMulticlassLogitNll(zeros([4,3]),y,order,w),ln(3.0))
+  rejects: discard weightedMeanAbsoluteError(a,b,zeros([4]))
+  rejects: discard weightedMeanAbsoluteError(a,b,data([4],[1'f32,1,1,-1]))
+  rejects: discard weightedMeanAbsoluteError(a,data([4],[0'f32,1,6,NaN]),w)
+  rejects: discard weightedLabelAccuracy(pred,data([4],[9'f32,9,-3,1.2]),w)
+  rejects: discard weightedClassificationReport(pred,y,order,w,maxConfusionCells=8)
+  rejects: discard weightedMulticlassProbabilityReport(p,y,[9,-3,9],w)
+  let logits=weightedMulticlassRanking(p,y,order,w)
+  doAssert logits.macroAverage.rocClasses==2 and logits.macroAverage.apClasses==2
+  doAssert not logits.classes[2].scores.apDefined
+  doAssert logits.microAverage.rocDefined
+  rejects: discard weightedMulticlassRanking(p,y,order,w,maxRankingEntries=11)
+
+block:
+  let a=data([4],[0.75'f32,0.75,0.25,1])
+  let b=data([4],[1'f32,0,1,0])
+  let w=data([4],[1'f32,2,3,0])
+  let r=weightedBinaryRanking(a,b,w)
+  near(r.rocAuc,0.125); near(r.averagePrecision,1.0/12+0.5)
+  let reliability=weightedBinaryReliability(a,b,w,bins=2)
+  near(reliability.bins[0].mass,3); near(reliability.bins[1].mass,3)
+  doAssert reliability.bins[1].count==3
+  near(reliability.ece,(0.75+0.75-1.0/3)/2)
+  near(reliability.mce,0.75)
+  near(weightedBinaryLogLoss(a,b,w),-(ln(0.75)+5*ln(0.25))/6)
+  let undefined=weightedBinaryRanking(a,b,data([4],[0'f32,1,0,0]))
+  doAssert not undefined.rocDefined and not undefined.apDefined
+  rejects: discard weightedAveragePrecision(a,b,data([4],[0'f32,1,0,0]))
+  rejects: discard weightedBinaryReliability(data([4],[0.75'f32,0.75,0.25,2]),b,w)
+
+# Weighted preprocessing, persistence, and train-only weights.
+block:
+  let x=data([4,2],[0'f32,1e8,2,1e8,4,1e8,100,1e8])
+  let w=data([4],[1'f32,2,1,0])
+  let target=data([4],[0'f32,2,4,100])
+  let s=fitStandardizeMatrix(x,w)
+  near(s.mean.basePtr[0],2); near(s.std.basePtr[0],sqrt(2.0))
+  near(s.std.basePtr[1],1)
+  let m=fitMinMaxMatrix(x,w)
+  near(m.lo.basePtr[0],0); near(m.hi.basePtr[0],4)
+  let mapped=applyMinMax(x,m)
+  near(mapped.basePtr[6],25); near(mapped.basePtr[7],0)
+  let spec=persistentWeightedPipeline([standardizeStep(),lassoSelectorStep(alpha=0.01,maxFeatures=1)],
+    persistentWeightedElasticNetEstimator(alpha=0.01,tolerance=1e-8))
+  let fitted=fitWeightedPipeline(spec,x,target,w)
+  let restored=decodeClassicModel(encodeClassicModel(fitted),FittedPipeline)
+  exact(restored.predict(x),fitted.predict(x))
+  doAssert encodeClassicModel(restored)==encodeClassicModel(fitted)
+  rejects: discard fitPipeline(spec,x,target)
+  rejects: discard fitWeightedPipeline(pipeline([],linearEstimator()),x,target,w)
+  rejects: discard fitWeightedPipeline(weightedPipeline([pcaStep(1)],weightedLassoEstimator()),x,target,w)
+  rejects: discard fitWeightedPipeline(weightedPipeline([varianceSelectorStep()],weightedLassoEstimator()),x,target,w)
+  rejects: discard weightedRegularizedLogisticEstimator(probabilities=true)
+  rejects: discard weightedRegularizedLogisticEstimator(probabilities=true,classOrder= @[1,0])
+  let cls=data([4],[0'f32,1,1,0])
+  let clsSpec=persistentWeightedPipeline([standardizeStep()],
+    persistentWeightedRegularizedLogisticEstimator(alpha=0.1,probabilities=true,classOrder= @[0,1]))
+  let fit=fitWeightedPipeline(clsSpec,x,cls,w)
+  let back=decodeClassicModel(encodeClassicModel(fit),FittedPipeline)
+  exact(fit.predict(x),back.predict(x))
+  rejects: discard fitWeightedPipeline(weightedPipeline([],weightedRegularizedLogisticEstimator(
+    probabilities=true,classOrder= @[0,1,2])),x,cls,w)
+
+block:
+  let x=data([6,1],[0'f32,1,2,3,4,5])
+  let y=x.reshape([6])
+  let w=data([6],[1'f32,2,3,4,5,6])
+  var calls=0
+  let factory:WeightedEstimatorFactory=proc(x,y,w:Tensor;rng:Rng):PredictFn =
+    inc calls
+    var a=0.0; var b=0.0
+    for i in 0..<x.shape[0]:
+      near(y.basePtr[i],x.basePtr[i]); near(w.basePtr[i],x.basePtr[i]+1)
+      a+=float64(y.basePtr[i])*float64(w.basePtr[i]); b+=float64(w.basePtr[i])
+    let v=float32(a/b)
+    result=proc(z:Tensor):Tensor=full([z.shape[0],1],v)
+  let spec=weightedPipeline([],factory)
+  let score:WeightedScoreFn=weightedMeanAbsoluteError
+  let folds=[FoldIndices(train: @[0,1,2],test: @[3,4]),FoldIndices(train: @[1,2,3,4],test: @[5])]
+  let evaluated=evaluateWeightedPipelineSplits(spec,x,y,w,folds,score)
+  doAssert evaluated.foldWeights== @[9.0,6.0]
+  let oof=weightedOutOfFoldPredict(spec,x,y,w,folds)
+  doAssert oof.rows== @[3,4,5] and oof.foldIds== @[0,0,1]
+  exact(oof.sampleWeight,data([3,1],[4'f32,5,6]))
+  near(evaluated.massWeightedMean,score(oof.predictions,oof.truth,oof.sampleWeight))
+  near(evaluated.mean,(evaluated.foldScores[0]+evaluated.foldScores[1])/2)
+  let before=calls
+  rejects: discard evaluateWeightedPipelineSplits(spec,x,y,data([6],[1'f32,2,3,4,5,0]),folds,score)
+  doAssert calls==before
+  let candidates=[PipelineCandidate(name:"one",spec:spec),PipelineCandidate(name:"two",spec:spec)]
+  let selected=gridSearchWeightedPipelines(candidates,x,y,w,folds,score,refit=true)
+  doAssert selected.bestIndex==0 and selected.bestModel!=nil
+  let random=randomSearchWeightedPipelines(candidates,x,y,w,folds,score,2,seed=12)
+  doAssert random.trials.len==2
+  let inner:WeightedInnerSplitBuilder=proc(yt,wt:Tensor;ids:seq[int];seed:uint64):seq[FoldIndices] =
+    doAssert ids.len==yt.numel and yt.numel==wt.numel
+    for i,id in ids: near(yt.basePtr[i],float64(id)); near(wt.basePtr[i],float64(id+1))
+    # Poison the copies; neither the actual fit nor caller data may change.
+    yt.basePtr[0]= -99; wt.basePtr[0]= -99
+    @[FoldIndices(train: @[0,1],test: @[2])]
+  let nested=nestedSearchWeightedPipelines(candidates,x,y,w,folds,inner,score)
+  doAssert nested.selectedIndices== @[0,0]
+  near(y.basePtr[0],0); near(w.basePtr[0],1)
+  near(nested.outer.massWeightedMean,evaluated.massWeightedMean)
+  let time=crossValidateWeightedTimeSeriesPipeline(spec,x,y,w,2,score,testSize=1,minTrainSize=2)
+  doAssert time.foldWeights== @[5.0,6.0]
+  doAssert crossValidateWeightedPipeline(spec,x,y,w,3,score,shuffle=false).foldScores.len==3
+echo "weighted evaluation, pipelines and model selection: OK"
+
+# Candidate ordering responds to observation mass, not merely fold size.
+block:
+  let x=zeros([6,1]); let y=data([6],[0'f32,0,0,1,1,1])
+  let w=data([6],[1'f32,1,1,10,10,10])
+  let fs=[FoldIndices(train: @[3,4,5],test: @[0,1,2]),FoldIndices(train: @[0,1,2],test: @[3,4,5])]
+  proc constantWeighted(v:float32):PipelineSpec =
+    let f:WeightedEstimatorFactory=proc(x,y,w:Tensor;rng:Rng):PredictFn =
+      result=proc(z:Tensor):Tensor=full([z.shape[0],1],v)
+    weightedPipeline([],f)
+  let c=[PipelineCandidate(name:"zero",spec:constantWeighted(0)),PipelineCandidate(name:"one",spec:constantWeighted(1))]
+  let score:WeightedScoreFn=weightedMeanAbsoluteError
+  let mass=gridSearchWeightedPipelines(c,x,y,w,fs,score)
+  let fold=gridSearchWeightedPipelines(c,x,y,w,fs,score,aggregation=wsaMeanFold)
+  let rows=gridSearchWeightedPipelines(c,x,y,w,fs,score,aggregation=wsaMeanByRows)
+  doAssert mass.bestIndex==1 and fold.bestIndex==0 and rows.bestIndex==0
+  near(mass.bestScore,1.0/11); near(fold.bestScore,0.5)
+  let groups=data([6],[0'f32,1,2,0,1,2])
+  let grouped=crossValidateWeightedPipeline(c[0].spec,x,y,w,3,score,mode=cvGrouped,groups=groups,shuffle=false)
+  doAssert grouped.foldWeights== @[11.0,11.0,11.0]
+  let stratified=crossValidateWeightedPipeline(c[0].spec,x,y,w,3,score,mode=cvStratified,shuffle=false)
+  doAssert stratified.foldWeights== @[11.0,11.0,11.0]
+  near(stratified.massWeightedMean,10.0/11)
+  rejects: discard gridSearchWeightedPipelines(c,x,y,w,fs,
+    proc(p,y,w:Tensor):float64=NaN)
+  let unit=weightedClassificationReport(y,y,[0,1],w)
+  let scaled=weightedClassificationReport(y,y,[0,1],data([6],[2'f32,2,2,20,20,20]))
+  near(unit.accuracy,scaled.accuracy)
+  near(scaled.totalWeight,2*unit.totalWeight)
+echo "weighted aggregation and fold modes: OK"
