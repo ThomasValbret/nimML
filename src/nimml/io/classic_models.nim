@@ -49,6 +49,9 @@ template modelTag(T:typedesc):ClassicModelTag =
   elif T is SparseColumnScale: cmSparseColumnScale
   elif T is SparseFeatureSelection: cmSparseFeatureSelection
   elif T is FittedSparsePipeline: cmSparsePipeline
+  elif T is WeightedIncrementalStandardizer: cmWeightedIncrementalStandardizer
+  elif T is WeightedIncrementalGaussianNB: cmWeightedIncrementalGaussianNB
+  elif T is WeightedIncrementalMultinomialNB: cmWeightedIncrementalMultinomialNB
   else: {.error:"unsupported classic model type".}
 
 proc encodeClassicModel*[T](m:T;limits=classicLimits()):string =

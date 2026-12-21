@@ -15,7 +15,7 @@ type
     norm:CsrRowNorm
     threshold,alpha,ratio,tolerance:float64
     maxFeatures,iterations:int
-  SparseEstimatorKind = enum sekCustom,sekElasticNet,sekLogistic,sekMultinomialNB,sekIncrementalMultinomialNB,sekLinearSVM
+  SparseEstimatorKind = enum sekCustom,sekElasticNet,sekLogistic,sekMultinomialNB,sekIncrementalMultinomialNB,sekLinearSVM,sekWeightedIncrementalMultinomialNB
   SparsePredictFn* = proc(x:CsrMatrix):Tensor {.closure.}
   SparseEstimatorFactory* = proc(x:CsrMatrix;y,sampleWeight:Tensor;rng:Rng):SparsePredictFn {.closure.}
   SparseEstimatorSpec* = object
@@ -43,6 +43,7 @@ type
     of sekLogistic: logistic:RegularizedLogistic
     of sekMultinomialNB: multinomial:MultinomialNB
     of sekIncrementalMultinomialNB: incremental:IncrementalMultinomialNB
+    of sekWeightedIncrementalMultinomialNB: weightedIncremental:WeightedIncrementalMultinomialNB
     of sekLinearSVM: svm:LinearSVM
 
 proc require(ok:bool;msg:string) =
@@ -128,7 +129,7 @@ proc fitSparsePipeline*(spec:SparsePipelineSpec;x:CsrMatrix;y:Tensor;sampleWeigh
   checkSparseXY(x,y)
   if sampleWeight!=nil:
     discard checkedSampleWeights(sampleWeight,x.rows)
-    require(spec.estimator.kind in {sekElasticNet,sekLogistic,sekMultinomialNB,sekLinearSVM,sekCustom},"estimator does not support sample weights")
+    require(spec.estimator.kind in {sekElasticNet,sekLogistic,sekMultinomialNB,sekIncrementalMultinomialNB,sekLinearSVM,sekCustom},"estimator does not support sample weights")
   let target=own(y).reshape([x.rows,1])
   let weights=if sampleWeight==nil: nil else: own(sampleWeight).reshape([x.rows,1])
   var a=x
@@ -163,9 +164,15 @@ proc fitSparsePipeline*(spec:SparsePipelineSpec;x:CsrMatrix;y:Tensor;sampleWeigh
     require(e.classOrder.len==0 or m.classes==e.classOrder,"sparse NB class order mismatch")
     result=FittedSparsePipeline(kind:sekMultinomialNB,multinomial:m)
   of sekIncrementalMultinomialNB:
-    let m=fitIncrementalMultinomialNB(a,target,e.alpha,classes=e.classOrder)
-    require(e.classOrder.len==0 or m.incrementalClasses==e.classOrder,"sparse incremental NB class order mismatch")
-    result=FittedSparsePipeline(kind:sekIncrementalMultinomialNB,incremental:m)
+    if weights==nil:
+      let m=fitIncrementalMultinomialNB(a,target,e.alpha,classes=e.classOrder)
+      require(e.classOrder.len==0 or m.incrementalClasses==e.classOrder,"sparse incremental NB class order mismatch")
+      result=FittedSparsePipeline(kind:sekIncrementalMultinomialNB,incremental:m)
+    else:
+      let m=fitWeightedIncrementalMultinomialNB(a,target,weights,e.alpha)
+      require(e.classOrder.len==0 or m.incrementalClasses==e.classOrder,"weighted sparse incremental NB class order mismatch")
+      result=FittedSparsePipeline(kind:sekWeightedIncrementalMultinomialNB,weightedIncremental:m)
+  of sekWeightedIncrementalMultinomialNB: raise newException(ValueError,"invalid fitted-only sparse kind")
   of sekLinearSVM:
     let m=if weights==nil: fitLinearSVM(a,target,e.alpha,e.iterations,e.tolerance,e.biasScale,random)
           else: fitLinearSVM(a,target,weights,e.alpha,e.iterations,e.tolerance,e.biasScale,random)
@@ -195,6 +202,8 @@ proc predict*(p:FittedSparsePipeline;x:CsrMatrix):Tensor =
       if p.probabilities: predictMultinomialProba(p.multinomial,a) else: predictMultinomialNB(p.multinomial,a)
     of sekIncrementalMultinomialNB:
       if p.probabilities: predictIncrementalMultinomialProba(p.incremental,a) else: predictIncrementalMultinomialNB(p.incremental,a)
+    of sekWeightedIncrementalMultinomialNB:
+      if p.probabilities: predictIncrementalMultinomialProba(p.weightedIncremental,a) else: predictIncrementalMultinomialNB(p.weightedIncremental,a)
     of sekLinearSVM: predictLinearSVM(p.svm,a)
     of sekCustom: p.predictor(a)
   require(result!=nil and result.shape.len in [1,2] and result.shape[0]==a.rows and
@@ -207,12 +216,15 @@ proc estimatorWidth(p:FittedSparsePipeline):int =
   of sekLogistic: p.logistic.regularizedLogisticWidth
   of sekMultinomialNB: classicWidth(p.multinomial)
   of sekIncrementalMultinomialNB: p.incremental.incrementalWidth
+  of sekWeightedIncrementalMultinomialNB:
+    codecCheck(p.weightedIncremental.incrementalMass>0,"unfitted weighted sparse NB")
+    p.weightedIncremental.incrementalWidth
   of sekLinearSVM: classicWidth(p.svm)
   of sekCustom: raise newException(ClassicFormatError,"custom sparse estimator is not persistable")
 
 proc classicWidth*(p:FittedSparsePipeline):int =
   codecCheck(p.isPersistable and p.inputWidth>0 and p.transformedWidth>0,"invalid sparse pipeline")
-  codecCheck(not p.probabilities or p.kind in {sekLogistic,sekMultinomialNB,sekIncrementalMultinomialNB},"invalid sparse probability mode")
+  codecCheck(not p.probabilities or p.kind in {sekLogistic,sekMultinomialNB,sekIncrementalMultinomialNB,sekWeightedIncrementalMultinomialNB},"invalid sparse probability mode")
   var width=p.inputWidth
   for s in p.steps:
     case s.kind
@@ -240,6 +252,7 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedSparsePipeline) =
   of sekLogistic: w.writeTag(cmRegularizedLogistic); w.encodeClassicPayload(p.logistic)
   of sekMultinomialNB: w.writeTag(cmMultinomialNB); w.encodeClassicPayload(p.multinomial)
   of sekIncrementalMultinomialNB: w.writeTag(cmIncrementalMultinomialNB); w.encodeClassicPayload(p.incremental)
+  of sekWeightedIncrementalMultinomialNB: w.writeTag(cmWeightedIncrementalMultinomialNB); w.encodeClassicPayload(p.weightedIncremental)
   of sekLinearSVM: w.writeTag(cmLinearSVM); w.encodeClassicPayload(p.svm)
   of sekCustom: raise newException(ClassicFormatError,"custom sparse estimator is not persistable")
 proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedSparsePipeline]):FittedSparsePipeline =
@@ -264,6 +277,7 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[FittedSparsePipeline])
     of cmRegularizedLogistic: FittedSparsePipeline(kind:sekLogistic,logistic:r.decodeClassicPayload(RegularizedLogistic))
     of cmMultinomialNB: FittedSparsePipeline(kind:sekMultinomialNB,multinomial:r.decodeClassicPayload(MultinomialNB))
     of cmIncrementalMultinomialNB: FittedSparsePipeline(kind:sekIncrementalMultinomialNB,incremental:r.decodeClassicPayload(IncrementalMultinomialNB))
+    of cmWeightedIncrementalMultinomialNB: FittedSparsePipeline(kind:sekWeightedIncrementalMultinomialNB,weightedIncremental:r.decodeClassicPayload(WeightedIncrementalMultinomialNB))
     of cmLinearSVM: FittedSparsePipeline(kind:sekLinearSVM,svm:r.decodeClassicPayload(LinearSVM))
     else: raise newException(ClassicFormatError,"invalid sparse pipeline estimator tag")
   result.inputWidth=input; result.transformedWidth=width; result.steps=move(steps); result.probabilities=mode

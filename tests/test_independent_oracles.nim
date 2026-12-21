@@ -766,13 +766,88 @@ proc weightedNBSVMCase(c:JsonNode) =
     compare(decodeClassicModel(encodeClassicModel(m),KernelSVM).decisionKernelSVM(q),c["margin"])
   else: check(false,"unknown weighted NB/SVM kind")
 
+proc weightedIncrementalCase(c:JsonNode) =
+  let x=tensor(c["x"]); let w=tensor(c["w"]); let q=tensor(c["q"])
+  let n=x.shape[0]; let d=x.shape[1]; let kind=c["kind"].getStr
+  if kind=="standardizer":
+    var seqModel=newWeightedIncrementalStandardizer(d)
+    var merged=newWeightedIncrementalStandardizer(d)
+    for start in countup(0,n-1,2):
+      let stop=min(n,start+2)
+      let xx=x.slice(0,start,stop); let ww=w.slice(0,start,stop)
+      seqModel.partialFitStandardizer(xx,ww)
+      seqModel=decodeClassicModel(encodeClassicModel(seqModel),WeightedIncrementalStandardizer)
+      var shard=newWeightedIncrementalStandardizer(d)
+      shard.partialFitStandardizer(xx,ww)
+      # Alternate merge orientation to exercise either dominant anchor.
+      shard.mergeStandardizers(merged)
+      merged=shard
+    for m in [seqModel,merged,fitWeightedIncrementalStandardizer(x,w,batchSize=3)]:
+      check(m.incrementalSampleCount==c["count"].getInt,"positive row count")
+      near(m.incrementalMass,c["mass"].getFloat,0,1e-13)
+      for j in 0..<d:
+        near(m.incrementalMean[j],c["mean"][j].getFloat,1e-12,1e-14)
+        near(m.incrementalVariance[j],c["var"][j].getFloat,1e-30,1e-8)
+      compare(m.incrementalStandardize(q),c["transformed"])
+  else:
+    let y=tensor(c["y"]); let ids=ints(c["classes"])
+    if kind=="gaussian":
+      let smooth=c["smoothing"].getFloat
+      var seqModel=newWeightedIncrementalGaussianNB(d,ids,smooth)
+      var merged=newWeightedIncrementalGaussianNB(d,ids,smooth)
+      for start in countup(0,n-1,2):
+        let stop=min(n,start+2)
+        let xx=x.slice(0,start,stop); let yy=y.slice(0,start,stop); let ww=w.slice(0,start,stop)
+        seqModel.partialFitGaussianNB(xx,yy,ww)
+        seqModel=decodeClassicModel(encodeClassicModel(seqModel),WeightedIncrementalGaussianNB)
+        var shard=newWeightedIncrementalGaussianNB(d,ids,smooth)
+        shard.partialFitGaussianNB(xx,yy,ww)
+        shard.mergeGaussianNB(merged)
+        merged=shard
+      for m in [seqModel,merged,fitWeightedIncrementalGaussianNB(x,y,w,batchSize=3,smoothing=smooth)]:
+        check(m.incrementalClasses==ids and m.incrementalCounts==ints(c["count"]),"weighted Gaussian count and order")
+        for i in 0..<ids.len:
+          near(m.incrementalClassMasses[i],c["mass"][i].getFloat,0,1e-13)
+          for j in 0..<d:
+            near(m.incrementalGaussianMeans[i,j],c["mean"][i][j].getFloat,1e-12,1e-14)
+            near(m.incrementalGaussianVariances[i,j],c["var"][i][j].getFloat,1e-30,1e-8)
+        compare(m.predictIncrementalGaussianProba(q),c["prob"])
+        compare(m.predictIncrementalGaussianNB(q),c["pred"],atol=0,rtol=0)
+      let spec=persistentWeightedPipeline([],persistentWeightedIncrementalGaussianNBEstimator(batchSize=2,smoothing=smooth,probabilities=true,classOrder=ids))
+      compare(decodeClassicModel(encodeClassicModel(fitWeightedPipeline(spec,x,y,w)),FittedPipeline).predict(q),c["prob"])
+    elif kind=="multinomial":
+      let alpha=c["alpha"].getFloat
+      var seqModel=newWeightedIncrementalMultinomialNB(d,ids,alpha)
+      var merged=newWeightedIncrementalMultinomialNB(d,ids,alpha)
+      for start in countup(0,n-1,2):
+        let stop=min(n,start+2)
+        let xx=x.slice(0,start,stop); let yy=y.slice(0,start,stop); let ww=w.slice(0,start,stop)
+        seqModel.partialFitMultinomialNB(xx,yy,ww)
+        seqModel=decodeClassicModel(encodeClassicModel(seqModel),WeightedIncrementalMultinomialNB)
+        var shard=newWeightedIncrementalMultinomialNB(d,ids,alpha)
+        shard.partialFitMultinomialNB(toCSR(xx),yy,ww)
+        shard.mergeMultinomialNB(merged)
+        merged=shard
+      for m in [seqModel,merged,fitWeightedIncrementalMultinomialNB(x,y,w,batchSize=3,alpha=alpha),
+                fitWeightedIncrementalMultinomialNB(toCSR(x),y,w,alpha=alpha)]:
+        check(m.incrementalClasses==ids and m.incrementalCounts==ints(c["count"]),"weighted multinomial count and order")
+        for i in 0..<ids.len:
+          near(m.incrementalClassMasses[i],c["mass"][i].getFloat,0,1e-13)
+          for j in 0..<d: near(m.incrementalFeatureCounts[i,j],c["feature"][i][j].getFloat,1e-12,1e-12)
+        compare(m.predictIncrementalMultinomialProba(q),c["prob"])
+        compare(m.predictIncrementalMultinomialProba(toCSR(q)),c["prob"])
+        compare(m.predictIncrementalMultinomialNB(q),c["pred"],atol=0,rtol=0)
+      let spec=sparsePipeline([],sparseIncrementalMultinomialNBEstimator(alpha=alpha,probabilities=true,classOrder=ids))
+      compare(decodeClassicModel(encodeClassicModel(fitSparsePipeline(spec,toCSR(x),y,w)),FittedSparsePipeline).predict(toCSR(q)),c["prob"])
+    else: check(false,"unknown weighted incremental kind")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -797,6 +872,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "sparse_workflows": sparseWorkflowCase(c)
         of "weighted_ensembles": weightedEnsembleCase(c)
         of "weighted_nb_svm": weightedNBSVMCase(c)
+        of "weighted_incremental": weightedIncrementalCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)

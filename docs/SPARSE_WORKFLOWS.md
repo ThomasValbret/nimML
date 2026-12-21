@@ -29,7 +29,7 @@ For unweighted training omit `sampleWeight`. The same weighted score
 callbacks can be used: held-out scores get unit mass. The explicit split API
 also accepts an ordinary `ScoreFn` callback. For weighted fitting use
 Elastic Net/Lasso, regularized logistic, batch multinomial NB or linear SVM; a custom factory explicitly
-receives a possibly nil weight tensor. Incremental multinomial NB still rejects explicit weights.
+receives a possibly nil weight tensor. Incremental multinomial NB accepts explicit weights via the separate resumable weighted state.
 See [weighted NB and SVM](WEIGHTED_NB_SVM.md) for raw weight and cost semantics.
 
 ## CSR operations and preprocessing
@@ -70,8 +70,8 @@ the algorithm is not O(nnz) memory when the model itself is wide.
   multinomial. Probability output requires explicit sorted `classOrder`;
   actual fitted labels must match that order in each fold.
 - `sparseMultinomialNBEstimator`, `sparseIncrementalMultinomialNBEstimator`:
-  nonnegative features; batch supports weighted/unweighted fitting, incremental supports unweighted fitting; explicit sorted class order for
-  probabilities. Incremental NB supports explicitly declared unseen classes
+  nonnegative features; both batch and incremental support weighted/unweighted fitting; explicit sorted class order for
+  probabilities. Unweighted incremental NB supports explicitly declared unseen classes
   as in the standalone API.
 - `sparseLinearSVMEstimator`: weighted or unweighted labels, same standalone solver; weighted fit rejects nonconvergence.
 - `sparseCustomEstimator`: closure accepts immutable CSR, owned target and

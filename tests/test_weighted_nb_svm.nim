@@ -157,7 +157,8 @@ let snb=sparsePipeline([],sparseMultinomialNBEstimator(probabilities=true,classO
 let spnb=fitSparsePipeline(snb,toCSR(counts),y,w)
 close(spnb.predict(toCSR(mq)),mp,0)
 close(decodeClassicModel(encodeClassicModel(spnb),FittedSparsePipeline).predict(toCSR(mq)),mp,0)
-rejects: discard fitSparsePipeline(sparsePipeline([],sparseIncrementalMultinomialNBEstimator()),toCSR(counts),y,w)
+let incremental=fitSparsePipeline(sparsePipeline([],sparseIncrementalMultinomialNBEstimator(probabilities=true,classOrder= @[-4,7])),toCSR(counts),y,w)
+close(incremental.predict(toCSR(mq)),mp)
 let folds=[FoldIndices(train: @[0,1,3,4],test: @[2,5]),FoldIndices(train: @[1,2,3,4],test: @[0])]
 let cv=evaluateSparsePipelineSplits(snb,toCSR(counts),y,folds,
   proc(p,y,w:Tensor):float64 = float64(p.basePtr[0]),w)
