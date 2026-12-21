@@ -1,7 +1,7 @@
 ## Stateful mini-batch learning with owned FP64 state and deterministic reductions.
 import std/[math,algorithm,sets]
 import ../core/[alloc,tensor]
-import ../data/[class_labels,rng]
+import ../data/[class_labels,rng,sample_weights]
 import ../parallel/pool
 import ./persist_codec
 
@@ -365,4 +365,333 @@ proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[MiniBatchKMeans]):Mini
   result.counts=newSeq[int](n)
   for i in 0..<n: result.counts[i]=r.getInt()
   result.updates=r.getInt(); result.samples=r.getInt()
+  result.checkState()
+
+# --- Weighted online states (additive; legacy paths and wire formats intact).
+type
+  WeightedOnlineLinear* = object
+    core: OnlineLinear
+    mass, massCorrection: float64
+  WeightedMiniBatchKMeans* = object
+    core: MiniBatchKMeans
+    mass, massCorrection: seq[float64]
+    sums, sumCorrection: TensorOf[float64]
+
+proc accumulate(s,c:var float64;v:float64) {.inline.} =
+  let t=s+v
+  if abs(s)>=abs(v): c+=(s-t)+v
+  else: c+=(v-t)+s
+  s=t
+
+proc scalarShape(v:Tensor;n:int):bool =
+  v!=nil and v.shape.len in [1,2] and v.shape[0]==n and
+    (v.shape.len==1 or v.shape[1]==1)
+
+proc activeBatch(x:Tensor;raw:openArray[float64]):tuple[x:Tensor,rows:seq[int],w:seq[float64],mass,correction:float64] =
+  # x already validated, including zero-weight rows.
+  for i,v in raw:
+    if v>0:
+      result.rows.add(i); result.w.add(v)
+      accumulate(result.mass,result.correction,v)
+  let d=x.shape[1]
+  result.x=empty([result.rows.len,d])
+  for i,r in result.rows:
+    copyMem(offsetPtr(result.x.basePtr,i*d),offsetPtr(x.basePtr,r*d),d*sizeof(Scalar))
+
+proc validMass(s,c:float64;count:int):bool =
+  let total=s+c
+  finiteNumber(s) and finiteNumber(c) and finiteNumber(total) and
+    (if count==0: s==0 and c==0 else:
+      s>0 and total>=float64(count)*1.401298464324817e-45*(1-1e-12) and
+      s<=float64(count)*MaxF32*(1+1e-12) and abs(c)<=float64(count)*MaxF32*(1+1e-12) and
+      total<=float64(count)*MaxF32*(1+1e-12))
+
+proc newWeightedOnlineRegressor*(width:int;learningRate=0.01;l2=0.0;decay=0.0):WeightedOnlineLinear =
+  WeightedOnlineLinear(core:newOnlineRegressor(width,learningRate,l2,decay))
+
+proc newWeightedOnlineClassifier*(width:int;classes:openArray[int];learningRate=0.1;
+                                    l2=0.0;decay=0.0):WeightedOnlineLinear =
+  WeightedOnlineLinear(core:newOnlineClassifier(width,classes,learningRate,l2,decay))
+
+proc onlineWidth*(m:WeightedOnlineLinear):int = m.core.onlineWidth
+proc onlineClassOrder*(m:WeightedOnlineLinear):seq[int] = m.core.onlineClassOrder
+proc onlineUpdates*(m:WeightedOnlineLinear):int = m.core.onlineUpdates
+proc onlineSampleCount*(m:WeightedOnlineLinear):int = m.core.onlineSampleCount
+proc onlineMass*(m:WeightedOnlineLinear):float64 = m.mass+m.massCorrection
+proc onlineWeights*(m:WeightedOnlineLinear):TensorOf[float64] = m.core.onlineWeights
+
+proc onlinePredict*(m:WeightedOnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
+                    maxBytes=DefaultOnlineBytes):Tensor =
+  m.core.onlinePredict(x,maxWork,maxBytes)
+proc onlineProbabilities*(m:WeightedOnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
+                          maxBytes=DefaultOnlineBytes):Tensor =
+  m.core.onlineProbabilities(x,maxWork,maxBytes)
+
+proc partialFitOnline*(m:var WeightedOnlineLinear;x,y,sampleWeight:Tensor;
+                        maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes) =
+  ## One normalized weighted gradient step; raw mass retained separately.
+  ## Entirely zero-weight batches are validated no-ops (including decay).
+  let d=m.onlineWidth; let n=dimensions(x,d); let c=m.core.weights.shape[1]
+  require(scalarShape(y,n),"invalid weighted online targets")
+  let nf=float64(n); let df=float64(d); let cf=float64(c)
+  bounded(nf*(2*(df+1)*cf+4*cf+3*df+8),
+    nf*(8*df+8*cf+64)+8*(df+1)*cf,maxWork,maxBytes)
+  let a=finiteInput(x); let b=finiteInput(y)
+  let raw=checkedSampleWeights(sampleWeight,n,true)
+  var targets:seq[int]
+  if m.core.classes.len>0:
+    targets=newSeq[int](n)
+    for i in 0..<n:
+      let id=checkedClassId(float64(b.basePtr[i]))
+      let j=m.core.classes.lowerBound(id)
+      require(j<c and m.core.classes[j]==id,"unknown weighted online class")
+      targets[i]=j
+  if raw.total==0: return
+  let active=activeBatch(a,raw.values)
+  let count=active.rows.len
+  checkCounter(m.core.updates,m.core.samples,count)
+  var mass=m.mass; var massCorrection=m.massCorrection
+  for v in active.w: accumulate(mass,massCorrection,v)
+  require(validMass(mass,massCorrection,m.core.samples+count),"weighted online mass overflow")
+  let total=active.mass+active.correction
+  let residual=m.core.logits(active.x)
+  let r=residual.basePtr
+  if c>1:
+    softmaxInPlace(residual)
+    for i,row in active.rows: r[i*c+targets[row]]-=1
+  else:
+    for i,row in active.rows: r[i]-=float64(b.basePtr[row])
+  for i in 0..<count:
+    let alpha=active.w[i]/total
+    for j in 0..<c: r[i*c+j]*=alpha
+  let step=m.core.rate/sqrt(1+m.core.decay*float64(m.core.updates))
+  require(finiteNumber(step) and step>0,"invalid weighted online learning step")
+  let next=emptyOf[float64]([d+1,c])
+  let p=active.x.basePtr; let w=m.core.weights.basePtr; let q=next.basePtr
+  let penalty=m.core.l2
+  parallelForWork(next.numel,float64(count)*df*cf,proc(lo,hi:int) {.gcsafe.} =
+    for k in lo..<hi:
+      let f=k div c; let j=k mod c
+      var g,correction:float64
+      for i in 0..<count:
+        let v=if f==d: 1.0 else: float64(p[i*d+f])
+        accumulate(g,correction,v*r[i*c+j])
+      g+=correction
+      if f!=d: g+=penalty*w[k]
+      q[k]=w[k]-step*g)
+  for k in 0..<next.numel: require(finiteNumber(q[k]),"nonfinite weighted online update")
+  m.core.weights=next
+  inc m.core.updates
+  m.core.samples+=count
+  m.mass=mass; m.massCorrection=massCorrection
+
+proc trainWeightedOnline(m:var WeightedOnlineLinear;x,y,sampleWeight:Tensor;batchSize,epochs,maxWork,maxBytes:int) =
+  let n=dimensions(x,m.onlineWidth)
+  require(batchSize>0 and epochs>0 and scalarShape(y,n) and scalarShape(sampleWeight,n),
+    "invalid weighted online fit")
+  let d=float64(m.onlineWidth); let c=float64(m.core.weights.shape[1])
+  bounded(float64(epochs)*float64(n)*(2*(d+1)*c+4*c+3*d+8),0,maxWork,maxBytes)
+  for e in 0..<epochs:
+    var start=0
+    while start<n:
+      let stop=start+min(batchSize,n-start)
+      m.partialFitOnline(x.slice(0,start,stop),y.slice(0,start,stop),
+        sampleWeight.slice(0,start,stop),maxWork,maxBytes)
+      start=stop
+  require(m.onlineMass>0,"zero weighted online fit mass")
+
+proc fitWeightedOnlineRegressor*(x,y,sampleWeight:Tensor;batchSize=64;epochs=10;
+  learningRate=0.01;l2=0.0;decay=0.0;maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes):WeightedOnlineLinear =
+  require(x!=nil and x.shape.len==2,"invalid weighted online features")
+  result=newWeightedOnlineRegressor(x.shape[1],learningRate,l2,decay)
+  result.trainWeightedOnline(x,y,sampleWeight,batchSize,epochs,maxWork,maxBytes)
+
+proc fitWeightedOnlineClassifier*(x,y,sampleWeight:Tensor;classes:openArray[int];
+  batchSize=64;epochs=10;learningRate=0.1;l2=0.0;decay=0.0;
+  maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes):WeightedOnlineLinear =
+  require(x!=nil and x.shape.len==2,"invalid weighted online features")
+  result=newWeightedOnlineClassifier(x.shape[1],classes,learningRate,l2,decay)
+  result.trainWeightedOnline(x,y,sampleWeight,batchSize,epochs,maxWork,maxBytes)
+
+proc newWeightedMiniBatchKMeans*(initialCenters:Tensor):WeightedMiniBatchKMeans =
+  result.core=newMiniBatchKMeans(initialCenters)
+  result.mass=newSeq[float64](result.core.counts.len)
+  result.massCorrection=newSeq[float64](result.mass.len)
+  result.sums=zerosOf[float64](result.core.centers.shape)
+  result.sumCorrection=zerosOf[float64](result.core.centers.shape)
+
+proc miniBatchWidth*(m:WeightedMiniBatchKMeans):int = m.core.miniBatchWidth
+proc miniBatchCounts*(m:WeightedMiniBatchKMeans):seq[int] = m.core.miniBatchCounts
+proc miniBatchUpdates*(m:WeightedMiniBatchKMeans):int = m.core.miniBatchUpdates
+proc miniBatchSampleCount*(m:WeightedMiniBatchKMeans):int = m.core.miniBatchSampleCount
+proc miniBatchCenters*(m:WeightedMiniBatchKMeans):TensorOf[float64] = m.core.miniBatchCenters
+proc miniBatchMasses*(m:WeightedMiniBatchKMeans):seq[float64] =
+  result=newSeq[float64](m.mass.len)
+  for j in 0..<result.len: result[j]=m.mass[j]+m.massCorrection[j]
+proc miniBatchMass*(m:WeightedMiniBatchKMeans):float64 =
+  var correction:float64
+  for j in 0..<m.mass.len: accumulate(result,correction,m.mass[j]+m.massCorrection[j])
+  result+=correction
+
+proc centerFromMass(s,c,mass:float64):float64 {.inline.} =
+  # The mathematical mean is in the Float32 training-data domain; clamp
+  # only possible FP64 rounding at its representable extreme.
+  clamp((s+c)/mass,-MaxF32,MaxF32)
+
+proc partialFitMiniBatchKMeans*(m:var WeightedMiniBatchKMeans;x,sampleWeight:Tensor;
+  maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes) =
+  let d=m.miniBatchWidth; let n=dimensions(x,d); let k=m.core.counts.len
+  let nf=float64(n); let df=float64(d); let kf=float64(k)
+  bounded(nf*(kf+5)*df+3*kf*df,
+    nf*(8*df+64)+24*kf*df+64*kf,maxWork,maxBytes)
+  let a=finiteInput(x)
+  let raw=checkedSampleWeights(sampleWeight,n,true)
+  if raw.total==0: return
+  let active=activeBatch(a,raw.values)
+  let count=active.rows.len
+  checkCounter(m.core.updates,m.core.samples,count)
+  var labels:seq[int]; var distances:seq[float64]
+  m.core.assignments(active.x,labels,distances)
+  var counts=m.core.counts
+  var masses=m.mass; var corrections=m.massCorrection
+  var offsets=newSeq[int](k+1); var rows=newSeq[int](count)
+  var cursor=newSeq[int](k)
+  for i,j in labels:
+    inc counts[j]; inc offsets[j+1]
+    accumulate(masses[j],corrections[j],active.w[i])
+  for j in 0..<k:
+    require(validMass(masses[j],corrections[j],counts[j]),"weighted mini-batch mass overflow")
+    offsets[j+1]+=offsets[j]; cursor[j]=offsets[j]
+  for i,j in labels: rows[cursor[j]]=i; inc cursor[j]
+  let next=m.core.miniBatchCenters
+  let sums=emptyOf[float64](next.shape); sums.copyInto(m.sums)
+  let comps=emptyOf[float64](next.shape); comps.copyInto(m.sumCorrection)
+  let xp=active.x.basePtr; let cp=next.basePtr
+  let sp=sums.basePtr; let ep=comps.basePtr
+  let op=cast[ptr UncheckedArray[int]](addr offsets[0])
+  let rp=cast[ptr UncheckedArray[int]](addr rows[0])
+  let wp=cast[ptr UncheckedArray[float64]](unsafeAddr active.w[0])
+  let mp=cast[ptr UncheckedArray[float64]](addr masses[0])
+  let mc=cast[ptr UncheckedArray[float64]](addr corrections[0])
+  # Frozen batch assignments; per-feature cumulative compensated weighted sums
+  # in original row order. No snapshot or worker touches another parameter.
+  parallelForWork(next.numel,float64(count)*df,proc(lo,hi:int) {.gcsafe.} =
+    for t in lo..<hi:
+      let j=t div d; let f=t mod d
+      if op[j]<op[j+1]:
+        var s=sp[t]; var e=ep[t]
+        for ri in op[j]..<op[j+1]:
+          let i=rp[ri]
+          accumulate(s,e,wp[i]*float64(xp[i*d+f]))
+        sp[t]=s; ep[t]=e
+        cp[t]=centerFromMass(s,e,mp[j]+mc[j]))
+  for i in 0..<next.numel:
+    require(finiteNumber(sp[i]) and finiteNumber(ep[i]) and finiteNumber(sp[i]+ep[i]) and
+      finiteNumber(cp[i]),"nonfinite weighted mini-batch update")
+  m.core.centers=next; m.core.counts=counts
+  m.sums=sums; m.sumCorrection=comps
+  m.mass=masses; m.massCorrection=corrections
+  inc m.core.updates; m.core.samples+=count
+
+proc predictMiniBatchKMeans*(m:WeightedMiniBatchKMeans;x:Tensor;maxWork=DefaultOnlineWork;
+  maxBytes=DefaultOnlineBytes):seq[int] =
+  m.core.predictMiniBatchKMeans(x,maxWork,maxBytes)
+proc miniBatchInertia*(m:WeightedMiniBatchKMeans;x,sampleWeight:Tensor;maxWork=DefaultOnlineWork;
+  maxBytes=DefaultOnlineBytes):float64 =
+  let n=dimensions(x,m.miniBatchWidth)
+  let nf=float64(n); let df=float64(m.miniBatchWidth); let kf=float64(m.mass.len)
+  bounded(nf*df*(kf+1)+nf,nf*(4*df+32),maxWork,maxBytes)
+  let raw=checkedSampleWeights(sampleWeight,n,true)
+  var ids:seq[int]; var ds:seq[float64]
+  m.core.queryClusters(x,maxWork,maxBytes,ids,ds)
+  var correction:float64
+  for i,v in ds: accumulate(result,correction,raw.values[i]*v)
+  result+=correction
+
+proc pickWeightedRow(r:Rng;p:openArray[float64]):int =
+  var total=0.0
+  for w in p: total+=w
+  require(total>0,"not enough positive rows for weighted mini-batch initialization")
+  let bits=(uint64(r.nextU32 shr 5) shl 26) or uint64(r.nextU32 shr 6)
+  var u=float64(bits)*(1.0/9007199254740992.0)*total
+  result= -1
+  for i,v in p:
+    if v>0:
+      result=i
+      if u<v: return
+      u-=v
+
+proc fitWeightedMiniBatchKMeans*(x,sampleWeight:Tensor;k:int;batchSize=256;epochs=1;seed=0'u64;
+  maxWork=DefaultOnlineWork;maxBytes=DefaultOnlineBytes):WeightedMiniBatchKMeans =
+  require(x!=nil and x.shape.len==2 and k>0 and k<=x.shape[0] and x.shape[1]>0 and
+    k<=MaxOnlineParameters div x.shape[1] and batchSize>0 and epochs>0,"invalid weighted mini-batch fit")
+  let n=x.shape[0]; let d=x.shape[1]
+  let nf=float64(n); let df=float64(d); let kf=float64(k)
+  bounded(float64(epochs)*(nf*(kf+5)*df+3*kf*df*float64((n-1) div batchSize+1))+nf*kf,
+    nf*16+32*kf*df+64*kf,maxWork,maxBytes)
+  var raw=checkedSampleWeights(sampleWeight,n).values
+  var positive=0
+  for w in raw:
+    if w>0: inc positive
+  require(k<=positive,"k exceeds positive-weight rows")
+  let r=newRng(seed)
+  let initial=empty([k,d])
+  for j in 0..<k:
+    let pick=pickWeightedRow(r,raw)
+    raw[pick]=0
+    for f in 0..<d: initial.basePtr[j*d+f]=x[pick,f]
+  result=newWeightedMiniBatchKMeans(initial)
+  # Release the selection scratch before training; every batch validates its
+  # full contents, including zero-weight rows.
+  raw= @[]
+  for e in 0..<epochs:
+    var start=0
+    while start<n:
+      let stop=start+min(batchSize,n-start)
+      result.partialFitMiniBatchKMeans(x.slice(0,start,stop),
+        sampleWeight.slice(0,start,stop),maxWork,maxBytes)
+      start=stop
+
+proc checkState(m:WeightedOnlineLinear) =
+  m.core.checkState()
+  require(validMass(m.mass,m.massCorrection,m.core.samples),"invalid weighted online mass")
+
+proc checkState(m:WeightedMiniBatchKMeans) =
+  m.core.checkState()
+  let k=m.core.counts.len; let d=m.miniBatchWidth
+  require(m.mass.len==k and m.massCorrection.len==k and m.sums!=nil and m.sumCorrection!=nil and
+    m.sums.shape==m.core.centers.shape and m.sumCorrection.shape==m.core.centers.shape,
+    "invalid weighted mini-batch state shape")
+  for j in 0..<k:
+    require(validMass(m.mass[j],m.massCorrection[j],m.core.counts[j]),"invalid weighted mini-batch mass")
+    let mass=m.mass[j]+m.massCorrection[j]
+    for f in 0..<d:
+      let t=j*d+f
+      let s=m.sums.basePtr[t]; let c=m.sumCorrection.basePtr[t]
+      require(finiteNumber(s) and finiteNumber(c) and finiteNumber(s+c),"invalid weighted mini-batch sum")
+      if mass==0:
+        require(s==0 and c==0,"nonzero empty-cluster sum")
+      else:
+        require(abs(s)<=mass*MaxF32*(1+1e-12) and abs(c)<=mass*MaxF32*(1+1e-12) and
+          abs(s+c)<=mass*MaxF32*(1+1e-12) and
+          m.core.centers.basePtr[t]==centerFromMass(s,c,mass),"inconsistent weighted mini-batch center")
+
+proc encodeClassicPayload*(w:var ClassicWriter;m:WeightedOnlineLinear) =
+  m.checkState()
+  w.encodeClassicPayload(m.core)
+  w.putF64(m.mass); w.putF64(m.massCorrection)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[WeightedOnlineLinear]):WeightedOnlineLinear =
+  result.core=r.decodeClassicPayload(OnlineLinear)
+  result.mass=r.getF64(); result.massCorrection=r.getF64()
+  result.checkState()
+
+proc encodeClassicPayload*(w:var ClassicWriter;m:WeightedMiniBatchKMeans) =
+  m.checkState()
+  w.encodeClassicPayload(m.core)
+  w.putSeq64(m.mass); w.putSeq64(m.massCorrection)
+  w.putTensor(m.sums); w.putTensor(m.sumCorrection)
+proc decodeClassicPayload*(r:var ClassicReader;_:typedesc[WeightedMiniBatchKMeans]):WeightedMiniBatchKMeans =
+  result.core=r.decodeClassicPayload(MiniBatchKMeans)
+  result.mass=r.getSeq64(); result.massCorrection=r.getSeq64()
+  result.sums=r.getTensor(float64); result.sumCorrection=r.getTensor(float64)
   result.checkState()

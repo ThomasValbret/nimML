@@ -609,7 +609,7 @@ proc gradientBoostClassifierEstimator*(nEstimators=50;maxDepth=3;minSamples=2;
 # object retains typed model state in a local encoder; the wire contains
 # only tagged data, and the trusted decoder reconstructs the predictor.
 proc builtin[T](m:T;mode=false):FittedBuiltin =
-  when T is OnlineLinear: result.width=m.onlineWidth
+  when T is OnlineLinear or T is WeightedOnlineLinear: result.width=m.onlineWidth
   elif T is RegularizedRegression: result.width=m.regularizedWidth
   elif T is RegularizedLogistic: result.width=m.regularizedLogisticWidth
   elif T is IncrementalGaussianNB or T is IncrementalMultinomialNB or T is WeightedIncrementalGaussianNB or T is WeightedIncrementalMultinomialNB: result.width=m.incrementalWidth
@@ -661,6 +661,12 @@ proc builtin[T](m:T;mode=false):FittedBuiltin =
   elif T is OnlineLinear:
     result.kind=cmOnlineLinear
     codecCheck(not mode or m.onlineClassOrder.len>=2,"online probabilities require classification")
+    result.predictor=proc(x:Tensor):Tensor =
+      if mode: onlineProbabilities(m,x) else: onlinePredict(m,x)
+  elif T is WeightedOnlineLinear:
+    result.kind=cmWeightedOnlineLinear
+    codecCheck(m.onlineMass>0,"unfitted weighted online pipeline")
+    codecCheck(not mode or m.onlineClassOrder.len>=2,"weighted online probabilities require classification")
     result.predictor=proc(x:Tensor):Tensor =
       if mode: onlineProbabilities(m,x) else: onlinePredict(m,x)
   elif T is RegularizedRegression:
@@ -825,7 +831,7 @@ proc encodeClassicPayload*(w:var ClassicWriter;p:FittedPipeline) =
 
 proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   let kind=r.readTag(); let mode=r.getBool()
-  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic,cmGaussianNB,cmMultinomialNB,cmWeightedIncrementalGaussianNB,cmWeightedIncrementalMultinomialNB,cmWeightedKNN],"invalid pipeline estimator mode")
+  codecCheck(not mode or kind in [cmLogistic,cmKNN,cmOnlineLinear,cmIncrementalGaussianNB,cmIncrementalMultinomialNB,cmRegularizedLogistic,cmGaussianNB,cmMultinomialNB,cmWeightedIncrementalGaussianNB,cmWeightedIncrementalMultinomialNB,cmWeightedKNN,cmWeightedOnlineLinear],"invalid pipeline estimator mode")
   case kind
   of cmLinear: builtin(r.decodeClassicPayload(LinearRegression))
   of cmLogistic: builtin(r.decodeClassicPayload(LogisticRegression),mode)
@@ -840,6 +846,7 @@ proc readBuiltin(r:var ClassicReader):FittedBuiltin =
   of cmBoostRegressor: builtin(r.decodeClassicPayload(GradientBoostRegressor))
   of cmBoostClassifier: builtin(r.decodeClassicPayload(GradientBoostClassifier))
   of cmOnlineLinear: builtin(r.decodeClassicPayload(OnlineLinear),mode)
+  of cmWeightedOnlineLinear: builtin(r.decodeClassicPayload(WeightedOnlineLinear),mode)
   of cmRegularizedRegression: builtin(r.decodeClassicPayload(RegularizedRegression))
   of cmRegularizedLogistic: builtin(r.decodeClassicPayload(RegularizedLogistic),mode)
   of cmIncrementalGaussianNB: builtin(r.decodeClassicPayload(IncrementalGaussianNB),mode)
@@ -1192,3 +1199,28 @@ proc persistentWeightedKNNEstimator*(k:int;classify=true;probabilities=false;
     let m=fitWeightedKNN(x,y,sampleWeight,k,classify)
     checkNBClasses(m.weightedKNNClasses,ids)
     builtin(m,probabilities)
+
+proc weightedOnlineRegressorEstimator*(batchSize=64;epochs=10;learningRate=0.01;
+  l2=0.0;decay=0.0):WeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let model=fitWeightedOnlineRegressor(x,y,sampleWeight,batchSize,epochs,learningRate,l2,decay)
+    result=proc(q:Tensor):Tensor=onlinePredict(model,q)
+
+proc persistentWeightedOnlineRegressorEstimator*(batchSize=64;epochs=10;learningRate=0.01;
+  l2=0.0;decay=0.0):PersistentWeightedEstimatorFactory =
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitWeightedOnlineRegressor(x,y,sampleWeight,batchSize,epochs,learningRate,l2,decay))
+
+proc weightedOnlineClassifierEstimator*(classes:openArray[int];batchSize=64;epochs=10;
+  learningRate=0.1;l2=0.0;decay=0.0;probabilities=false):WeightedEstimatorFactory =
+  let ids= @classes
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
+    let model=fitWeightedOnlineClassifier(x,y,sampleWeight,ids,batchSize,epochs,learningRate,l2,decay)
+    result=proc(q:Tensor):Tensor =
+      if probabilities: onlineProbabilities(model,q) else: onlinePredict(model,q)
+
+proc persistentWeightedOnlineClassifierEstimator*(classes:openArray[int];batchSize=64;epochs=10;
+  learningRate=0.1;l2=0.0;decay=0.0;probabilities=false):PersistentWeightedEstimatorFactory =
+  let ids= @classes
+  result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
+    builtin(fitWeightedOnlineClassifier(x,y,sampleWeight,ids,batchSize,epochs,learningRate,l2,decay),probabilities)

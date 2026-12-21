@@ -99,6 +99,7 @@ Failed updates leave the model unchanged. Classic tags 29 and 30 persist
 all state needed for exact continuation with the same future batches;
 older readers reject unknown tags. No RNG state is needed for partial fit.
 
-Current scope: dense Float32 inputs, FP64 accumulators, unweighted
-observations. Sparse inputs, sample weighting, adaptive optimizers,
-forgetting/drift detection and online preprocessing are not included.
+The original APIs cover dense Float32 inputs and unweighted observations.
+Dedicated additive weighted models are described in [weighted online learning](WEIGHTED_ONLINE_LEARNING.md).
+Sparse inputs, adaptive optimizers, forgetting/drift detection and online
+preprocessing are not included.

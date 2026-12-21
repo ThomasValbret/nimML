@@ -876,13 +876,75 @@ proc weightedNeighborsCase(c:JsonNode) =
       check(model.predictWeightedKMeans(x)==ints(c["pred"]),"weighted KMeans assignments")
   else: check(false,"unknown weighted neighbors kind")
 
+proc weightedOnlineCase(c:JsonNode) =
+  let x=tensor(c["x"]); let w=tensor(c["w"]); let q=tensor(c["q"])
+  let batch=c["batch"].getInt; let epochs=c["epochs"].getInt
+  let d=x.shape[1]; let n=x.shape[0]
+  var step=0
+  if c["kind"].getStr=="linear":
+    let y=tensor(c["y"]); let ids=ints(c["classes"])
+    let rate=c["rate"].getFloat; let l2=c["l2"].getFloat; let decay=c["decay"].getFloat
+    var m=if ids.len==0: newWeightedOnlineRegressor(d,rate,l2,decay)
+          else: newWeightedOnlineClassifier(d,ids,rate,l2,decay)
+    for e in 0..<epochs:
+      for start in countup(0,n-1,batch):
+        let stop=min(start+batch,n)
+        let xx=x.slice(0,start,stop); let yy=y.slice(0,start,stop); let ww=w.slice(0,start,stop)
+        let prior=encodeClassicModel(m)
+        var resumed=decodeClassicModel(prior,WeightedOnlineLinear)
+        m.partialFitOnline(xx,yy,ww); resumed.partialFitOnline(xx,yy,ww)
+        check(encodeClassicModel(m)==encodeClassicModel(resumed),"weighted online exact resume")
+        let refStep=c["snapshots"][step]; inc step
+        let actual=m.onlineWeights
+        check(m.onlineUpdates==refStep["updates"].getInt and m.onlineSampleCount==refStep["count"].getInt,"weighted online counters")
+        near(m.onlineMass,refStep["mass"].getFloat,0,1e-14)
+        for i in 0..<actual.shape[0]:
+          for j in 0..<actual.shape[1]:
+            near(actual[i,j],refStep["weights"][i][j].getFloat,1e-11,1e-11)
+        m=resumed
+    compare(m.onlinePredict(q),c["pred"])
+    if ids.len>0: compare(m.onlineProbabilities(q),c["prob"])
+    let fitted=if ids.len==0: fitWeightedOnlineRegressor(x,y,w,batch,epochs,rate,l2,decay)
+               else: fitWeightedOnlineClassifier(x,y,w,ids,batch,epochs,rate,l2,decay)
+    check(encodeClassicModel(fitted)==encodeClassicModel(m),"weighted online fit and partial fit agree")
+    let spec=if ids.len==0:
+      persistentWeightedPipeline([],persistentWeightedOnlineRegressorEstimator(batch,epochs,rate,l2,decay))
+      else:
+        persistentWeightedPipeline([],persistentWeightedOnlineClassifierEstimator(ids,batch,epochs,rate,l2,decay,probabilities=true))
+    let pipeline=decodeClassicModel(encodeClassicModel(fitWeightedPipeline(spec,x,y,w)),FittedPipeline)
+    compare(pipeline.predict(q),if ids.len==0: c["pred"] else: c["prob"])
+  elif c["kind"].getStr=="cluster":
+    let init=tensor(c["initial"])
+    var m=newWeightedMiniBatchKMeans(init)
+    for e in 0..<epochs:
+      for start in countup(0,n-1,batch):
+        let stop=min(start+batch,n)
+        let xx=x.slice(0,start,stop); let ww=w.slice(0,start,stop)
+        var resumed=decodeClassicModel(encodeClassicModel(m),WeightedMiniBatchKMeans)
+        m.partialFitMiniBatchKMeans(xx,ww); resumed.partialFitMiniBatchKMeans(xx,ww)
+        check(encodeClassicModel(m)==encodeClassicModel(resumed),"weighted mini-batch exact resume")
+        let refStep=c["snapshots"][step]; inc step
+        let actual=m.miniBatchCenters
+        check(m.miniBatchCounts==ints(refStep["counts"]),"weighted mini-batch counts")
+        check(m.miniBatchUpdates==refStep["updates"].getInt and m.miniBatchSampleCount==refStep["count"].getInt,
+          "weighted mini-batch counters")
+        for i in 0..<actual.shape[0]:
+          near(m.miniBatchMasses[i],refStep["masses"][i].getFloat,0,1e-14)
+          for j in 0..<actual.shape[1]:
+            near(actual[i,j],refStep["centers"][i][j].getFloat,1e-8,1e-14)
+        m=resumed
+    check(m.predictMiniBatchKMeans(q)==ints(c["pred"]),"weighted mini-batch predictions")
+    near(m.miniBatchInertia(q,tensor(c["qw"])),c["inertia"].getFloat,1e-8,1e-12)
+  else: check(false,"unknown weighted online kind")
+  check(step==c["snapshots"].len,"weighted online expected batch count")
+
 let category=if paramCount()==0: "all" else: paramStr(1)
-check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental","weighted_neighbors"],"unknown campaign category")
+check(category in ["all","evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental","weighted_neighbors","weighted_online_learning"],"unknown campaign category")
 for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
   let (threads,backend)=ctxSpec
   let ctx=newExecutionContext(threads=threads,backend=backend,deterministic=true)
   withContext(ctx):
-    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental","weighted_neighbors"]:
+    for name in ["evaluation","numerics","estimators","neural","clustering","anomaly_selection","projections","multivariate_selection","scalable_projections","online_learning","regularized_regression","incremental_statistics","regularized_logistic","weighted_linear","weighted_evaluation","sparse_workflows","weighted_ensembles","weighted_nb_svm","weighted_incremental","weighted_neighbors","weighted_online_learning"]:
       if category!="all" and category!=name: continue
       let fixture=parseFile(fixtureDir/name & ".json")
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
@@ -909,6 +971,7 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "weighted_nb_svm": weightedNBSVMCase(c)
         of "weighted_incremental": weightedIncrementalCase(c)
         of "weighted_neighbors": weightedNeighborsCase(c)
+        of "weighted_online_learning": weightedOnlineCase(c)
         else: discard
         echo "PASS ",location
   shutdown(ctx)
