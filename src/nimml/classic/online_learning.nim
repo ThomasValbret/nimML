@@ -155,6 +155,32 @@ proc queryScores(m:OnlineLinear;x:Tensor;maxWork,maxBytes:int):TensorOf[float64]
   bounded(nf*(df*cf+4*cf+df),nf*(4*df+12*cf+4),maxWork,maxBytes)
   result=m.logits(finiteInput(x))
 
+proc weightedScoreAdd(score, feature, weight:float64):float64 {.noinline.} =
+  # Both layouts must round the same expression using the same compiled kernel.
+  score + feature * weight
+
+proc weightedDenseLogits(m:OnlineLinear;x:Tensor):TensorOf[float64] =
+  let n=x.shape[0]; let d=m.onlineWidth; let c=m.weights.shape[1]
+  result=emptyOf[float64]([n,c])
+  let p=x.basePtr; let w=m.weights.basePtr; let q=result.basePtr
+  parallelForWork(n,float64(n)*float64(d)*float64(c),proc(lo,hi:int) {.gcsafe.} =
+    for i in lo..<hi:
+      for j in 0..<c:
+        var score=w[d*c+j]
+        for f in 0..<d:
+          let feature=float64(p[i*d+f])
+          if feature!=0:
+            score=weightedScoreAdd(score,feature,w[f*c+j])
+        q[i*c+j]=score)
+  for i in 0..<result.numel:
+    require(finiteNumber(q[i]),"nonfinite weighted online score")
+
+proc weightedQueryScores(m:OnlineLinear;x:Tensor;maxWork,maxBytes:int):TensorOf[float64] =
+  let d=m.onlineWidth; let n=dimensions(x,d,true); let c=m.weights.shape[1]
+  let nf=float64(n); let df=float64(d); let cf=float64(c)
+  bounded(nf*(df*cf+4*cf+df),nf*(4*df+12*cf+4),maxWork,maxBytes)
+  m.weightedDenseLogits(finiteInput(x))
+
 proc sparseLogits(m:OnlineLinear;x:CsrMatrix;rows:openArray[int];start,n:int):TensorOf[float64] =
   # Empty indices denote a full query. Training passes only positive rows.
   let d=m.onlineWidth; let c=m.weights.shape[1]
@@ -165,7 +191,7 @@ proc sparseLogits(m:OnlineLinear;x:CsrMatrix;rows:openArray[int];start,n:int):Te
     for j in 0..<c: q[i*c+j]=w[d*c+j]
     for t in x.rowStart(row)..<x.rowEnd(row):
       let k=x.columnAt(t)*c; let v=float64(x.valueAt(t))
-      for j in 0..<c: q[i*c+j]+=v*w[k+j]
+      for j in 0..<c: q[i*c+j]=weightedScoreAdd(q[i*c+j],v,w[k+j])
   for i in 0..<result.numel:
     require(finiteNumber(q[i]),"nonfinite sparse online score")
 
@@ -452,10 +478,11 @@ proc onlineWeights*(m:WeightedOnlineLinear):TensorOf[float64] = m.core.onlineWei
 
 proc onlinePredict*(m:WeightedOnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
                     maxBytes=DefaultOnlineBytes):Tensor =
-  m.core.onlinePredict(x,maxWork,maxBytes)
+  m.core.predictions(weightedQueryScores(m.core,x,maxWork,maxBytes))
 proc onlineProbabilities*(m:WeightedOnlineLinear;x:Tensor;maxWork=DefaultOnlineWork;
                           maxBytes=DefaultOnlineBytes):Tensor =
-  m.core.onlineProbabilities(x,maxWork,maxBytes)
+  require(m.core.classes.len>=2,"online probabilities require a classifier")
+  m.core.probabilities(weightedQueryScores(m.core,x,maxWork,maxBytes))
 
 proc onlinePredict*(m:WeightedOnlineLinear;x:CsrMatrix;maxWork=DefaultOnlineWork;
                     maxBytes=DefaultOnlineBytes):Tensor =
@@ -469,10 +496,16 @@ proc onlineProbabilities*(m:WeightedOnlineLinear;x:CsrMatrix;maxWork=DefaultOnli
 proc sparseUpdateWork(n,nnz,d,c,batches:float64):float64 =
   2*nnz*c+n*(6*c+8)+4*batches*(d+1)*c
 
-proc updatedParameter(weight,step,gradient:float64):float64 {.inline.} =
+proc weightedGradientAdd(s,c:var float64;feature,residual:float64) {.noinline.} =
+  # Skip implicit zeros identically and share compensated product arithmetic.
+  if feature!=0: accumulate(s,c,feature*residual)
+
+proc updatedParameter(weight,step,sum,correction,penalty:float64):float64 {.noinline.} =
   # Keep the error on the caller thread: the shared finite check rejects
   # overflow before publishing any parameters, even with Nim float checks.
   const maxFinite=1.7976931348623157e308
+  var gradient=sum+correction
+  if penalty!=0: gradient+=penalty*weight
   if step>1 and abs(gradient)>maxFinite/step: return Inf
   weight-step*gradient
 
@@ -513,7 +546,7 @@ proc weightedStep[X:Tensor|CsrMatrix](m:var WeightedOnlineLinear;x:X;y,sampleWei
   when X is CsrMatrix:
     let residual=m.core.sparseLogits(x,active.rows,start,count)
   else:
-    let residual=m.core.logits(active.x)
+    let residual=m.core.weightedDenseLogits(active.x)
   let r=residual.basePtr
   if c>1:
     softmaxInPlace(residual)
@@ -537,12 +570,10 @@ proc weightedStep[X:Tensor|CsrMatrix](m:var WeightedOnlineLinear;x:X;y,sampleWei
       let row=start+index
       for t in x.rowStart(row)..<x.rowEnd(row):
         let k=x.columnAt(t)*c; let v=float64(x.valueAt(t))
-        for j in 0..<c: accumulate(q[k+j],comp[k+j],v*r[i*c+j])
-      for j in 0..<c: accumulate(q[d*c+j],comp[d*c+j],r[i*c+j])
+        for j in 0..<c: weightedGradientAdd(q[k+j],comp[k+j],v,r[i*c+j])
+      for j in 0..<c: weightedGradientAdd(q[d*c+j],comp[d*c+j],1.0,r[i*c+j])
     for k in 0..<next.numel:
-      var g=q[k]+comp[k]
-      if k<d*c: g+=penalty*w[k]
-      q[k]=updatedParameter(w[k],step,g)
+      q[k]=updatedParameter(w[k],step,q[k],comp[k],if k<d*c: penalty else: 0.0)
   else:
     let p=active.x.basePtr
     parallelForWork(next.numel,float64(count)*df*cf,proc(lo,hi:int) {.gcsafe.} =
@@ -551,10 +582,8 @@ proc weightedStep[X:Tensor|CsrMatrix](m:var WeightedOnlineLinear;x:X;y,sampleWei
         var g,correction:float64
         for i in 0..<count:
           let v=if f==d: 1.0 else: float64(p[i*d+f])
-          accumulate(g,correction,v*r[i*c+j])
-        g+=correction
-        if f!=d: g+=penalty*w[k]
-        q[k]=updatedParameter(w[k],step,g))
+          weightedGradientAdd(g,correction,v,r[i*c+j])
+        q[k]=updatedParameter(w[k],step,g,correction,if f!=d: penalty else: 0.0))
   for k in 0..<next.numel: require(finiteNumber(q[k]),"nonfinite weighted online update")
   m.core.weights=next
   inc m.core.updates
