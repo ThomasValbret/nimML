@@ -149,6 +149,11 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
   if layerHasTrackedParams(l) and not l.autogradBound:
     raise newException(ValueError,
       "layer '" & l.name & "': call bindAutograd before tracking parameters")
+  if l.autogradBound and hasCanonicalParameters(l):
+    for p in l.parameters:
+      if p!=nil and p.value!=nil:
+        p.value.requiresGrad=p.trainable
+        if p.trainable: syncValueGradAlias(p)
   let wantGraph = isGradEnabled() and (isTracked(x) or l.autogradBound)
   if not wantGraph:
     return forward(l, x)
@@ -188,6 +193,8 @@ proc applyLayer*(l: Layer, x: Tensor): Tensor =
           if xx.requiresGrad: addGrad(xx, dx)
           for i, p in ll.params:
             if i >= contrib.len or contrib[i] == nil: continue
+            if i<ll.parameters.len and ll.parameters[i]!=nil and not ll.parameters[i].trainable:
+              continue
             var wrotePrev = false
             if p != nil and p.requiresGrad:
               addGrad(p, contrib[i])

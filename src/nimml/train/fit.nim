@@ -83,20 +83,34 @@ proc predict*(model: Model, x: Tensor): Tensor =
   finally:
     if prev: train(model)
 
-proc stepGrads(model: Model): seq[Tensor] =
-  ## Gradients passés à `step` : miroirs préparés si `prepareOptimizations`.
-  let s = getSetup(model)
-  if s != nil and s.prepareOptimizations and s.scratch.len == model.params.len:
-    return s.scratch
-  model.grads
-
 proc accumStepsOf(model: Model): int =
   let s = getSetup(model)
   if s != nil and s.accumSteps > 1: s.accumSteps else: 1
 
-proc bumpAfterTrainStep(model: Model) =
-  for l in model.layers:
-    afterTrainStep(l)
+proc stepModelParameters*(model: Model;opt:Optimizer;clipMax=0.0'f32;scale=1.0'f32) =
+  ## Optimize each physical owner once, preserving historical moment indices.
+  let slots=model.trainingSlots
+  bindTrainingLayout(opt,slots.physical,slots.ownerIndices)
+  var active=false
+  for i,w in slots.values:
+    if w==nil or w.numel==0: continue
+    active=true
+    let param=slots.canonical[i]
+    if param!=nil and param.version==high(uint64):
+      raise newException(ValueError,"parameter version overflow")
+  if active:
+    validateStep(opt,slots.values,slots.grads)
+    if scale>0.0'f32 and scale!=1.0'f32: scaleGrads(slots.grads,scale)
+    fusedStep(opt,slots.values,slots.grads,clipMax,zeroAfter=true)
+    for i,w in slots.values:
+      if w!=nil and w.numel>0: bumpVersion(slots.canonical[i])
+    var seen:seq[Layer]
+    for l in model.layers:
+      if l notin seen:
+        seen.add(l)
+        afterTrainStep(l)
+  # Also clear frozen and legacy non-owner gradients without changing moments.
+  zeroModelGrads(model)
 
 proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
                 mode: DiffMode, clipMax: Scalar,
@@ -109,6 +123,8 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
   if loss.kind == lMaskedToken and mode == dmAutograd:
     raise newException(ValueError,
       "trainStep: lossMaskedToken exige dmManual (pas de graphe softmax jetons)")
+  let initialSlots=model.trainingSlots
+  bindTrainingLayout(opt,initialSlots.physical,initialSlots.ownerIndices)
   let accumN = accumStepsOf(model)
   if accumIndex == 0:
     zeroModelGrads(model)
@@ -121,15 +137,11 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
     result = computeValue(loss, pred, yb)
     let lg = computeGrad(loss, pred, yb)
     discard backward(model, lg)
-    let gs = stepGrads(model)
     if doStep:
       var sc = accumScale
       if sc == 0.0'f32 and accumN > 1:
         sc = 1.0'f32 / Scalar(accumIndex + 1)
-      if sc > 0.0'f32 and sc != 1.0'f32:
-        scaleGrads(gs, sc)
-      fusedStep(opt, model.params, gs, clipMax, zeroAfter = true)
-      bumpAfterTrainStep(model)
+      stepModelParameters(model,opt,clipMax,sc)
   of dmAutograd:
     if not model.hasAutogradBound:
       bindAutograd(model)
@@ -137,15 +149,11 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
     let lossT = computeLossTensor(loss, pred, yb)
     result = lossT.basePtr[0]
     backward(lossT)
-    let gs = stepGrads(model)
     if doStep:
       var sc = accumScale
       if sc == 0.0'f32 and accumN > 1:
         sc = 1.0'f32 / Scalar(accumIndex + 1)
-      if sc > 0.0'f32 and sc != 1.0'f32:
-        scaleGrads(gs, sc)
-      fusedStep(opt, model.params, gs, clipMax, zeroAfter = true)
-      bumpAfterTrainStep(model)
+      stepModelParameters(model,opt,clipMax,sc)
 
 proc ensureCallbacks(cbs: var seq[Callback], valDl: DataLoader,
                      earlyStopPatience: int, earlyStopMinDelta: float32,
