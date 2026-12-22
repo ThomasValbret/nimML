@@ -5,6 +5,27 @@ cd "$(dirname "$0")/.."
 out="${1:-build/classic-audit}"
 reps="${NIMML_CLASSIC_BENCH_REPS:-5}"
 mkdir -p "$out" build
+source tools/omnitest_proof.sh
+nimml_proof_init
+# Never publish stale metrics from a prior invocation.
+rm -f -- "$out/samples.csv" "$out/rss.csv" "$out/sample.tmp"
+publish_benchmark_proof() {
+  local status=$?
+  trap - EXIT
+  if [[ "$NIMML_PROOF_LEVEL" -ge 2 ]]; then
+    nimml_proof_status classic_benchmark "$status" || echo "proof status write failed" >&2
+    if [[ -s "$out/samples.csv" ]]; then
+      awk -f tools/classic_audit_summary.awk "$out/samples.csv" > "$OMNITEST_PROOF_DIR/2/benchmark-medians.csv" || echo "benchmark proof summary failed" >&2
+      nimml_proof_copy 3 "$out/samples.csv" samples.csv || echo "sample proof copy failed" >&2
+    fi
+    if [[ -s "$out/rss.csv" ]]; then
+      nimml_proof_copy 2 "$out/rss.csv" rss.csv || echo "RSS proof copy failed" >&2
+    fi
+    nimml_proof_provenance || echo "proof provenance failed" >&2
+  fi
+  exit "$status"
+}
+trap publish_benchmark_proof EXIT
 {
   git rev-parse HEAD
   "${NIM:-nim}" --version

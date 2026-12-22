@@ -105,3 +105,15 @@ The next development focus is lot 37: canonical neural Parameter identity,
 gradient accumulation and optimizer ownership. This document and the
 candidate changes need six CI jobs, direct regressions and full independent
 oracles before merge. Benchmark numbers remain unmeasured until execution.
+
+## Omnitest proof producer (lot 37)
+
+The local operator has selected depth 3 for NimML. The benchmark now deposits
+level-2 per-configuration medians, sample counts, status and RSS data (a
+header-only RSS file means GNU time did not provide measurements). Level 3
+adds raw benchmark samples and public compiler/CPU/revision provenance.
+The script preserves the actual test exit code and attempts to deposit
+explicitly generated partial results even on failure. No retroactive change
+to sealed results. Check `evidence/manifest.json` on every new run and verify
+its source revision before comparing metrics. Use the raw sample hashes as
+strings, never floating-point numbers.
