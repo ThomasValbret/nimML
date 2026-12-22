@@ -169,7 +169,7 @@ proc fitSparsePipeline*(spec:SparsePipelineSpec;x:CsrMatrix;y:Tensor;sampleWeigh
       require(e.classOrder.len==0 or m.incrementalClasses==e.classOrder,"sparse incremental NB class order mismatch")
       result=FittedSparsePipeline(kind:sekIncrementalMultinomialNB,incremental:m)
     else:
-      let m=fitWeightedIncrementalMultinomialNB(a,target,weights,e.alpha)
+      let m=fitWeightedIncrementalMultinomialNB(a,target,weights,e.alpha,classes=e.classOrder)
       require(e.classOrder.len==0 or m.incrementalClasses==e.classOrder,"weighted sparse incremental NB class order mismatch")
       result=FittedSparsePipeline(kind:sekWeightedIncrementalMultinomialNB,weightedIncremental:m)
   of sekWeightedIncrementalMultinomialNB: raise newException(ValueError,"invalid fitted-only sparse kind")
@@ -186,6 +186,13 @@ proc fitSparsePipeline*(spec:SparsePipelineSpec;x:CsrMatrix;y:Tensor;sampleWeigh
     result=FittedSparsePipeline(kind:sekCustom,predictor:p)
   result.steps=move(steps)
   result.inputWidth=x.cols; result.transformedWidth=a.cols; result.probabilities=e.probabilities
+
+proc pipelineInputWidth*(p:FittedSparsePipeline):int =
+  require(p!=nil and p.inputWidth>0,"unfitted sparse pipeline")
+  p.inputWidth
+proc pipelineFeatureWidth*(p:FittedSparsePipeline):int =
+  discard p.pipelineInputWidth
+  p.transformedWidth
 
 proc transformSparseFeatures*(p:FittedSparsePipeline;x:CsrMatrix):CsrMatrix =
   require(p!=nil and x!=nil and p.inputWidth>0 and x.cols==p.inputWidth,"sparse pipeline input width mismatch")

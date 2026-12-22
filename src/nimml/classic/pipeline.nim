@@ -283,6 +283,13 @@ proc fitWeightedPipeline*(spec:PipelineSpec;x,y,sampleWeight:Tensor;rng:Rng=nil)
   fitOwnedWeightedPipeline(spec,owned(x),owned(y).reshape([x.shape[0],1]),
     owned(sampleWeight).reshape([x.shape[0],1]),rng)
 
+proc pipelineInputWidth*(p:FittedPipeline):int =
+  if p==nil or p.predictor==nil: raise newException(ValueError,"unfitted pipeline")
+  p.inputWidth
+proc pipelineFeatureWidth*(p:FittedPipeline):int =
+  discard p.pipelineInputWidth
+  p.transformedWidth
+
 proc transformFeatures*(p:FittedPipeline;x:Tensor):Tensor =
   if p==nil or p.predictor==nil or x==nil or x.shape.len!=2 or x.shape[1]!=p.inputWidth:
     raise newException(ValueError,"pipeline: incompatible features or unfitted model")
@@ -295,8 +302,9 @@ proc predict*(p:FittedPipeline;x:Tensor):Tensor =
   if features.shape[1]!=p.transformedWidth:
     raise newException(ValueError,"pipeline: inconsistent transformed width")
   result=p.predictor(features)
-  if result==nil or result.shape.len notin [1,2] or result.shape[0]!=x.shape[0]:
-    raise newException(ValueError,"pipeline predictor returned incompatible rows")
+  if result==nil or result.shape.len notin [1,2] or result.shape[0]!=x.shape[0] or
+      (result.shape.len==2 and result.shape[1]<=0):
+    raise newException(ValueError,"pipeline predictor returned incompatible shape")
 
 proc linearEstimator*(ridge=0'f32;solver=lrAuto;rcond=1e-10):EstimatorFactory =
   result=proc(x,y:Tensor;rng:Rng):PredictFn =
@@ -1143,7 +1151,7 @@ proc weightedIncrementalGaussianNBEstimator*(batchSize=256;smoothing=1e-9;probab
   let ids=classOrder
   checkNBOrder(ids,probabilities)
   result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
-    let m=fitWeightedIncrementalGaussianNB(x,y,sampleWeight,batchSize,smoothing)
+    let m=fitWeightedIncrementalGaussianNB(x,y,sampleWeight,batchSize,smoothing,classes=ids)
     checkNBClasses(m.incrementalClasses,ids)
     result=proc(q:Tensor):Tensor =
       if probabilities: predictIncrementalGaussianProba(m,q) else: predictIncrementalGaussianNB(m,q)
@@ -1153,7 +1161,7 @@ proc persistentWeightedIncrementalGaussianNBEstimator*(batchSize=256;smoothing=1
   let ids=classOrder
   checkNBOrder(ids,probabilities)
   result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
-    let m=fitWeightedIncrementalGaussianNB(x,y,sampleWeight,batchSize,smoothing)
+    let m=fitWeightedIncrementalGaussianNB(x,y,sampleWeight,batchSize,smoothing,classes=ids)
     checkNBClasses(m.incrementalClasses,ids)
     builtin(m,probabilities)
 
@@ -1162,7 +1170,7 @@ proc weightedIncrementalMultinomialNBEstimator*(batchSize=256;alpha=1.0;probabil
   let ids=classOrder
   checkNBOrder(ids,probabilities)
   result=proc(x,y,sampleWeight:Tensor;rng:Rng):PredictFn =
-    let m=fitWeightedIncrementalMultinomialNB(x,y,sampleWeight,batchSize,alpha)
+    let m=fitWeightedIncrementalMultinomialNB(x,y,sampleWeight,batchSize,alpha,classes=ids)
     checkNBClasses(m.incrementalClasses,ids)
     result=proc(q:Tensor):Tensor =
       if probabilities: predictIncrementalMultinomialProba(m,q) else: predictIncrementalMultinomialNB(m,q)
@@ -1172,7 +1180,7 @@ proc persistentWeightedIncrementalMultinomialNBEstimator*(batchSize=256;alpha=1.
   let ids=classOrder
   checkNBOrder(ids,probabilities)
   result=proc(x,y,sampleWeight:Tensor;rng:Rng):FittedBuiltin =
-    let m=fitWeightedIncrementalMultinomialNB(x,y,sampleWeight,batchSize,alpha)
+    let m=fitWeightedIncrementalMultinomialNB(x,y,sampleWeight,batchSize,alpha,classes=ids)
     checkNBClasses(m.incrementalClasses,ids)
     builtin(m,probabilities)
 

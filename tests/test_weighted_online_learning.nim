@@ -305,4 +305,40 @@ block sparseClusterWide:
   near(model.miniBatchInertia(wide,weights,maxWork=3000000,maxBytes=10000),9.75,0)
   doAssert model.predictMiniBatchKMeans(wide,maxWork=3000000,maxBytes=5000).len==256
 
+block parallelSparseClusters:
+  let x=zeros([1024,64])
+  let weights=empty([1024])
+  let centers=zeros([4,64])
+  for j in 0..<4: centers[j,j]=Scalar(j+1)
+  for i in 0..<1024:
+    weights[i]=Scalar(i mod 5)
+    if i mod 7!=0:
+      x[i,i mod 64]=Scalar(i mod 13+1)
+      x[i,(i+17) mod 64]=Scalar(i mod 3-1)
+  let sparse=toCSR(x)
+  var baseline:string
+  var baselinePred:seq[int]
+  var baselineInertia:float64
+  for threads in [1,2,4]:
+    let ctx=newExecutionContext(threads=threads,backend=backendScalar,deterministic=true)
+    withContext(ctx):
+      var denseModel=newWeightedMiniBatchKMeans(centers)
+      var sparseModel=newWeightedMiniBatchKMeans(centers)
+      for batch in 0..<3:
+        denseModel.partialFitMiniBatchKMeans(x,weights)
+        sparseModel.partialFitMiniBatchKMeans(sparse,weights)
+        doAssert encodeClassicModel(denseModel)==encodeClassicModel(sparseModel)
+      let pred=sparseModel.predictMiniBatchKMeans(sparse)
+      let inertia=sparseModel.miniBatchInertia(sparse,weights)
+      doAssert pred==denseModel.predictMiniBatchKMeans(x)
+      near(inertia,denseModel.miniBatchInertia(x,weights),0)
+      if threads==1:
+        baseline=encodeClassicModel(sparseModel)
+        baselinePred=pred; baselineInertia=inertia
+      else:
+        doAssert encodeClassicModel(sparseModel)==baseline
+        doAssert pred==baselinePred
+        near(inertia,baselineInertia,0)
+    shutdown(ctx)
+
 echo "weighted online learning PASS"

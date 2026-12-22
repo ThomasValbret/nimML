@@ -160,4 +160,20 @@ block invalidPayload:
   writer2.putInt(3); writer2.putU32(999'u32); writer2.putU32(0)
   rejects: discard decodeClassicModel(finishClassicWrite(move(writer2)),IncrementalPipeline)
 
+block identityContract:
+  let p=newIncrementalPipeline(newWeightedOnlineRegressor(2))
+  doAssert p.pipelineInputWidth==2 and p.pipelineFeatureWidth==2
+  let a=data([2,2],[1'f32,2,3,4]).transpose
+  same(p.transformIncrementalFeatures(a),a)
+  rejects: discard p.transformIncrementalFeatures(data([1,2],[NaN.float32,0]))
+  rejects: discard p.transformIncrementalFeatures(a,maxBytes=1)
+  rejects: discard p.transformIncrementalFeatures(a,maxWork=1)
+  rejects: discard p.transformIncrementalFeatures(toCSR(a),maxWork= -1)
+  var writer=beginClassicWrite(cmIncrementalPipeline,classicLimits())
+  writer.putInt(2); writer.putU32(uint32(ord(ipMaxAbs))); writer.putU32(uint32(ord(ieOnlineLinear)))
+  writer.putBool(true); writer.putBool(true)
+  writer.putSeq64(@[1.0,1e-100])
+  writer.encodeClassicPayload(newWeightedOnlineRegressor(2))
+  rejects: discard decodeClassicModel(finishClassicWrite(move(writer)),IncrementalPipeline)
+
 echo "incremental pipeline PASS"

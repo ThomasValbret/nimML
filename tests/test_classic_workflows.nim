@@ -244,3 +244,37 @@ for i in 0..<rankN:
         elif rankScores.basePtr[i]==rankScores.basePtr[j]: wins+=0.5
 near(rocAuc(rankScores,rankTruth),wins/float64(pairs),1e-14)
 echo "ordered multi-RHS products and pairwise rank oracle OK"
+
+# Lot 36: dense and CSR custom predictors share a nonempty output-width contract.
+block pipelineOutputContract:
+  let badDense:EstimatorFactory=proc(x,y:Tensor;rng:Rng):PredictFn =
+    result=proc(z:Tensor):Tensor=zeros([z.shape[0],0])
+  let badSparse:SparseEstimatorFactory=proc(x:CsrMatrix;y,w:Tensor;rng:Rng):SparsePredictFn =
+    result=proc(z:CsrMatrix):Tensor=zeros([z.rows,0])
+  let dm=fitPipeline(pipeline([],badDense),features,targets)
+  let sm=fitSparsePipeline(sparsePipeline([],sparseCustomEstimator(badSparse)),toCSR(features),targets)
+  rejects: discard dm.predict(features)
+  rejects: discard sm.predict(toCSR(features))
+  doAssert fitted.pipelineInputWidth==2 and fitted.pipelineFeatureWidth==1
+  doAssert sm.pipelineInputWidth==2 and sm.pipelineFeatureWidth==2
+
+# The declared vocabulary must survive a weighted training fold missing a class.
+block fixedWeightedVocabulary:
+  let x=data([4,2],[1'f32,0,2,0,0,1,0,2])
+  let y=data([4],[-3'f32,-3,7,7])
+  let w=ones([4])
+  let ids= @[-3,7,42]
+  let denseNB=weightedPipeline([],weightedIncrementalMultinomialNBEstimator(probabilities=true,classOrder=ids))
+  let denseG=weightedPipeline([],weightedIncrementalGaussianNBEstimator(probabilities=true,classOrder=ids))
+  let persistNB=persistentWeightedPipeline([],persistentWeightedIncrementalMultinomialNBEstimator(probabilities=true,classOrder=ids))
+  let persistG=persistentWeightedPipeline([],persistentWeightedIncrementalGaussianNBEstimator(probabilities=true,classOrder=ids))
+  let sparseNB=sparsePipeline([],sparseIncrementalMultinomialNBEstimator(probabilities=true,classOrder=ids))
+  let a=fitWeightedPipeline(denseNB,x,y,w).predict(x)
+  let b=fitWeightedPipeline(denseG,x,y,w).predict(x)
+  let c=decodeClassicModel(encodeClassicModel(fitWeightedPipeline(persistNB,x,y,w)),FittedPipeline).predict(x)
+  let d=decodeClassicModel(encodeClassicModel(fitWeightedPipeline(persistG,x,y,w)),FittedPipeline).predict(x)
+  let e=decodeClassicModel(encodeClassicModel(fitSparsePipeline(sparseNB,toCSR(x),y,w)),FittedSparsePipeline).predict(toCSR(x))
+  close(a,c,0); close(b,d,0); close(a,e,0)
+  for probs in [a,b,c,d,e]:
+    doAssert probs.shape== @[4,3]
+    for i in 0..<4: near(probs[i,2],0,0)
