@@ -30,6 +30,11 @@ proc budget(work,bytes:float64;maxWork,maxBytes:int) =
     bytes<=float64(maxBytes),"incremental pipeline stage budget exceeded")
 
 proc pipelineWidth*(p:IncrementalPipeline):int = p.width
+proc pipelineInputWidth*(p:IncrementalPipeline):int =
+  require(p.width>0,"uninitialized incremental pipeline")
+  p.width
+proc pipelineFeatureWidth*(p:IncrementalPipeline):int =
+  p.pipelineInputWidth
 proc pipelinePreprocessing*(p:IncrementalPipeline):IncrementalPreprocessing = p.preprocessing
 proc pipelineEstimatorKind*(p:IncrementalPipeline):IncrementalEstimatorKind = p.kind
 proc pipelineFrozen*(p:IncrementalPipeline):bool = p.frozen
@@ -145,7 +150,13 @@ proc transformIncrementalFeatures*(p:IncrementalPipeline;x:Tensor;
   require(p.frozen,"freeze pipeline preprocessing before use")
   let n=p.denseRows(x,true); let d=p.width
   case p.preprocessing
-  of ipIdentity: result=x
+  of ipIdentity:
+    let nd=float64(n)*float64(d)
+    budget(nd,if x.isContiguous: 0.0 else: 4*nd,maxWork,maxBytes)
+    let a=x.contiguous
+    for i in 0..<a.numel:
+      require(finiteNumber(float64(a.basePtr[i])),"nonfinite identity pipeline input")
+    result=x
   of ipStandardize: result=p.standardizer.incrementalStandardize(x,maxWork,maxBytes)
   of ipMaxAbs:
     let nd=float64(n)*float64(d)
@@ -163,7 +174,9 @@ proc transformIncrementalFeatures*(p:IncrementalPipeline;x:CsrMatrix;
   require(p.frozen,"freeze pipeline preprocessing before use")
   let n=p.sparseRows(x,true)
   case p.preprocessing
-  of ipIdentity: result=x
+  of ipIdentity:
+    budget(0,0,maxWork,maxBytes)
+    result=x
   of ipMaxAbs:
     budget(4*float64(x.nnz)+float64(n)+float64(p.width),
       12*float64(x.nnz)+8*(float64(n)+1),maxWork,maxBytes)
@@ -268,6 +281,8 @@ proc checkPipeline(p:IncrementalPipeline) =
     for v in p.maxima:
       codecCheck(finiteNumber(v) and v>=0 and v<=PipelineMaxF32 and
         (p.seen or v==0) and (not p.frozen or v>0),"invalid pipeline maximum")
+      # MaxAbs maxima come from Float32 features (or the unit fallback).
+      codecCheck(float64(Scalar(v))==v,"pipeline maximum is not representable in Float32")
   of ipStandardize:
     codecCheck(not p.seen and p.standardizer.incrementalWidth==p.width and
       (not p.frozen or p.standardizer.incrementalMass>0),"invalid pipeline standardizer state")

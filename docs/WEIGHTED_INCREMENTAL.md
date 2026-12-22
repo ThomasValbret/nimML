@@ -92,8 +92,10 @@ The existing incremental standardization step dispatches to the weighted
 state in a weighted pipeline and preserves the unweighted state otherwise.
 The new weighted Gaussian/multinomial factories are available with and
 without the persistent prefix. Probability factories require an explicit
-sorted class order that matches positive-mass classes in each fit/fold
-(standalone streaming models can instead declare unseen classes).
+sorted class order. Since lot 36, it is forwarded to the incremental
+estimator: every positive-mass class must belong to that vocabulary, but
+declared classes absent from a fit/fold retain an exactly zero probability
+column, as in the standalone streaming API.
 The existing sparseIncrementalMultinomialNBEstimator accepts weights
 and selects a native CSR weighted state. Fitted pipelines are inference
 artifacts; resumable standalone states are the partial-fit API. Do not

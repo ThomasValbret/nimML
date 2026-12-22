@@ -706,38 +706,55 @@ proc weightedSparseAssignments(m:MiniBatchKMeans;x:CsrMatrix;rows:openArray[int]
   labels=newSeq[int](n); distances=newSeq[float64](n)
   if n==0: return
   let centers=m.centers.basePtr
-  # The zero row has the same distances everywhere in a frozen batch.
+  let ids=cast[ptr UncheckedArray[int]](addr labels[0])
+  let ds=cast[ptr UncheckedArray[float64]](addr distances[0])
+  let indexed=rows.len!=0
+  let indices=if indexed: cast[ptr UncheckedArray[int]](unsafeAddr rows[0]) else: nil
+  # Precompute the all-zero row once, then use disjoint output ranges.
+  # The source matrix, row index view and centers remain immutable until
+  # parallelForWork returns; each worker preserves the exact coordinate order.
+  var zeroCount=0
+  for i in 0..<n:
+    let row=if indexed: start+indices[i] else: start+i
+    if x.rowStart(row)==x.rowEnd(row): inc zeroCount
   var zeroBest=Inf
   var zeroLabel=0
-  var zeroReady=false
-  for i in 0..<n:
-    let row=if rows.len==0: start+i else: start+rows[i]
-    let lo=x.rowStart(row); let hi=x.rowEnd(row)
-    if lo==hi and zeroReady:
-      labels[i]=zeroLabel; distances[i]=zeroBest
-      continue
-    var best=Inf
+  if zeroCount>0:
     for j in 0..<k:
       var dist=0.0
-      var f=0
-      let off=j*d
-      for t in lo..<hi:
-        let col=x.columnAt(t)
-        while f<col:
+      for f in 0..<d:
+        dist=weightedDistanceAdd(dist,0.0,centers[j*d+f])
+      if dist<zeroBest:
+        zeroBest=dist
+        zeroLabel=j
+  let cachedBest=zeroBest; let cachedLabel=zeroLabel
+  parallelForWork(n,float64(n-zeroCount)*float64(k)*float64(d),proc(first,last:int) {.gcsafe.} =
+    for i in first..<last:
+      let row=if indexed: start+indices[i] else: start+i
+      let lo=x.rowStart(row); let hi=x.rowEnd(row)
+      if lo==hi:
+        ids[i]=cachedLabel; ds[i]=cachedBest
+        continue
+      var best=Inf
+      for j in 0..<k:
+        var dist=0.0
+        var f=0
+        let off=j*d
+        for t in lo..<hi:
+          let col=x.columnAt(t)
+          while f<col:
+            dist=weightedDistanceAdd(dist,0.0,centers[off+f])
+            inc f
+          dist=weightedDistanceAdd(dist,float64(x.valueAt(t)),centers[off+col])
+          f=col+1
+        while f<d:
           dist=weightedDistanceAdd(dist,0.0,centers[off+f])
           inc f
-        dist=weightedDistanceAdd(dist,float64(x.valueAt(t)),centers[off+col])
-        f=col+1
-      while f<d:
-        dist=weightedDistanceAdd(dist,0.0,centers[off+f])
-        inc f
-      if dist<best:
-        best=dist
-        labels[i]=j
-    require(finiteNumber(best),"nonfinite sparse mini-batch distance")
-    distances[i]=best
-    if lo==hi:
-      zeroReady=true; zeroBest=best; zeroLabel=labels[i]
+        if dist<best:
+          best=dist
+          ids[i]=j
+      ds[i]=best)
+  for v in distances: require(finiteNumber(v),"nonfinite sparse mini-batch distance")
 
 proc sparseClusterWork(n,nnz,d,k,batches:float64):float64 =
   # Exact ordered distances visit implicit zeros. Accumulation is sparse.

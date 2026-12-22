@@ -71,3 +71,9 @@ Direct lifecycle tests and independent weighted online oracle campaign
 cover restart, rollback and dense/CSR parity. The frozen oracle fixtures are
 unchanged. Run all standard CI profiles and the independent release, bounds
 and sanitizer campaigns before merging.
+
+Lot 36 aligns width introspection with the fitted pipelines: use
+`pipelineInputWidth` and `pipelineFeatureWidth`. The identity transform
+validates dense finite values and scratch/work limits, returning the original
+view; strided validation can allocate a temporary. MaxAbs payload scales
+must be representable in Float32, as they are derived from Float32 inputs.
