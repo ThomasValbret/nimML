@@ -1,0 +1,46 @@
+{
+  "number": 1524,
+  "version": "b99fc627cf5c7cd2ffee4293d458f60edf8438fc",
+  "commands": [
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "release",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "bounds",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "sanitize",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_classic_audit.sh"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
