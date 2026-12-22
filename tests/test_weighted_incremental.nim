@@ -178,8 +178,27 @@ let sm=fitSparsePipeline(mSparse,toCSR(x),y,w)
 close(sm.predict(toCSR(q)),mp)
 close(decodeClassicModel(encodeClassicModel(sm),FittedSparsePipeline).predict(toCSR(q)),mp)
 rejects: discard weightedIncrementalGaussianNBEstimator(probabilities=true)
-rejects: discard fitWeightedPipeline(persistentWeightedPipeline([],persistentWeightedIncrementalGaussianNBEstimator(probabilities=true,classOrder= @[-4,7,99])),x,y,w)
-rejects: discard fitSparsePipeline(sparsePipeline([],sparseIncrementalMultinomialNBEstimator(probabilities=true,classOrder= @[-4,7,99])),toCSR(x),y,w)
+# Lot 36: an explicitly declared class with zero training mass is retained.
+# Its probability column is exactly zero, including after serialization.
+let declared= @[-4,7,99]
+let extendedG=fitWeightedPipeline(persistentWeightedPipeline([],
+  persistentWeightedIncrementalGaussianNBEstimator(smoothing=0.25,probabilities=true,classOrder=declared)),x,y,w)
+let extendedS=fitSparsePipeline(sparsePipeline([],
+  sparseIncrementalMultinomialNBEstimator(alpha=0.7,probabilities=true,classOrder=declared)),toCSR(x),y,w)
+let g3=extendedG.predict(q)
+let s3=extendedS.predict(toCSR(q))
+doAssert g3.shape== @[3,3] and s3.shape== @[3,3]
+for r in 0..<3:
+  for c in 0..<2:
+    near(g3[r,c],gp[r,c],1e-6)
+    near(s3[r,c],mp[r,c],1e-6)
+  near(g3[r,2],0,0)
+  near(s3[r,2],0,0)
+close(decodeClassicModel(encodeClassicModel(extendedG),FittedPipeline).predict(q),g3,0)
+close(decodeClassicModel(encodeClassicModel(extendedS),FittedSparsePipeline).predict(toCSR(q)),s3,0)
+# Still reject a vocabulary omitting a positive-mass class (7).
+rejects: discard fitWeightedPipeline(persistentWeightedPipeline([],persistentWeightedIncrementalGaussianNBEstimator(probabilities=true,classOrder= @[-4,99])),x,y,w)
+rejects: discard fitSparsePipeline(sparsePipeline([],sparseIncrementalMultinomialNBEstimator(probabilities=true,classOrder= @[-4,99])),toCSR(x),y,w)
 # Use exactly the same per-feature reduction order across worker counts.
 for threads in [1,4]:
   let ctx=newExecutionContext(threads=threads,backend=backendScalar,deterministic=true)

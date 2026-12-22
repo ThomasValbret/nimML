@@ -71,8 +71,10 @@ the algorithm is not O(nnz) memory when the model itself is wide.
   actual fitted labels must match that order in each fold.
 - `sparseMultinomialNBEstimator`, `sparseIncrementalMultinomialNBEstimator`:
   nonnegative features; both batch and incremental support weighted/unweighted fitting; explicit sorted class order for
-  probabilities. Unweighted incremental NB supports explicitly declared unseen classes
-  as in the standalone API.
+  probabilities. Both weighted and unweighted incremental NB support explicitly
+  declared unseen classes as in the standalone API (weighted since lot 36).
+  Positive-mass classes outside the declared vocabulary are still rejected.
+  The non-incremental batch NB contract is unchanged.
 - `sparseLinearSVMEstimator`: weighted or unweighted labels, same standalone solver; weighted fit rejects nonconvergence.
 - `sparseCustomEstimator`: closure accepts immutable CSR, owned target and
   weight tensors, RNG; returns a CSR inference closure. Custom closures
