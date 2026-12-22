@@ -205,13 +205,42 @@ proc validateModelAgainstMeta(m: Model, meta: JsonNode) =
       for d in 0..<p.shape.len:
         check(shNode[d].getInt() == p.shape[d], "forme incompatible")
 
+proc checkpointOwners(m:Model):JsonNode =
+  ## Portable alias topology, not process-local identity or pointer values.
+  result=newJArray()
+  var seen=initTable[pointer,int]()
+  for i,w in m.params:
+    var owner=i
+    if w!=nil:
+      let key=cast[pointer](w)
+      if seen.hasKey(key): owner=seen[key]
+      else: seen[key]=i
+    result.add(%owner)
+
+proc checkpointTrainable(m:Model):JsonNode =
+  result=newJArray()
+  for l in m.layers:
+    for i,w in l.params:
+      let active=w!=nil and (l.parameters.len==0 or
+        (i<l.parameters.len and l.parameters[i]!=nil and l.parameters[i].trainable))
+      result.add(%active)
+
 proc validateTensorsAgainstModel(m: Model, tensors: Table[string, Tensor]) =
+  var seen=initTable[pointer,string]()
   for li, l in m.layers:
     for pi, p in l.params:
       if p == nil: continue
       let key = "layer" & $li & ".p" & $pi
       check(tensors.hasKey(key), "tenseur manquant " & key)
       check(tensors[key].shape == p.shape, "forme incompatible " & key)
+      let identity=cast[pointer](p)
+      if seen.hasKey(identity):
+        let a=tensors[seen[identity]].contiguous
+        let b=tensors[key].contiguous
+        for i in 0..<a.numel:
+          check(cast[uint32](a.basePtr[i])==cast[uint32](b.basePtr[i]),
+            "conflicting checkpoint values for tied parameter " & key)
+      else: seen[identity]=key
   validateBuffersAgainstModel(m, tensors)
 
 proc applyTensorsToModel(m: Model, tensors: Table[string, Tensor]) =
@@ -433,6 +462,10 @@ proc writeCheckpointV2(m: Model; opt: Optimizer; path: string; epoch: int;
     var manifest = buildManifest(m, opt, epoch, sched, rng, opts,
                                  weightEntries, optEntries, fileHashes,
                                  compsMeta, biSave)
+    # Additive v2 metadata; historic weight and moment names are unchanged.
+    manifest["parameterOwners"]=checkpointOwners(m)
+    if not opts.weightsOnly and opt!=nil:
+      manifest["parameterTrainable"]=checkpointTrainable(m)
     let manifestBody = $manifest
     if opts.hashes:
       fileHashes[ManifestName] = %*{"sha256": sha256(manifestBody)}
@@ -500,6 +533,10 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
   # 3) Compat architecture / formes (sans mutation)
   if meta.hasKey("architecture"):
     validateModelAgainstMeta(m, meta["architecture"])
+  if meta.hasKey("parameterOwners"):
+    check(meta["parameterOwners"]==checkpointOwners(m),"checkpoint parameter ownership mismatch")
+  if opt!=nil and meta.hasKey("parameterTrainable"):
+    check(meta["parameterTrainable"]==checkpointTrainable(m),"checkpoint trainable mask mismatch")
   validateTensorsAgainstModel(m, weights)
 
   var epoch = 0
@@ -562,7 +599,7 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       opt.eps = Scalar(oj["eps"].getFloat())
       opt.wd = Scalar(oj["wd"].getFloat())
       opt.t = oj["t"].getInt()
-      if optTensors.len > 0:
+      if fileExists(optPath):
         loadOptStateDict(opt, optTensors)
     if sched != nil and trainNode != nil and trainNode.hasKey("sched"):
       let sj = trainNode["sched"]

@@ -232,6 +232,7 @@ proc layerStablePath*(m: Model, layerIndex: int): string =
 
 proc assignModelStableKeys*(m: Model) =
   ## A shared parameter takes its first canonical owner path.
+  discard m.uniqueParameters # fail on conflicting process IDs before assigning keys
   var seen = initTable[ParameterId, bool]()
   var keys = initTable[string, bool]()
   for li, l in m.layers:

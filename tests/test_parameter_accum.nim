@@ -1,5 +1,5 @@
 ## Parameter registry + microbatch grad accumulation (manual vs Autograd).
-import std/math
+import std/[math,tables,os,tempfiles]
 import nimml
 import nimml/nn/layers/linear as denseLayers
 
@@ -184,6 +184,110 @@ block shared_dense_accumulates_once:
   closeT(shared.grads[1], refL.grads[1], 1e-5'f32)
   closeT(shared.params[0].grad, shared.pW.grad, 1e-5'f32)
   echo "OK shared Dense Parameter.grad accumulation"
+
+template rejects(body:untyped) =
+  block:
+    var rejected=false
+    try: body
+    except ValueError: rejected=true
+    doAssert rejected
+
+proc tiedPair():Model =
+  let a=denseLayers.dense(1,1,"first")
+  let b=denseLayers.dense(1,1,"second")
+  a.W.fill(2); a.b.fill(0); b.b.fill(0)
+  tieDenseWeight(b,a)
+  sequential(a,b)
+
+block tiedTraining:
+  # For x=1, W=2, b1=b2=0: yhat=4, MSE=16, dW=32.
+  # Each use contributes 16; SGD applies the sum exactly once.
+  for mode in [dmManual,dmAutograd]:
+    for prepared in [false,true]:
+      let m=tiedPair()
+      let a=DenseLayer(m.layers[0]); let b=DenseLayer(m.layers[1])
+      let opt=sgd(lr=0.01'f32)
+      configure(m,opt,lossMSE(),diffMode=mode,prepareOptimizations=prepared)
+      doAssert a.pW==b.pW and a.grads[0]==b.grads[0]
+      doAssert m.uniqueParameters.len==3
+      let slots=m.trainingSlots
+      doAssert slots.ownerIndices== @[0,1,0,3]
+      doAssert slots.values[2]==nil and slots.grads[2]==nil
+      discard trainStep(m,ones([1,1]),zeros([1,1]),lossMSE(),opt,mode,0)
+      close(a.W[0,0],1.68'f32)
+      close(a.b[0],-0.16'f32)
+      close(b.b[0],-0.08'f32)
+      doAssert a.pW.version==1 and b.pW.version==1 and opt.t==1
+      close(a.pW.grad[0,0],0,0)
+      if prepared:
+        let scratch=getSetup(m).scratch
+        doAssert scratch[0]==scratch[2] and scratch[0]==a.pW.grad
+
+block frozenAdamW:
+  for mode in [dmManual,dmAutograd]:
+    let d=denseLayers.dense(1,1)
+    d.W.fill(2); d.b.fill(0)
+    let m=sequential(d)
+    let opt=adamw(lr=0.01'f32,wd=0.1'f32)
+    configure(m,opt,lossMSE(),diffMode=mode,prepareOptimizations=true)
+    discard trainStep(m,ones([1,1]),zeros([1,1]),lossMSE(),opt,mode,0)
+    let value=d.W[0,0]; let oldM=opt.stateM[0][0,0]; let oldV=opt.stateV[0][0,0]
+    let version=d.pW.version
+    setParameterTrainable(d.pW,false)
+    discard trainStep(m,ones([1,1]),zeros([1,1]),lossMSE(),opt,mode,0.01)
+    doAssert d.W[0,0]==value and opt.stateM[0][0,0]==oldM and opt.stateV[0][0,0]==oldV
+    doAssert d.pW.version==version and d.pB.version==2 and opt.t==2
+    close(d.pW.grad[0,0],0,0)
+    setParameterTrainable(d.pB,false)
+    discard trainStep(m,ones([1,1]),zeros([1,1]),lossMSE(),opt,mode,0)
+    doAssert opt.t==2
+    setParameterTrainable(d.pW,true)
+    discard trainStep(m,ones([1,1]),zeros([1,1]),lossMSE(),opt,mode,0)
+    doAssert d.pW.version==version+1 and d.W[0,0]!=value and opt.t==3
+
+block ownershipRejects:
+  let m=tiedPair()
+  let opt=adam()
+  configure(m,opt,lossMSE())
+  let before=DenseLayer(m.layers[0]).W[0,0]
+  let other=tiedPair()
+  rejects: stepModelParameters(other,opt)
+  doAssert opt.t==0 and DenseLayer(m.layers[0]).W[0,0]==before
+  resetState(opt)
+  stepModelParameters(other,opt)
+  doAssert opt.t==1 and opt.stateM.len==3 and not opt.stateM.hasKey(2)
+  let a=denseLayers.dense(1,1)
+  let b=denseLayers.dense(1,1)
+  b.pW.id=a.pW.id
+  let invalid=sequential(a,b)
+  rejects: discard invalid.trainingSlots
+  rejects: discard invalid.uniqueParameters
+
+block tiedResume:
+  let m=tiedPair()
+  let opt=adamw(lr=0.01'f32)
+  configure(m,opt,lossMSE(),prepareOptimizations=true)
+  let xb=ones([1,1]); let yb=zeros([1,1])
+  discard trainStep(m,xb,yb,lossMSE(),opt,dmManual,0)
+  let dir=createTempDir("nimml-tied-","")
+  let path=dir / "state.safetensors"
+  try:
+    saveTrainState(m,opt,path,epoch=1)
+    let untied=sequential(denseLayers.dense(1,1,"first"),denseLayers.dense(1,1,"second"))
+    let badOpt=adamw(lr=0.01'f32)
+    rejects: discard loadTrainState(untied,badOpt,path)
+    let restored=tiedPair()
+    let resumed=adamw(lr=0.01'f32)
+    configure(restored,resumed,lossMSE(),prepareOptimizations=true)
+    doAssert loadTrainState(restored,resumed,path)==1
+    discard trainStep(m,xb,yb,lossMSE(),opt,dmManual,0)
+    discard trainStep(restored,xb,yb,lossMSE(),resumed,dmManual,0)
+    for i,w in m.params: closeT(w,restored.params[i],0)
+    doAssert opt.t==resumed.t and opt.stateM.len==3 and resumed.stateM.len==3
+    for i,t in opt.stateM.pairs: closeT(t,resumed.stateM[i],0)
+    for i,t in opt.stateV.pairs: closeT(t,resumed.stateV[i],0)
+  finally:
+    removeDir(dir)
 
 shutdownPool()
 echo "test_parameter_accum: OK"
