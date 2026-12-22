@@ -44,7 +44,7 @@ for workload in 0 1; do
         /usr/bin/time -f "$workload,$layout,$threads,%M" -a -o "$out/rss.csv" \
           build/bench_classic_audit "$layout" "$threads" "$reps" "$workload" > "$out/sample.tmp"
       else
-        build/bench_classic_audit "$layout" "$threads" "$reps" "$workload" > "$out/sample.tmp"
+        build/bench_classic_audit "$layout" "$threads" "$reps" "$workload" "$out/rss.csv" > "$out/sample.tmp"
       fi
       tail -n +2 "$out/sample.tmp" >> "$out/samples.csv"
     done

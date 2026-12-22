@@ -110,10 +110,14 @@ oracles before merge. Benchmark numbers remain unmeasured until execution.
 
 The local operator has selected depth 3 for NimML. The benchmark now deposits
 level-2 per-configuration medians, sample counts, status and RSS data (a
-header-only RSS file means GNU time did not provide measurements). Level 3
+header-only RSS file means neither GNU time nor the Linux VmHWM fallback provided measurements). Level 3
 adds raw benchmark samples and public compiler/CPU/revision provenance.
 The script preserves the actual test exit code and attempts to deposit
 explicitly generated partial results even on failure. No retroactive change
 to sealed results. Check `evidence/manifest.json` on every new run and verify
 its source revision before comparing metrics. Use the raw sample hashes as
 strings, never floating-point numbers.
+
+RSS collection uses GNU time when available, otherwise Linux `/proc/self/status`
+`VmHWM` in the benchmark process itself. Missing measurements are never replaced
+with zero; a header-only file is not evidence of memory usage.
