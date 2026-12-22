@@ -58,3 +58,33 @@ Source, tests (normal and adversarial), reproducible command, failure behavior, 
 Implemented in the audit branch: serialized persistent pool with worker failure reporting; checked stride multiplication; broadcast fill rejection; fresh intermediate adjoints; coupled Adam decay; SGD decay ordering; convolution fan calculation; PCG dropout; split classic layer and sequence layer implementations into modules, with original import facades; transformer blocks/models moved to architecture subdirectory. Tests added for these fixes and simultaneous submit/shutdown. CI must qualify both profiles before merge.
 
 Still open: canonical Layer/Autograd bridge (manual parameter gradients remain), exhaustive tensor metadata and kernel boundary checks, ARM64 qualification, actual ISA dispatch, attention memory optimization, full model quantization and advanced LM features. This batch is deliberately not a claim that every audit recommendation has been completed.
+
+## Approved roadmap — 2026-12-21 (lots 34–50)
+
+Decision recorded in [PR #118](https://github.com/ThomasValbret/nimML/pull/118#issuecomment-7917588820).
+Finish classical ML at lot 36, then prioritize neural foundations and native CPU inference.
+Lot numbers are indicative, not a statement of delivered capabilities.
+
+| Lot | Scope |
+|---|---|
+| 34 | Native weighted CSR mini-batch KMeans |
+| 35 | Dense/CSR incremental pipelines and resumable training |
+| 36 | Classical ML API, correctness and performance audit |
+| 37 | Canonical Parameter, gradient and optimizer ownership |
+| 38 | Composable neural graphs and hybrid architectures |
+| 39 | Native FP16/BF16 and mixed precision |
+| 40 | Gradient checkpointing and memory planning |
+| 41 | Independent neural validation against PyTorch |
+| 42 | Real HF checkpoint import and exact tokenizer parity |
+| 43 | Full compact groupwise quantization |
+| 44 | CPU training/inference kernel optimization |
+| 45 | KV caches and generation scheduler optimization |
+| 46 | GGUF and extended ONNX interoperability |
+| 47 | Real datasets, examples and high-level API |
+| 48 | External performance benchmarks |
+| 49 | Documentation and API stability |
+| 50 | Public release qualification |
+
+Use separate Omnitest correctness, performance, memory, determinism and real-workload
+campaigns. Require exact source provenance, independent references and measured
+results; preserve the six CI gates, including ARM64, and merge commit ancestry.

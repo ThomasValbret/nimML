@@ -924,6 +924,7 @@ proc weightedOnlineCase(c:JsonNode) =
   elif c["kind"].getStr=="cluster":
     let init=tensor(c["initial"])
     var m=newWeightedMiniBatchKMeans(init)
+    var sparse=m
     for e in 0..<epochs:
       for start in countup(0,n-1,batch):
         let stop=min(start+batch,n)
@@ -931,6 +932,8 @@ proc weightedOnlineCase(c:JsonNode) =
         var resumed=decodeClassicModel(encodeClassicModel(m),WeightedMiniBatchKMeans)
         m.partialFitMiniBatchKMeans(xx,ww); resumed.partialFitMiniBatchKMeans(xx,ww)
         check(encodeClassicModel(m)==encodeClassicModel(resumed),"weighted mini-batch exact resume")
+        sparse.partialFitMiniBatchKMeans(toCSR(xx),ww)
+        check(encodeClassicModel(sparse)==encodeClassicModel(m),"CSR weighted mini-batch snapshot")
         let refStep=c["snapshots"][step]; inc step
         let actual=m.miniBatchCenters
         check(m.miniBatchCounts==ints(refStep["counts"]),"weighted mini-batch counts")
@@ -943,6 +946,8 @@ proc weightedOnlineCase(c:JsonNode) =
         m=resumed
     check(m.predictMiniBatchKMeans(q)==ints(c["pred"]),"weighted mini-batch predictions")
     near(m.miniBatchInertia(q,tensor(c["qw"])),c["inertia"].getFloat,1e-8,1e-12)
+    check(sparse.predictMiniBatchKMeans(toCSR(q))==ints(c["pred"]),"CSR weighted mini-batch predictions")
+    near(sparse.miniBatchInertia(toCSR(q),tensor(c["qw"])),c["inertia"].getFloat,1e-8,1e-12)
   else: check(false,"unknown weighted online kind")
   check(step==c["snapshots"].len,"weighted online expected batch count")
 

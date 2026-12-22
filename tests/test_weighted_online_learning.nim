@@ -236,4 +236,73 @@ block sparseWide:
   rejects: discard reg.onlineProbabilities(wide)
   rejects: discard fitWeightedOnlineRegressor(wide,targets,weights,1,1,maxWork=100000)
 
+block sparseClusters:
+  let dense=data([6,3],[0'f32,0,0, 0,2,0, -1,0,4, 0,0,0, 3,0,0, 0,0,-2])
+  let csr=toCSR(dense)
+  let weights=data([6],[2'f32,1,0,0,3,2])
+  let initial=data([3,3],[0'f32,0,0, 0,2,0, 0,0,10])
+  var a=newWeightedMiniBatchKMeans(initial)
+  var b=a
+  for e in 0..<3:
+    for start in countup(0,5,2):
+      let stop=min(start+2,6)
+      let xx=dense.slice(0,start,stop); let ww=weights.slice(0,start,stop)
+      a.partialFitMiniBatchKMeans(xx,ww)
+      b.partialFitMiniBatchKMeans(toCSR(xx),ww)
+      doAssert encodeClassicModel(a)==encodeClassicModel(b)
+      b=decodeClassicModel(encodeClassicModel(b),WeightedMiniBatchKMeans)
+  doAssert a.predictMiniBatchKMeans(dense)==b.predictMiniBatchKMeans(csr)
+  near(a.miniBatchInertia(dense,weights),b.miniBatchInertia(csr,weights),0)
+  let fa=fitWeightedMiniBatchKMeans(dense,weights,2,batchSize=2,epochs=3,seed=12)
+  let fb=fitWeightedMiniBatchKMeans(csr,weights,2,batchSize=2,epochs=3,seed=12)
+  doAssert encodeClassicModel(fa)==encodeClassicModel(fb)
+  let signedZero=data([2,1],[-0.0'f32,-0.0'f32])
+  let zeroWeights=ones([2])
+  let za=fitWeightedMiniBatchKMeans(signedZero,zeroWeights,2)
+  let zb=fitWeightedMiniBatchKMeans(toCSR(signedZero),zeroWeights,2)
+  doAssert encodeClassicModel(za)==encodeClassicModel(zb)
+  let saved=encodeClassicModel(b)
+  b.partialFitMiniBatchKMeans(csr,zeros([6]))
+  rejects: b.partialFitMiniBatchKMeans(csr,data([6],[2'f32,1,-1,0,3,2]))
+  rejects: b.partialFitMiniBatchKMeans(csr,weights,maxWork=1)
+  rejects: b.partialFitMiniBatchKMeans(csr,weights,maxBytes=1)
+  rejects: b.partialFitMiniBatchKMeans(csrFromCOO(6,4,[]),weights)
+  rejects: b.partialFitMiniBatchKMeans(csrFromCOO(0,3,[]),zeros([0]))
+  rejects: discard fitWeightedMiniBatchKMeans(csr,zeros([6]),2)
+  rejects: discard fitWeightedMiniBatchKMeans(csr,weights,5)
+  rejects: discard fitWeightedMiniBatchKMeans(csr,weights,2,maxWork=1)
+  rejects: discard b.predictMiniBatchKMeans(csr,maxBytes=1)
+  rejects: discard b.miniBatchInertia(csr,weights,maxWork=1)
+  doAssert encodeClassicModel(b)==saved
+  doAssert b.predictMiniBatchKMeans(csrFromCOO(0,3,[])).len==0
+  # Direct differences retain small distances beside large equal coordinates.
+  let extreme=data([2,2],[1e30'f32,1, 1e30'f32,3])
+  let query=data([1,2],[1e30'f32,2.5])
+  let model=newWeightedMiniBatchKMeans(extreme)
+  doAssert model.predictMiniBatchKMeans(toCSR(query))== @[1]
+  near(model.miniBatchInertia(toCSR(query),ones([1])),0.25,0)
+  # A CSR zero observation must change the denominator, not the numerator.
+  var z=newWeightedMiniBatchKMeans(data([1,2],[7'f32,3]))
+  z.partialFitMiniBatchKMeans(csrFromCOO(2,2,[(0,1,4'f32)]),data([2],[1'f32,3]))
+  near(z.miniBatchCenters[0,0],0,0)
+  near(z.miniBatchCenters[0,1],1,0)
+  doAssert z.miniBatchMass==4 and z.miniBatchCounts== @[2]
+  # Compensated cancellation across checkpoint boundaries.
+  var compensated=newWeightedMiniBatchKMeans(data([1,1],[0'f32]))
+  compensated.partialFitMiniBatchKMeans(csrFromCOO(2,1,[(0,0,1e30'f32),(1,0,3'f32)]),ones([2]))
+  compensated=decodeClassicModel(encodeClassicModel(compensated),WeightedMiniBatchKMeans)
+  compensated.partialFitMiniBatchKMeans(csrFromCOO(1,1,[(0,0,-1e30'f32)]),ones([1]))
+  near(compensated.miniBatchCenters[0,0],1,0)
+
+block sparseClusterWide:
+  # 10.24 MB of dense features; declared fit scratch budget is 350 kB.
+  let wide=csrFromCOO(256,10000,[(0,9999,2'f32),(255,0,3'f32)])
+  let weights=zeros([256]); weights.basePtr[0]=1; weights.basePtr[255]=3
+  let model=fitWeightedMiniBatchKMeans(wide,weights,1,batchSize=256,epochs=1,
+    maxWork=3000000,maxBytes=350000)
+  near(model.miniBatchCenters[0,0],2.25,0)
+  near(model.miniBatchCenters[0,9999],0.5,0)
+  near(model.miniBatchInertia(wide,weights,maxWork=3000000,maxBytes=10000),9.75,0)
+  doAssert model.predictMiniBatchKMeans(wide,maxWork=3000000,maxBytes=5000).len==256
+
 echo "weighted online learning PASS"
