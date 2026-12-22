@@ -29,6 +29,10 @@ including exact per-batch checkpoint comparison and sparse query labels/inertia.
 Lot 35 extends the weighted online reference cases to resumable identity pipelines,
 checking predictions and exact checkpoint continuation without replacing the frozen references.
 
+Lot 36 adds direct regressions for declared but absent weighted incremental NB
+classes, consistent pipeline shape contracts and multicore CSR clustering;
+the independent frozen corpus is unchanged.
+
 ## Corpus and oracle conventions
 
 The twenty-one small JSON datasets in `tests/fixtures/independent_oracles/` are

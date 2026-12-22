@@ -47,6 +47,8 @@ For dense QR/SVD, robust regression, PCA, deterministic multicore forests and da
 
 For calibration/freeze and resumable dense/CSR training pipelines, see [incremental pipelines](docs/INCREMENTAL_PIPELINES.md).
 
+For the classical API map, final consolidation findings and reproducible benchmark, see [classic consolidation](docs/CLASSIC_CONSOLIDATION.md).
+
 Research-only methods belong under `src/nimml/experimental/` (conventions in that folder’s README); they are not re-exported by `import nimml`.
 
 The imported code is not a guarantee of production readiness. See [provenance](docs/PROVENANCE.md), [roadmap](docs/ROADMAP.md) and the Actions tab. Full model quantization and broader checkpoint interoperability remain open. No benchmark or portability claim without measured results.

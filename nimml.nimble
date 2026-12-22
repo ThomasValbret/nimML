@@ -519,3 +519,7 @@ task benchSupervisedEnsembles, "Benchmark dense/CSR SVM and gradient boosting qu
 
 task benchClassicPersistence, "Measure classic model codec and prediction overhead":
   exec "nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_classic_persistence tools/bench_classic_persistence.nim"
+
+
+task benchClassicAudit, "Benchmark weighted online learning and resumable pipelines":
+  exec "bash tools/run_classic_audit.sh"

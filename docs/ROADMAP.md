@@ -88,3 +88,7 @@ Lot numbers are indicative, not a statement of delivered capabilities.
 Use separate Omnitest correctness, performance, memory, determinism and real-workload
 campaigns. Require exact source provenance, independent references and measured
 results; preserve the six CI gates, including ARM64, and merge commit ancestry.
+
+Lot 36 closure evidence: [classical consolidation audit and benchmark](CLASSIC_CONSOLIDATION.md).
+Treat the measured qualification separately from the approved roadmap; do not mark
+this milestone complete until the candidate CI and oracle campaigns pass.

@@ -169,8 +169,8 @@ dense centers; validation and publication remain transactional.
 No N-by-D feature copy is materialized. Sparse training scratch is O(N+KD),
 with conservative work accounting O(NKD+Z+KD) for a batch of N rows, D
 features, K centers and Z stored entries. Distances still have a worst-case
-dense-coordinate sweep; sparse assignment and accumulation are serial in this
-initial implementation. This is a memory-saving path, not a measured
+dense-coordinate sweep; sparse assignments use independent rows through the execution-context pool;
+weighted accumulation remains serial. This is a memory-saving path, not a measured
 sparse-complexity or throughput improvement. The dense weighted path uses
 the same arithmetic primitives for checkpoint parity; legacy unweighted
 KMeans is unchanged. Exact tie/rounding behavior is qualified on the same
@@ -201,7 +201,7 @@ work is O(NDC), auxiliary state O(ND + NC + DC) including the compact
 positive subset. Cluster work is O(NKD), auxiliary O(ND + N + KD)
 including compact data; the model has three FP64 K-by-D arrays (centers and
 compensated sums), not the training history. Assignments are parallel by row
-and centroid reductions per independent cluster feature. Work is bounded
+and dense centroid reductions per independent cluster feature. Work is bounded
 before large temporary allocations. Exact continuation and one-/four-worker
 reproducibility are tested on one platform; cross-architecture bit-exactness
 and multicore speedup are not claimed. Supervised tasks cover scalar regression and fixed-vocabulary softmax
