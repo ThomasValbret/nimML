@@ -887,6 +887,7 @@ proc weightedOnlineCase(c:JsonNode) =
     var m=if ids.len==0: newWeightedOnlineRegressor(d,rate,l2,decay)
           else: newWeightedOnlineClassifier(d,ids,rate,l2,decay)
     var sparse=m
+    var stream=newIncrementalPipeline(m)
     for e in 0..<epochs:
       for start in countup(0,n-1,batch):
         let stop=min(start+batch,n)
@@ -897,6 +898,11 @@ proc weightedOnlineCase(c:JsonNode) =
         check(encodeClassicModel(m)==encodeClassicModel(resumed),"weighted online exact resume")
         sparse.partialFitOnline(toCSR(xx),yy,ww)
         check(encodeClassicModel(sparse)==encodeClassicModel(m),"CSR weighted online snapshot")
+        stream.partialFitIncrementalPipeline(toCSR(xx),yy,ww)
+        let pipelineState=encodeClassicModel(stream)
+        stream=decodeClassicModel(pipelineState,IncrementalPipeline)
+        check(encodeClassicModel(stream)==pipelineState,"incremental pipeline exact round trip")
+        check(stream.pipelineSampleCount==m.onlineSampleCount and stream.pipelineMass==m.onlineMass,"incremental pipeline counters")
         let refStep=c["snapshots"][step]; inc step
         let actual=m.onlineWeights
         check(m.onlineUpdates==refStep["updates"].getInt and m.onlineSampleCount==refStep["count"].getInt,"weighted online counters")
@@ -906,7 +912,10 @@ proc weightedOnlineCase(c:JsonNode) =
             near(actual[i,j],refStep["weights"][i][j].getFloat,1e-11,1e-11)
         m=resumed
     compare(m.onlinePredict(q),c["pred"])
-    if ids.len>0: compare(m.onlineProbabilities(q),c["prob"])
+    compare(stream.predict(toCSR(q)),c["pred"])
+    if ids.len>0:
+      compare(m.onlineProbabilities(q),c["prob"])
+      compare(stream.incrementalPipelineProbabilities(toCSR(q)),c["prob"])
     let fitted=if ids.len==0: fitWeightedOnlineRegressor(x,y,w,batch,epochs,rate,l2,decay)
                else: fitWeightedOnlineClassifier(x,y,w,ids,batch,epochs,rate,l2,decay)
     check(encodeClassicModel(fitted)==encodeClassicModel(m),"weighted online fit and partial fit agree")
@@ -925,6 +934,7 @@ proc weightedOnlineCase(c:JsonNode) =
     let init=tensor(c["initial"])
     var m=newWeightedMiniBatchKMeans(init)
     var sparse=m
+    var stream=newIncrementalPipeline(m)
     for e in 0..<epochs:
       for start in countup(0,n-1,batch):
         let stop=min(start+batch,n)
@@ -934,6 +944,11 @@ proc weightedOnlineCase(c:JsonNode) =
         check(encodeClassicModel(m)==encodeClassicModel(resumed),"weighted mini-batch exact resume")
         sparse.partialFitMiniBatchKMeans(toCSR(xx),ww)
         check(encodeClassicModel(sparse)==encodeClassicModel(m),"CSR weighted mini-batch snapshot")
+        stream.partialFitIncrementalPipeline(toCSR(xx),ww)
+        let pipelineState=encodeClassicModel(stream)
+        stream=decodeClassicModel(pipelineState,IncrementalPipeline)
+        check(encodeClassicModel(stream)==pipelineState,"incremental cluster pipeline round trip")
+        check(stream.pipelineSampleCount==m.miniBatchSampleCount and stream.pipelineMass==m.miniBatchMass,"incremental cluster pipeline counters")
         let refStep=c["snapshots"][step]; inc step
         let actual=m.miniBatchCenters
         check(m.miniBatchCounts==ints(refStep["counts"]),"weighted mini-batch counts")
@@ -947,6 +962,8 @@ proc weightedOnlineCase(c:JsonNode) =
     check(m.predictMiniBatchKMeans(q)==ints(c["pred"]),"weighted mini-batch predictions")
     near(m.miniBatchInertia(q,tensor(c["qw"])),c["inertia"].getFloat,1e-8,1e-12)
     check(sparse.predictMiniBatchKMeans(toCSR(q))==ints(c["pred"]),"CSR weighted mini-batch predictions")
+    check(stream.predictIncrementalClusters(toCSR(q))==ints(c["pred"]),"incremental cluster pipeline predictions")
+    near(stream.incrementalPipelineInertia(toCSR(q),tensor(c["qw"])),c["inertia"].getFloat,1e-8,1e-12)
     near(sparse.miniBatchInertia(toCSR(q),tensor(c["qw"])),c["inertia"].getFloat,1e-8,1e-12)
   else: check(false,"unknown weighted online kind")
   check(step==c["snapshots"].len,"weighted online expected batch count")

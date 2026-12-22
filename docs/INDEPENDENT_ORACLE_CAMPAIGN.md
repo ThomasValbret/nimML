@@ -26,6 +26,9 @@ compares sparse predictions and probabilities to the independent fixtures.
 Lot 34 extends the existing independent weighted online clustering cases to CSR,
 including exact per-batch checkpoint comparison and sparse query labels/inertia.
 
+Lot 35 extends the weighted online reference cases to resumable identity pipelines,
+checking predictions and exact checkpoint continuation without replacing the frozen references.
+
 ## Corpus and oracle conventions
 
 The twenty-one small JSON datasets in `tests/fixtures/independent_oracles/` are
