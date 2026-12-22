@@ -187,6 +187,10 @@ proc freezeIncrementalPipeline*(p:var IncrementalPipeline;
     require(p.standardizer.incrementalMass>0,"standardizer calibration needs positive sample mass")
   next.frozen=true
   if next.kind==ieMiniBatchKMeans:
+    # Check before copying centers and constructing the replacement estimator.
+    let k=float64(next.clusters.miniBatchCounts.len)
+    let kd=k*float64(next.width)
+    budget(8*kd+float64(next.width),64*kd+64*k+8*float64(next.width),maxWork,maxBytes)
     let centers=next.clusters.miniBatchCenters
     let raw=empty(centers.shape)
     for i in 0..<raw.numel: raw.basePtr[i]=Scalar(centers.basePtr[i])
