@@ -92,3 +92,9 @@ results; preserve the six CI gates, including ARM64, and merge commit ancestry.
 Lot 36 closure evidence: [classical consolidation audit and benchmark](CLASSIC_CONSOLIDATION.md).
 Treat the measured qualification separately from the approved roadmap; do not mark
 this milestone complete until the candidate CI and oracle campaigns pass.
+
+Lot 37 begins the canonical neural migration with [Parameter ownership](PARAMETER.md)
+and [structured Omnitest evidence](INDEPENDENT_ORACLE_CAMPAIGN.md).
+This is a bounded first migration of high-level training and Dense ties,
+not completion of every architecture's Parameter conversion or a stable-key
+optimizer wire-format migration.

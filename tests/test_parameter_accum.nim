@@ -192,6 +192,26 @@ template rejects(body:untyped) =
     except ValueError: rejected=true
     doAssert rejected
 
+proc exactT(a,b:Tensor) =
+  doAssert a.shape==b.shape
+  let aa=a.contiguous; let bb=b.contiguous
+  for i in 0..<a.numel:
+    doAssert cast[uint32](aa.basePtr[i])==cast[uint32](bb.basePtr[i])
+
+let evidenceDir=getEnv("OMNITEST_PROOF_DIR")
+let evidenceDepth=getEnv("OMNITEST_PROOF_DEPTH")
+let evidenceEnabled=evidenceDir.len>0 and evidenceDepth in ["2","3"]
+var evidenceFile:File
+if evidenceEnabled:
+  createDir(evidenceDir / "2")
+  evidenceFile=open(evidenceDir / "2" / "parameter-observations.csv",fmWrite)
+  evidenceFile.writeLine("case,mode,prepared,metric,actual,expected")
+  evidenceFile.flushFile()
+proc observed(caseName,mode:string;prepared:bool;metric:string;actual,expected:float64) =
+  if evidenceEnabled:
+    evidenceFile.writeLine(caseName,",",mode,",",ord(prepared),",",metric,",",actual,",",expected)
+    evidenceFile.flushFile()
+
 proc tiedPair():Model =
   let a=denseLayers.dense(1,1,"first")
   let b=denseLayers.dense(1,1,"second")
@@ -219,6 +239,10 @@ block tiedTraining:
       close(b.b[0],-0.08'f32)
       doAssert a.pW.version==1 and b.pW.version==1 and opt.t==1
       close(a.pW.grad[0,0],0,0)
+      observed("tied_training",$mode,prepared,"weight",a.W[0,0],1.68)
+      observed("tied_training",$mode,prepared,"first_bias",a.b[0], -0.16)
+      observed("tied_training",$mode,prepared,"second_bias",b.b[0], -0.08)
+      observed("tied_training",$mode,prepared,"weight_version",float64(a.pW.version),1)
       if prepared:
         let scratch=getSetup(m).scratch
         doAssert scratch[0]==scratch[2] and scratch[0]==a.pW.grad
@@ -237,6 +261,9 @@ block frozenAdamW:
     discard trainStep(m,ones([1,1]),zeros([1,1]),lossMSE(),opt,mode,0.01)
     doAssert d.W[0,0]==value and opt.stateM[0][0,0]==oldM and opt.stateV[0][0,0]==oldV
     doAssert d.pW.version==version and d.pB.version==2 and opt.t==2
+    observed("frozen_adamw",$mode,true,"weight",d.W[0,0],value)
+    observed("frozen_adamw",$mode,true,"first_moment",opt.stateM[0][0,0],oldM)
+    observed("frozen_adamw",$mode,true,"second_moment",opt.stateV[0][0,0],oldV)
     close(d.pW.grad[0,0],0,0)
     setParameterTrainable(d.pB,false)
     discard trainStep(m,ones([1,1]),zeros([1,1]),lossMSE(),opt,mode,0)
@@ -282,12 +309,15 @@ block tiedResume:
     doAssert loadTrainState(restored,resumed,path)==1
     discard trainStep(m,xb,yb,lossMSE(),opt,dmManual,0)
     discard trainStep(restored,xb,yb,lossMSE(),resumed,dmManual,0)
-    for i,w in m.params: closeT(w,restored.params[i],0)
+    for i,w in m.params: exactT(w,restored.params[i])
     doAssert opt.t==resumed.t and opt.stateM.len==3 and resumed.stateM.len==3
-    for i,t in opt.stateM.pairs: closeT(t,resumed.stateM[i],0)
-    for i,t in opt.stateV.pairs: closeT(t,resumed.stateV[i],0)
+    for i,t in opt.stateM.pairs: exactT(t,resumed.stateM[i])
+    for i,t in opt.stateV.pairs: exactT(t,resumed.stateV[i])
+    observed("tied_resume","dmManual",true,"bitwise_resume",1,1)
+    observed("tied_resume","dmManual",true,"owner_moments",float64(resumed.stateM.len),3)
   finally:
     removeDir(dir)
 
+if evidenceEnabled: evidenceFile.close()
 shutdownPool()
 echo "test_parameter_accum: OK"

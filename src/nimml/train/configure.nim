@@ -49,6 +49,7 @@ proc prepareScratch(m: Model, s: ModelSetup) =
   if s.opt!=nil:
     bindTrainingLayout(s.opt,slots.physical,slots.ownerIndices)
   if not s.prepareOptimizations: return
+  zeroModelGrads(m)
   s.scratch=m.grads
   s.arena=TrainArena(work: @[])
   if s.opt!=nil:

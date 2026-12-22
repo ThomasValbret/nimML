@@ -99,3 +99,10 @@ Stable-key-indexed optimizer moments and canonical migration of composite
 architectures remain follow-up work. Only Dense currently has the full
 canonical freeze/tie interface; legacy slots are supported by the owner view,
 not automatically converted into Parameter objects.
+
+Qualification: `bash tools/run_parameter_ownership.sh release` (or
+`bounds` / `sanitize`). The direct test compares analytically calculated
+tied SGD updates, frozen weights/moments and exact resumed bit patterns.
+Depth 2 deposits explicit numerical observations and the runner's actual exit
+status; depth 3 adds public revision/compiler/CPU provenance. Ordinary CI
+runs the same direct regression file without requiring Omnitest.
