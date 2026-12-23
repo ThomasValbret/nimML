@@ -95,3 +95,18 @@ withContext(ctx):
       let t3=getMonoTime()
       emit("incremental_pipeline",run,t0,t1,t2,t3,digest(state),digest(pred))
 shutdown(ctx)
+# Linux process peak RSS fallback when GNU time is unavailable.
+# No fabricated zero: omit the row when the kernel counter is unavailable.
+when defined(linux):
+  if paramCount()>4 and fileExists("/proc/self/status"):
+    for line in lines("/proc/self/status"):
+      if line.startsWith("VmHWM:"):
+        let fields=line.splitWhitespace()
+        if fields.len==3 and fields[2]=="kB":
+          let peak=parseInt(fields[1])
+          if peak>0:
+            var rss:File
+            if open(rss,paramStr(5),fmAppend):
+              rss.writeLine(workload,",",layout,",",threads,",",peak)
+              rss.close()
+        break

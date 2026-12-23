@@ -1,17 +1,59 @@
 ## External numerical/statistical oracles, frozen independently of NimML.
 ## Run from the repository root; the test has no Python dependency.
-import std/[json,os,math]
+import std/[json,os,math,strutils]
 import nimml
 
 const fixtureDir = "tests/fixtures/independent_oracles"
 var assertions=0
 var location=""
+# Evidence is derived only from public fixture comparisons; no raw logs.
+let proofDir=getEnv("OMNITEST_PROOF_DIR")
+let proofDepth=getEnv("OMNITEST_PROOF_DEPTH")
+let proofCases=proofDir.len>0 and proofDepth in ["2","3"]
+let proofComparisons=proofCases and proofDepth=="3"
+var caseFile,comparisonFile:File
+var caseActive=false
+var caseStart,caseComparisons:int
+var maxAbsError,maxToleranceRatio:float64
+proc csvField(s:string):string =
+  "\"" & s.replace("\"","\"\"") & "\""
+if proofCases:
+  createDir(proofDir / "2")
+  caseFile=open(proofDir / "2" / "oracle-cases.csv",fmWrite)
+  caseFile.writeLine("case,checks,numeric_comparisons,max_abs_error,max_tolerance_ratio,status")
+  caseFile.flushFile()
+if proofComparisons:
+  createDir(proofDir / "3")
+  comparisonFile=open(proofDir / "3" / "oracle-comparisons.csv",fmWrite)
+  comparisonFile.writeLine("case,check,actual,expected,atol,rtol,abs_error,tolerance,passed")
+  comparisonFile.flushFile()
+proc finishProofCase(status:string) =
+  if not proofCases or not caseActive: return
+  caseFile.writeLine(csvField(location),",",assertions-caseStart,",",caseComparisons,",",
+    maxAbsError,",",maxToleranceRatio,",",status)
+  caseFile.flushFile()
+  if proofComparisons: comparisonFile.flushFile()
+  caseActive=false
 proc check(ok:bool;message:string) =
   inc assertions
+  if not ok: finishProofCase("failed")
   doAssert ok, location & ": " & message
 proc near(actual,expected:float64;atol=2e-6;rtol=2e-6) =
-  check(classify(actual) notin {fcNan,fcInf,fcNegInf} and
-        abs(actual-expected)<=atol+rtol*abs(expected), $actual & " != " & $expected)
+  let error=abs(actual-expected)
+  let tolerance=atol+rtol*abs(expected)
+  let ok=classify(actual) notin {fcNan,fcInf,fcNegInf} and error<=tolerance
+  if proofCases and caseActive:
+    inc caseComparisons
+    if classify(error) notin {fcNan,fcInf,fcNegInf}:
+      maxAbsError=max(maxAbsError,error)
+      if tolerance>0:
+        let ratio=error/tolerance
+        if classify(ratio) notin {fcNan,fcInf,fcNegInf}:
+          maxToleranceRatio=max(maxToleranceRatio,ratio)
+    if proofComparisons:
+      comparisonFile.writeLine(csvField(location),",",assertions+1,",",actual,",",expected,",",
+        atol,",",rtol,",",error,",",tolerance,",",ord(ok))
+  check(ok, $actual & " != " & $expected)
 proc floats(j:JsonNode):seq[float64] =
   for v in j: result.add(v.getFloat)
 proc ints(j:JsonNode):seq[int] =
@@ -980,6 +1022,12 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
       check(fixture["schema"].getInt==1,"unsupported fixture schema")
       for c in fixture["cases"]:
         location=name & "/" & c["name"].getStr & "/" & $threads & "/" & $backend
+        if proofCases:
+          caseActive=true
+          caseStart=assertions
+          caseComparisons=0
+          maxAbsError=0
+          maxToleranceRatio=0
         case name
         of "evaluation": evalCase(c)
         of "numerics": numericCase(c)
@@ -1003,6 +1051,11 @@ for ctxSpec in [(1,backendScalar),(4,backendScalar),(4,backendAuto)]:
         of "weighted_neighbors": weightedNeighborsCase(c)
         of "weighted_online_learning": weightedOnlineCase(c)
         else: discard
+        finishProofCase("passed")
         echo "PASS ",location
   shutdown(ctx)
+if proofCases:
+  caseFile.close()
+  writeFile(proofDir / "2" / "oracle-total.json",$(%*{"schema":1,"checks":assertions}))
+if proofComparisons: comparisonFile.close()
 echo "Independent oracle checks: ",assertions

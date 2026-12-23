@@ -98,7 +98,9 @@ proc reindexStableKey*(r: ParameterRegistry, p: Parameter, key: string) =
   r.byKey[key] = p
 
 proc bumpVersion*(p: Parameter) {.inline.} =
-  if p != nil: inc p.version
+  if p != nil:
+    if p.version==high(uint64): raise newException(ValueError,"parameter version overflow")
+    inc p.version
 
 proc zeroGrad*(p: Parameter) =
   ## Clear the canonical grad buffer in place (keeps the allocation).
@@ -139,9 +141,22 @@ proc syncValueGradAlias*(p: Parameter) =
 
 proc collectUniqueParameters*(params: openArray[Parameter]): seq[Parameter] =
   ## Preserve first-seen order; skip nil / duplicates by id.
-  var seen = initTable[ParameterId, bool]()
+  var seen = initTable[ParameterId, Parameter]()
   for p in params:
     if p == nil: continue
-    if seen.hasKey(p.id): continue
-    seen[p.id] = true
+    if uint64(p.id)==0:
+      raise newException(ValueError,"unassigned ParameterId")
+    if seen.hasKey(p.id):
+      if seen[p.id]!=p: raise newException(ValueError,"duplicate ParameterId")
+      continue
+    seen[p.id] = p
     result.add(p)
+
+proc setParameterTrainable*(p: Parameter; trainable: bool) =
+  ## Change between training steps, not inside a deferred backward.
+  if p==nil or p.value==nil or p.grad==nil:
+    raise newException(ValueError,"invalid parameter")
+  if p.trainable==trainable: return
+  p.trainable=trainable
+  zeroGrad(p)
+  if not trainable: p.value.requiresGrad=false

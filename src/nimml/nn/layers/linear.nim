@@ -23,6 +23,16 @@ proc dense*(inF, outF: int, name = ""): DenseLayer =
   setStableKey(result.pW, paramStableKey(prefix, "W"))
   setStableKey(result.pB, paramStableKey(prefix, "b"))
 
+proc tieDenseWeight*(target,source: DenseLayer) =
+  ## Explicit shared Parameter; call before configure or creating forward graphs.
+  if target==nil or source==nil or target.pW==nil or source.pW==nil or
+      target.pB==nil or target.W.shape!=source.W.shape or
+      target.autogradBound or source.autogradBound:
+    raise newException(ValueError,"incompatible or bound Dense weight tie")
+  target.pW=source.pW
+  target.W=source.pW.value
+  installParameterSlots(target,[target.pW,target.pB])
+
 proc forwardDenseCtx(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   let ctx = DenseCtx(cacheX: x)
   # y = xW + b  (manuel : pas de graphe autograd sur params)
@@ -36,8 +46,9 @@ proc backwardDenseCtx(l: DenseLayer, ctx: LayerCtx, gy: Tensor): Tensor =
   let x = c.cacheX
   var xT = empty([x.shape[1], x.shape[0]])
   transpose2D(xT, x)
-  matmulAccum(l.grads[0], xT, gy)
-  addBiasRowsGradPS(l.grads[1].basePtr, gy.basePtr, gy.shape[0], gy.shape[1])
+  if l.pW.trainable: matmulAccum(l.grads[0], xT, gy)
+  if l.pB.trainable:
+    addBiasRowsGradPS(l.grads[1].basePtr, gy.basePtr, gy.shape[0], gy.shape[1])
   # gx dim = inF = W.shape[0] (correctif revue)
   var gx = zeros([x.shape[0], l.W.shape[0]])
   matmulBA(gx, gy, l.W)

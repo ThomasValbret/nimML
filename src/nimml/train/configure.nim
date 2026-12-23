@@ -40,36 +40,20 @@ proc requireSetup*(m: Model): ModelSetup =
       "modèle non configuré ; appelez configure(model, opt, loss, ...) d'abord")
   s
 
-proc installScratchAsGrads(m: Model, s: ModelSetup) =
-  ## Branche les miroirs préparés sur chaque `Layer.grads` (réemploi par trainStep).
-  ## Couches canoniques : le scratch devient aussi `Parameter.grad` / `value.grad`.
-  var i = 0
-  for l in m.layers:
-    for j in 0..<l.grads.len:
-      if i >= s.scratch.len: return
-      if s.scratch[i] != nil:
-        l.grads[j] = s.scratch[i]
-        if j < l.parameters.len and l.parameters[j] != nil:
-          l.parameters[j].grad = s.scratch[i]
-          if l.parameters[j].value != nil:
-            l.parameters[j].value.grad = s.scratch[i]
-      inc i
-
 proc prepareScratch(m: Model, s: ModelSetup) =
-  ## Réserve des miroirs de gradients, une arène trainStep, et préchauffe
-  ## l'état optimiseur (moments) — sans changer la sémantique numérique.
+  ## Reuse the durable buffers instead of replacing aliases in child layers
+  ## or installing independent scratch buffers for shared Parameters.
   s.scratch.setLen(0)
   s.arena = nil
+  let slots=m.trainingSlots
+  if s.opt!=nil:
+    bindTrainingLayout(s.opt,slots.physical,slots.ownerIndices)
   if not s.prepareOptimizations: return
-  let ps = m.params
-  s.scratch = newSeq[Tensor](ps.len)
-  for i, p in ps:
-    if p != nil:
-      s.scratch[i] = zeros(p.shape)
-  installScratchAsGrads(m, s)
-  s.arena = TrainArena(work: @[])
-  if s.opt != nil:
-    warmState(s.opt, ps)
+  zeroModelGrads(m)
+  s.scratch=m.grads
+  s.arena=TrainArena(work: @[])
+  if s.opt!=nil:
+    warmState(s.opt,slots.values)
 
 proc ensureArenaPred*(s: ModelSetup, shape: openArray[int]): Tensor =
   ## Réutilise / allonge predBuf de l'arène.

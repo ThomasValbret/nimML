@@ -161,6 +161,63 @@ proc uniqueParameters*(m: Model): seq[Parameter] =
   ## Deduplicate by runtime identity, not a possibly identical architecture name.
   collectUniqueParameters(m.parameters)
 
+type TrainingSlots* = object
+  ## Full physical slot numbering, with nil masks for aliases and frozen weights.
+  values*, grads*: seq[Tensor]
+  physical*: seq[Tensor]
+  ownerIndices*: seq[int]
+  canonical*: seq[Parameter]
+
+proc trainingSlots*(m: Model): TrainingSlots =
+  ## First owner wins, without compacting indices used by legacy checkpoints.
+  ## Explicit ties must share both weight and gradient; ambiguous views or
+  ## distinct Parameter wrappers over the same weight fail rather than corrupting state.
+  var ids=initTable[ParameterId,Parameter]()
+  var seen=initTable[pointer,int]()
+  var first:seq[int]
+  var allGrads:seq[Tensor]
+  for l in m.layers:
+    if l==nil or l.params.len!=l.grads.len or
+        (l.parameters.len!=0 and l.parameters.len!=l.params.len):
+      raise newException(ValueError,"inconsistent layer parameter slots")
+    for j,w in l.params:
+      let g=l.grads[j]
+      let param=if l.parameters.len==0: nil else: l.parameters[j]
+      let slot=result.physical.len
+      result.physical.add(w)
+      allGrads.add(g)
+      result.canonical.add(param)
+      result.ownerIndices.add(slot)
+      result.values.add(nil)
+      result.grads.add(nil)
+      if l.parameters.len!=0:
+        if param==nil or uint64(param.id)==0 or param.value!=w or param.grad!=g or w==nil or g==nil:
+          raise newException(ValueError,"canonical parameter aliases are inconsistent")
+        if ids.hasKey(param.id) and ids[param.id]!=param:
+          raise newException(ValueError,"duplicate ParameterId")
+        ids[param.id]=param
+      if w==nil:
+        if g!=nil: raise newException(ValueError,"gradient without weight")
+        continue
+      if g!=nil and (w.shape!=g.shape or not w.isContiguous or not g.isContiguous or sameBuffer(w,g)):
+        raise newException(ValueError,"invalid training weight/gradient")
+      let key=cast[pointer](w)
+      if seen.hasKey(key):
+        let owner=seen[key]
+        if allGrads[owner]!=g or result.canonical[owner]!=param:
+          raise newException(ValueError,"shared weight needs one canonical gradient and owner")
+        result.ownerIndices[slot]=owner
+        continue
+      for owner in first:
+        if sameBuffer(w,result.physical[owner]) or sameBuffer(w,allGrads[owner]) or
+            sameBuffer(g,result.physical[owner]) or sameBuffer(g,allGrads[owner]):
+          raise newException(ValueError,"ambiguous aliased training storage")
+      seen[key]=slot
+      first.add(slot)
+      if g!=nil and (param==nil or param.trainable):
+        result.values[slot]=w
+        result.grads[slot]=g
+
 proc layerStablePath*(m: Model, layerIndex: int): string =
   ## Sequential path segment for checkpoints: prefer unique `name`, else index.
   doAssert layerIndex >= 0 and layerIndex < m.layers.len
@@ -175,6 +232,7 @@ proc layerStablePath*(m: Model, layerIndex: int): string =
 
 proc assignModelStableKeys*(m: Model) =
   ## A shared parameter takes its first canonical owner path.
+  discard m.uniqueParameters # fail on conflicting process IDs before assigning keys
   var seen = initTable[ParameterId, bool]()
   var keys = initTable[string, bool]()
   for li, l in m.layers:

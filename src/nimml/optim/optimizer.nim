@@ -22,6 +22,9 @@ type
     t*: int
     stateM*: Table[int, Tensor]
     stateV*: Table[int, Tensor]
+    trainingLayout:seq[Tensor] ## Runtime model binding only, never persisted
+    trainingOwners:seq[int]
+    trainingBound:bool
 
   ## Instantané des moments (reprise / restore best).
   OptStateSnap* = object
@@ -50,6 +53,26 @@ proc adamw*(lr = 1e-3'f32, beta1 = 0.9'f32, beta2 = 0.999'f32,
 
 proc resetState*(o: Optimizer) =
   o.stateM.clear(); o.stateV.clear(); o.t = 0
+  o.trainingLayout.setLen(0); o.trainingOwners.setLen(0); o.trainingBound=false
+
+proc bindTrainingLayout*(o:Optimizer;physical:openArray[Tensor];owners:openArray[int]) =
+  ## The high-level model path pins a physical slot layout. Low-level
+  ## tensor-list calls keep their existing positional semantics.
+  if o==nil or physical.len!=owners.len:
+    raise newException(ValueError,"invalid optimizer training layout")
+  if o.trainingBound:
+    if o.trainingLayout.len!=physical.len or o.trainingOwners.len!=owners.len:
+      raise newException(ValueError,"optimizer layout changed; resetState required")
+    for i,w in physical:
+      if o.trainingLayout[i]!=w or o.trainingOwners[i]!=owners[i]:
+        raise newException(ValueError,"optimizer layout changed; resetState required")
+  for i,owner in owners:
+    if owner!=i and (o.stateM.hasKey(i) or o.stateV.hasKey(i)):
+      raise newException(ValueError,"optimizer has moments for alias slot; resetState required")
+  if not o.trainingBound:
+    o.trainingLayout= @physical
+    o.trainingOwners= @owners
+    o.trainingBound=true
 
 proc cloneStateTable(src: Table[int, Tensor]): Table[int, Tensor] =
   result = initTable[int, Tensor]()
@@ -86,7 +109,8 @@ proc warmState*(o: Optimizer, params: openArray[Tensor]) =
         o.stateM[k] = zeros(p.shape)
         o.stateV[k] = zeros(p.shape)
 
-proc validateStep(o: Optimizer; params,grads: openArray[Tensor]) =
+proc validateStep*(o: Optimizer; params,grads: openArray[Tensor]) =
+  if o==nil or params.len!=grads.len: raise newException(ValueError,"invalid optimizer step slots")
   for k,p in params:
     let g = grads[k]
     if p == nil or g == nil: continue
