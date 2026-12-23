@@ -9,6 +9,7 @@ type
   Scalar* = float32
   MemoryAccount* = ref object
     used*: Atomic[int]
+    peak*: Atomic[int] ## lifetime high-water mark of accounted reservations
   ThreadMemoryState* = object
     owner*: MemoryAccount
     used*: ptr Atomic[int]
@@ -90,7 +91,13 @@ proc newStorage*[T](n: int, alignment: int = DefaultAlign,
       if prev > tlMemory.limit - total:
         raise newException(MemoryLimitError,
           "limite mémoire du ExecutionContext dépassée (" & $tlMemory.limit & " octets)")
-      if account[].compareExchange(prev, prev + total): break
+      if account[].compareExchange(prev, prev + total):
+        if tlMemory.owner != nil:
+          let reserved = prev + total
+          var peak = tlMemory.owner.peak.load()
+          while peak < reserved:
+            if tlMemory.owner.peak.compareExchange(peak,reserved): break
+        break
   let raw = if zeroed: allocShared0(total) else: allocShared(total)
   if raw == nil:
     if account != nil:
