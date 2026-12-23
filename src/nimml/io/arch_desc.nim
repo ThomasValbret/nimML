@@ -10,7 +10,7 @@ import ../nn/architectures/mlp
 import ../nn/architectures/rnn
 import ../nn/architectures/cnn
 import ../nn/architectures/transformer/[blocks, models]
-import ../nn/layers/[position, feedforward, sequence_norm, rope]
+import ../nn/layers/[position, feedforward, sequence_norm, rope, convolution, flatten, sequence_linear]
 
 proc checkArch(ok: bool, msg: string) =
   if not ok: raise newException(ValueError, msg)
@@ -145,6 +145,16 @@ proc describeLayer*(l: Layer): JsonNode =
       "act": denseActName(d.act),
       "name": d.name
     }
+  if l of ConvLayer:
+    let c=ConvLayer(l)
+    return %*{"type":"convolution","inC":c.inC,"outC":c.outC,
+      "kH":c.kH,"kW":c.kW,"sH":c.sH,"sW":c.sW,"pH":c.pH,"pW":c.pW,
+      "is1d":c.is1d,"kernel": $c.kernel,"name":c.name}
+  if l of FlattenLayer:
+    return %*{"type":"flatten","name":l.name}
+  if l of SeqLinearLayer and not (l of TiedLmHeadLayer):
+    let s=SeqLinearLayer(l)
+    return %*{"type":"seqLinear","in":s.inF,"out":s.outF,"name":s.name}
   if l of ActivationLayer:
     let a = ActivationLayer(l)
     checkArch(a.actName.len > 0, "ActivationLayer sans actName")
@@ -222,6 +232,23 @@ proc rebuildLayer*(node: JsonNode): Layer =
   of "denseFused":
     let act = if node.hasKey("act"): parseDenseAct(node["act"].getStr()) else: daRelu
     Layer(denseFused(node["in"].getInt(), node["out"].getInt(), act, name))
+  of "convolution":
+    var kernel=ckAuto
+    var found=false
+    for k in ConvKernel:
+      if $k==node["kernel"].getStr(): kernel=k; found=true
+    checkArch(found,"unknown convolution kernel")
+    if node["is1d"].getBool():
+      checkArch(node["kH"].getInt()==1 and node["sH"].getInt()==1 and node["pH"].getInt()==0,
+        "invalid Conv1D descriptor")
+      Layer(conv1d(node["inC"].getInt(),node["outC"].getInt(),node["kW"].getInt(),
+        node["sW"].getInt(),node["pW"].getInt(),name,kernel))
+    else:
+      Layer(conv2d(node["inC"].getInt(),node["outC"].getInt(),node["kH"].getInt(),
+        node["kW"].getInt(),node["sH"].getInt(),node["sW"].getInt(),
+        node["pH"].getInt(),node["pW"].getInt(),name,kernel))
+  of "flatten": Layer(flatten(name))
+  of "seqLinear": Layer(seqLinear(node["in"].getInt(),node["out"].getInt(),name))
   of "activation":
     Layer(activationLayer(node["act"].getStr(), name))
   of "dropout":

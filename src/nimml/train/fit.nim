@@ -172,6 +172,12 @@ proc graphObjective*(loss:Loss;weight=1.0'f32):GraphObjective =
 proc validateGraphTarget(loss:Loss;pred,target:Tensor) =
   if pred==nil or target==nil or pred.numel==0 or target.numel==0:
     raise newException(ValueError,"empty graph target or prediction")
+  for i in 0..<pred.numel:
+    let v=float64(pred.basePtr[i])
+    if classify(v) in {fcNan,fcInf,fcNegInf}:
+      raise newException(ValueError,"nonfinite graph prediction")
+    if loss.kind==lBCE and (v<0 or v>1):
+      raise newException(ValueError,"graph BCE prediction outside [0,1]")
   case loss.kind
   of lMSE,lBCE,lBCElogits:
     if pred.shape!=target.shape: raise newException(ValueError,"graph target shape mismatch")
@@ -198,6 +204,9 @@ proc trainGraphStep*(model:Model;inputs,targets:Table[string,Tensor];
   ## Named multi-I/O training. Sum weight_i * mean_loss_i (no hidden
   ## normalization). One backward and one unique-owner optimizer step.
   if model==nil or model.graph==nil: raise newException(ValueError,"named graph required")
+  if accumIndex<0 or classify(clipMax) in {fcNan,fcInf,fcNegInf} or clipMax<0 or
+      classify(accumScale) in {fcNan,fcInf,fcNegInf} or accumScale<0:
+    raise newException(ValueError,"invalid named graph training controls")
   let g=model.graph
   if targets.len!=g.outputs.len or objectives.len!=g.outputs.len:
     raise newException(ValueError,"graph objective/target count mismatch")
@@ -229,7 +238,10 @@ proc trainGraphStep*(model:Model;inputs,targets:Table[string,Tensor];
       let target=targets[name].contiguous
       let pred=outputs[name].contiguous
       validateGraphTarget(obj.loss,pred,target)
-      let lt=computeLossTensor(obj.loss,pred,target)
+      var lt:Tensor
+      if mode==dmManual:
+        noGrad: lt=computeLossTensor(obj.loss,pred,target)
+      else: lt=computeLossTensor(obj.loss,pred,target)
       let value=float64(lt.basePtr[0])
       if classify(value) in {fcNan,fcInf,fcNegInf}:
         raise newException(ValueError,"nonfinite graph head loss")
@@ -238,11 +250,16 @@ proc trainGraphStep*(model:Model;inputs,targets:Table[string,Tensor];
       if mode==dmManual:
         let grad=computeGrad(obj.loss,pred,target)
         seeds[name]=scale(grad,obj.weight)
+        for i in 0..<grad.numel:
+          if classify(seeds[name].basePtr[i]) in {fcNan,fcInf,fcNegInf}:
+            raise newException(ValueError,"nonfinite graph head gradient")
       else:
         let term=scale(lt,obj.weight)
         combined=if combined==nil: term else: add(combined,term)
     if classify(result.totalLoss) in {fcNan,fcInf,fcNegInf}:
       raise newException(ValueError,"nonfinite total graph loss")
+    if mode==dmAutograd and classify(combined.basePtr[0]) in {fcNan,fcInf,fcNegInf}:
+      raise newException(ValueError,"nonfinite combined graph loss")
     if accumIndex==0: zeroModelGrads(model)
     if mode==dmManual: discard backward(model,seeds)
     elif combined.requiresGrad: backward(combined)

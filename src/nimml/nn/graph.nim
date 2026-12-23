@@ -86,6 +86,8 @@ proc addNode(g: GraphBuilder; kind: NodeKind; name: string;
 proc input*(g: GraphBuilder; name = "input";
             shape: openArray[int] = []): PortRef =
   ## Declare a graph input. Optional `shape` is a hint checked on forward.
+  for d in shape:
+    if d<0: graphError("negative dimension in shape hint")
   addNode(g, nkInput, name, nil, @[], @shape)
 
 proc node*(g: GraphBuilder; layer: Layer; input: PortRef;
