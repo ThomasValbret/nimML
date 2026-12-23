@@ -10,7 +10,7 @@ import ../nn/architectures/mlp
 import ../nn/architectures/rnn
 import ../nn/architectures/cnn
 import ../nn/architectures/transformer/[blocks, models]
-import ../nn/layers/[position, feedforward, sequence_norm, rope]
+import ../nn/layers/[position, feedforward, sequence_norm, rope, convolution, flatten, sequence_linear]
 
 proc checkArch(ok: bool, msg: string) =
   if not ok: raise newException(ValueError, msg)
@@ -145,6 +145,16 @@ proc describeLayer*(l: Layer): JsonNode =
       "act": denseActName(d.act),
       "name": d.name
     }
+  if l of ConvLayer:
+    let c=ConvLayer(l)
+    return %*{"type":"convolution","inC":c.inC,"outC":c.outC,
+      "kH":c.kH,"kW":c.kW,"sH":c.sH,"sW":c.sW,"pH":c.pH,"pW":c.pW,
+      "is1d":c.is1d,"kernel": $c.kernel,"name":c.name}
+  if l of FlattenLayer:
+    return %*{"type":"flatten","name":l.name}
+  if l of SeqLinearLayer and not (l of TiedLmHeadLayer):
+    let s=SeqLinearLayer(l)
+    return %*{"type":"seqLinear","in":s.inF,"out":s.outF,"name":s.name}
   if l of ActivationLayer:
     let a = ActivationLayer(l)
     checkArch(a.actName.len > 0, "ActivationLayer sans actName")
@@ -222,6 +232,23 @@ proc rebuildLayer*(node: JsonNode): Layer =
   of "denseFused":
     let act = if node.hasKey("act"): parseDenseAct(node["act"].getStr()) else: daRelu
     Layer(denseFused(node["in"].getInt(), node["out"].getInt(), act, name))
+  of "convolution":
+    var kernel=ckAuto
+    var found=false
+    for k in ConvKernel:
+      if $k==node["kernel"].getStr(): kernel=k; found=true
+    checkArch(found,"unknown convolution kernel")
+    if node["is1d"].getBool():
+      checkArch(node["kH"].getInt()==1 and node["sH"].getInt()==1 and node["pH"].getInt()==0,
+        "invalid Conv1D descriptor")
+      Layer(conv1d(node["inC"].getInt(),node["outC"].getInt(),node["kW"].getInt(),
+        node["sW"].getInt(),node["pW"].getInt(),name,kernel))
+    else:
+      Layer(conv2d(node["inC"].getInt(),node["outC"].getInt(),node["kH"].getInt(),
+        node["kW"].getInt(),node["sH"].getInt(),node["sW"].getInt(),
+        node["pH"].getInt(),node["pW"].getInt(),name,kernel))
+  of "flatten": Layer(flatten(name))
+  of "seqLinear": Layer(seqLinear(node["in"].getInt(),node["out"].getInt(),name))
   of "activation":
     Layer(activationLayer(node["act"].getStr(), name))
   of "dropout":
@@ -263,12 +290,21 @@ proc describeGraph(m: Model): JsonNode =
   checkArch(g != nil, "describeGraph: pas de graphe")
   var layerIdByIndex = newSeq[string](g.uniqueLayers.len)
   var layers = newJArray()
+  var denseOwners=initTable[ParameterId,string]()
   for i, layer in g.uniqueLayers:
     let id = graphLayerDescId(m, layer)
     layerIdByIndex[i] = id
     var node = describeLayer(layer)
     node["id"] = %id
     node["name"] = %id ## align rebuild Layer.name with stable path id
+    if layer of DenseLayer:
+      let d=DenseLayer(layer)
+      if d.pW!=nil and d.pB!=nil:
+        if denseOwners.hasKey(d.pW.id):
+          node["denseWeightOwner"] = %denseOwners[d.pW.id]
+        else: denseOwners[d.pW.id]=id
+        if not d.pW.trainable or not d.pB.trainable:
+          node["denseTrainable"] = %*[d.pW.trainable,d.pB.trainable]
     layers.add(node)
 
   proc layerIdOf(layer: Layer): string =
@@ -278,7 +314,9 @@ proc describeGraph(m: Model): JsonNode =
 
   var inputs = newJArray()
   for id in g.inputs:
-    inputs.add(%*{"name": g.nodes[id].name})
+    var j = %*{"name":g.nodes[id].name}
+    if g.nodes[id].shapeHint.len>0: j["shape"] = %g.nodes[id].shapeHint
+    inputs.add(j)
 
   var nodes = newJArray()
   for id in g.order:
@@ -306,6 +344,7 @@ proc describeGraph(m: Model): JsonNode =
       j["inputs"] = preds
     else:
       discard
+    if n.shapeHint.len>0: j["shape"] = %n.shapeHint
     nodes.add(j)
 
   var outputs = newJArray()
@@ -341,13 +380,35 @@ proc rebuildGraph(arch: JsonNode): Model =
     let id = node["id"].getStr()
     checkArch(not layersById.hasKey(id), "graph: layer id dupliqué '" & id & "'")
     layersById[id] = rebuildLayer(node)
+    if node.hasKey("denseWeightOwner"):
+      let owner=node["denseWeightOwner"].getStr()
+      checkArch(owner!=id and layersById.hasKey(owner),"graph: invalid Dense weight owner")
+      checkArch(layersById[id] of DenseLayer and layersById[owner] of DenseLayer,
+        "graph: Dense tie requires Dense layers")
+      tieDenseWeight(DenseLayer(layersById[id]),DenseLayer(layersById[owner]))
+    if node.hasKey("denseTrainable"):
+      let mask=node["denseTrainable"]
+      checkArch(layersById[id] of DenseLayer and mask.kind==JArray and mask.len==2 and
+        mask[0].kind==JBool and mask[1].kind==JBool,"graph: invalid Dense trainable mask")
+      let d=DenseLayer(layersById[id])
+      if node.hasKey("denseWeightOwner"):
+        checkArch(d.pW.trainable==mask[0].getBool(),"graph: conflicting tied freeze mask")
+      else: setParameterTrainable(d.pW,mask[0].getBool())
+      setParameterTrainable(d.pB,mask[1].getBool())
+
+  proc shapeHint(j:JsonNode):seq[int] =
+    if j.hasKey("shape"):
+      checkArch(j["shape"].kind==JArray,"graph: invalid shape hint")
+      for dim in j["shape"]:
+        checkArch(dim.kind==JInt and dim.getInt()>=0,"graph: invalid shape dimension")
+        result.add(dim.getInt())
 
   let gname = if arch.hasKey("name"): arch["name"].getStr() else: "Graph"
   let g = graph(gname)
   var ports = initTable[string, PortRef]()
   for inp in arch["inputs"]:
     let name = inp["name"].getStr()
-    ports[name] = g.input(name)
+    ports[name] = g.input(name,shapeHint(inp))
 
   proc readPreds(node: JsonNode): seq[PortRef] =
     checkArch(node.hasKey("inputs"), "graph node: inputs manquant")
@@ -356,6 +417,7 @@ proc rebuildGraph(arch: JsonNode): Model =
                 "graph: edge attend [nodeId, port]")
       let src = edge[0].getStr()
       checkArch(ports.hasKey(src), "graph: port source inconnu '" & src & "'")
+      checkArch(edge[1].getStr()==ports[src].port,"graph: unknown source port")
       result.add(ports[src])
 
   for node in arch["nodes"]:
@@ -382,6 +444,7 @@ proc rebuildGraph(arch: JsonNode): Model =
       ports[id] = g.concat(preds, axis, name = id)
     else:
       raise newException(ValueError, "graph op inconnu: " & op)
+    setGraphShapeHint(g,ports[id],shapeHint(node))
 
   for o in arch["outputs"]:
     let name = o["name"].getStr()
@@ -389,9 +452,19 @@ proc rebuildGraph(arch: JsonNode): Model =
               "graph output: from [nodeId, port] requis")
     let src = o["from"][0].getStr()
     checkArch(ports.hasKey(src), "graph output: source inconnue '" & src & "'")
+    checkArch(o["from"][1].getStr()==ports[src].port,"graph output: unknown source port")
     discard g.output(ports[src], name = name)
 
   result = build(g)
+  # Preserve checkpoint flat slot order even when topological node order differs.
+  checkArch(result.layers.len==layersById.len,"graph: unused layer declaration")
+  var ordered:seq[Layer]
+  for node in arch["layers"]:
+    let l=layersById[node["id"].getStr()]
+    checkArch(l in result.layers,"graph: unused layer declaration")
+    ordered.add(l)
+  result.layers=ordered
+  result.graph.uniqueLayers=ordered
 
 proc architectureDesc*(m: Model): JsonNode =
   ## Descripteur suffisant pour `rebuildFromDesc`.

@@ -98,3 +98,5 @@ and [structured Omnitest evidence](INDEPENDENT_ORACLE_CAMPAIGN.md).
 This is a bounded first migration of high-level training and Dense ties,
 not completion of every architecture's Parameter conversion or a stable-key
 optimizer wire-format migration.
+
+Lot 38: [composable neural graphs and named multi-objective training](GRAPH_COMPOSITION.md).

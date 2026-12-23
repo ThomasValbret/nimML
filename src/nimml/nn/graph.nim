@@ -29,7 +29,7 @@ type
     layer*: Layer ## nkLayer only; shared by object identity across nodes
     preds*: seq[PortRef]
     outPort*: string
-    shapeHint*: seq[int] ## optional rank/shape hint (inputs)
+    shapeHint*: seq[int] ## optional exact producer shape constraint
     axis*: int ## nkConcat
 
   GraphRun* = ref object
@@ -86,6 +86,8 @@ proc addNode(g: GraphBuilder; kind: NodeKind; name: string;
 proc input*(g: GraphBuilder; name = "input";
             shape: openArray[int] = []): PortRef =
   ## Declare a graph input. Optional `shape` is a hint checked on forward.
+  for d in shape:
+    if d<0: graphError("negative dimension in shape hint")
   addNode(g, nkInput, name, nil, @[], @shape)
 
 proc node*(g: GraphBuilder; layer: Layer; input: PortRef;
@@ -100,7 +102,7 @@ proc node*(g: GraphBuilder; layer: Layer; input: PortRef;
   addNode(g, nkLayer, n, layer, @[input])
 
 proc add*(g: GraphBuilder; a, b: PortRef; name = ""): PortRef =
-  ## Elementwise add (broadcast-capable via Tensor.add).
+  ## Elementwise add with identical input shapes.
   let n = if name.len > 0: name else: "add_" & $g.nodes.len
   addNode(g, nkAdd, n, nil, @[a, b])
 
@@ -130,6 +132,82 @@ proc resolvePort(g: GraphBuilder; p: PortRef; ctx: string) =
   if p.port != prod.outPort:
     graphError(ctx & ": missing port '" & p.port & "' on node '" &
                prod.name & "' (have '" & prod.outPort & "')")
+
+proc setGraphShapeHint*(g:GraphBuilder;p:PortRef;shape:openArray[int]) =
+  ## Exact shape constraint on a producer. Never silently replace a contract.
+  ensureOpen(g)
+  resolvePort(g,p,"shape hint")
+  if g.nodes[p.node].kind==nkOutput:
+    graphError("shape hint must constrain a producer, not an output declaration")
+  for d in shape:
+    if d<0: graphError("negative dimension in shape hint")
+  if shape.len==0: return
+  let old=g.nodes[p.node].shapeHint
+  if old.len>0 and old!= @shape: graphError("conflicting shape hints")
+  g.nodes[p.node].shapeHint= @shape
+
+proc inlineGraph*(g:GraphBuilder;fragment:CompiledGraph;
+                  bindings:Table[string,PortRef];prefix:string):Table[string,PortRef] =
+  ## Flatten a compiled fragment into a parent DAG, sharing Layer objects
+  ## deliberately. Prefix internal node names; return named fragment outputs.
+  ## Stage every change so a failed binding leaves the parent builder intact.
+  if g==nil or fragment==nil or prefix.len==0:
+    graphError("invalid graph fragment or namespace")
+  ensureOpen(g)
+  if bindings.len!=fragment.inputs.len:
+    graphError("fragment input binding count mismatch")
+  let staged=graph(g.name)
+  for n in g.nodes:
+    staged.nodes.add(n)
+    staged.nameToId[n.name]=n.id
+  var mapped=initTable[int,PortRef]()
+  for id in fragment.inputs:
+    let n=fragment.nodes[id]
+    if not bindings.hasKey(n.name):
+      graphError("missing fragment input '" & n.name & "'")
+    let bound=bindings[n.name]
+    resolvePort(g,bound,"fragment input")
+    if g.nodes[bound.node].kind==nkOutput:
+      graphError("cannot bind fragment to an output declaration")
+    setGraphShapeHint(staged,bound,n.shapeHint)
+    mapped[id]=bound
+  result=initTable[string,PortRef]()
+  for id in fragment.order:
+    let n=fragment.nodes[id]
+    if n.kind==nkInput: continue
+    var preds:seq[PortRef]
+    for pred in n.preds:
+      if not mapped.hasKey(pred.node) or pred.port!=fragment.nodes[pred.node].outPort:
+        graphError("invalid fragment dependency")
+      preds.add(mapped[pred.node])
+    let name=prefix & "." & n.name
+    var inserted:PortRef
+    case n.kind
+    of nkInput: discard
+    of nkOutput:
+      if preds.len!=1: graphError("invalid fragment output")
+      inserted=preds[0]
+      result[n.name]=inserted
+    of nkLayer:
+      if n.layer==nil or preds.len!=1: graphError("invalid fragment layer")
+      # Only explicitly safe context-owning layers may be used repeatedly.
+      # Legacy single-cache layers need distinct instances.
+      for old in staged.nodes:
+        if old.kind==nkLayer and old.layer==n.layer and not n.layer.parallelGraphSafe():
+          graphError("reused fragment layer lacks reentrant graph contract: " & n.name)
+      inserted=staged.node(n.layer,preds[0],name)
+    of nkAdd:
+      if preds.len!=2: graphError("invalid fragment add")
+      inserted=staged.add(preds[0],preds[1],name)
+    of nkMul:
+      if preds.len!=2: graphError("invalid fragment mul")
+      inserted=staged.mul(preds[0],preds[1],name)
+    of nkConcat: inserted=staged.concat(preds,n.axis,name)
+    setGraphShapeHint(staged,inserted,n.shapeHint)
+    mapped[id]=inserted
+  if result.len!=fragment.outputs.len: graphError("invalid fragment outputs")
+  g.nodes=move(staged.nodes)
+  g.nameToId=move(staged.nameToId)
 
 proc topoSort(nodes: seq[GraphNode]): seq[int] =
   let n = nodes.len
@@ -316,6 +394,7 @@ proc concatTensors(xs: seq[Tensor]; axis: int; nodeName: string): Tensor =
       if t.shape[d] != xs[0].shape[d]:
         graphError("concat '" & nodeName &
                    "': shape mismatch on non-concat dim " & $d)
+    if t.shape[axis]>high(int)-axisLen: graphError("concat axis overflow")
     axisLen += t.shape[axis]
   outShape[axis] = axisLen
   result = empty(outShape)
@@ -389,6 +468,8 @@ proc nodeWork(g:CompiledGraph; run:GraphRun; id:int):float64 =
 proc runForward(g: CompiledGraph; inputs: Table[string, Tensor];
                 useAutograd: bool): Table[string, Tensor] =
   ## Execute the DAG; keys are input / output node names.
+  # Never backpropagate through a stale successful run after a failed forward.
+  g.lastRun=nil
   for id in g.inputs:
     let name = g.nodes[id].name
     if not inputs.hasKey(name):
@@ -406,6 +487,7 @@ proc runForward(g: CompiledGraph; inputs: Table[string, Tensor];
   for id in g.inputs:
     let node = g.nodes[id]
     let x = inputs[node.name]
+    if x==nil: graphError("nil input '" & node.name & "'")
     if node.shapeHint.len > 0 and x.shape != node.shapeHint:
       graphError("input '" & node.name & "': shape " & $x.shape &
                  " != hint " & $node.shapeHint)
@@ -456,6 +538,9 @@ proc runForward(g: CompiledGraph; inputs: Table[string, Tensor];
       run.values[id] = concatForward(xs, node.axis, node.name, useAutograd)
     of nkOutput:
       run.values[id] = readPred(run, g.nodes, node.preds[0])
+    if run.values[id]==nil: graphError("nil output at '" & node.name & "'")
+    if node.shapeHint.len>0 and run.values[id].shape!=node.shapeHint:
+      graphError("producer shape mismatch at '" & node.name & "'")
 
   var i=0
   let capacity=parallelCapacity()
@@ -510,11 +595,20 @@ proc runBackward(g: CompiledGraph;
   ## Manual topo backward from named output grads → named input grads.
   if g.lastRun.isNil:
     graphError("backward without forward")
+  let run = g.lastRun
+  if gys.len!=g.outputs.len: graphError("output gradient count mismatch")
   for id in g.outputs:
     let name = g.nodes[id].name
     if not gys.hasKey(name):
       graphError("missing output grad '" & name & "'")
-  let run = g.lastRun
+    let gy=gys[name]
+    if gy==nil or gy.shape!=run.values[id].shape:
+      graphError("output gradient shape mismatch at '" & name & "'")
+  for node in g.nodes:
+    if node.kind==nkLayer and (node.layer.autogradBound or run.ctxs[node.id]==nil):
+      graphError("manual backward requires a manual forward at '" & node.name & "'")
+  # Consume before mutating gradients. A failed backward cannot reuse caches.
+  g.lastRun=nil
   var grads = newSeq[Tensor](g.nodes.len)
   for id in g.outputs:
     grads[id] = gys[g.nodes[id].name]

@@ -7,9 +7,10 @@
 ##   → `Tensor.backward` → accumulation dans `Parameter.grad` (= `Layer.grads` pour
 ##   couches migrées) → `optimizer.step`. Legacy non migré : scratch + `param.grad`.
 ## Un seul mode par run; couches mixtes → `assertUniformDiffMode` / `configure` lèvent.
-import std/[math, times, monotimes, strformat, strutils]
+import std/[math, times, monotimes, strformat, strutils, tables]
 import ../core/[alloc, tensor, autograd]
 import ../optim/[optimizer, schedulers]
+import ../ops/elementwise
 import ../data/dataloader
 import ../nn/model
 import ../nn/layer
@@ -154,6 +155,124 @@ proc trainStep*(model: Model, xb, yb: Tensor, loss: Loss, opt: Optimizer,
       if sc == 0.0'f32 and accumN > 1:
         sc = 1.0'f32 / Scalar(accumIndex + 1)
       stepModelParameters(model,opt,clipMax,sc)
+
+type
+  GraphObjective* = object
+    loss*:Loss
+    weight*:Scalar
+  GraphStepResult* = object
+    totalLoss*:float64
+    headLosses*:Table[string,float64]
+
+proc graphObjective*(loss:Loss;weight=1.0'f32):GraphObjective =
+  if classify(weight) in {fcNan,fcInf,fcNegInf} or weight<=0:
+    raise newException(ValueError,"graph objective requires finite positive weight")
+  if loss.kind==lFocal and (classify(loss.gamma) in {fcNan,fcInf,fcNegInf} or
+      classify(loss.alpha) in {fcNan,fcInf,fcNegInf} or loss.gamma<0 or loss.alpha<0):
+    raise newException(ValueError,"invalid graph focal objective")
+  GraphObjective(loss:loss,weight:weight)
+
+proc validateGraphTarget(loss:Loss;pred,target:Tensor) =
+  if pred==nil or target==nil or pred.numel==0 or target.numel==0:
+    raise newException(ValueError,"empty graph target or prediction")
+  for i in 0..<pred.numel:
+    let v=float64(pred.basePtr[i])
+    if classify(v) in {fcNan,fcInf,fcNegInf}:
+      raise newException(ValueError,"nonfinite graph prediction")
+    if loss.kind==lBCE and (v<0 or v>1):
+      raise newException(ValueError,"graph BCE prediction outside [0,1]")
+  case loss.kind
+  of lMSE,lBCE,lBCElogits:
+    if pred.shape!=target.shape: raise newException(ValueError,"graph target shape mismatch")
+  of lCCE,lFocal:
+    if pred.shape.len!=2 or target.shape.len notin [1,2] or
+        target.shape[0]!=pred.shape[0] or (target.shape.len==2 and target.shape[1]!=1):
+      raise newException(ValueError,"graph classification target shape mismatch")
+    for i in 0..<target.numel:
+      let v=float64(target.basePtr[i])
+      if classify(v) in {fcNan,fcInf,fcNegInf} or v<0 or v>=float64(pred.shape[1]) or floor(v)!=v:
+        raise newException(ValueError,"invalid graph class label")
+  of lMaskedToken:
+    raise newException(ValueError,"masked-token loss not supported by named graph trainer")
+  for i in 0..<target.numel:
+    let v=float64(target.basePtr[i])
+    if classify(v) in {fcNan,fcInf,fcNegInf}:
+      raise newException(ValueError,"nonfinite graph target")
+    if loss.kind in {lBCE,lBCElogits} and (v<0 or v>1):
+      raise newException(ValueError,"binary graph target outside [0,1]")
+
+proc trainGraphStep*(model:Model;inputs,targets:Table[string,Tensor];
+    objectives:Table[string,GraphObjective];opt:Optimizer;mode=dmManual;
+    clipMax=0.0'f32;accumIndex=0;doStep=true;accumScale=0.0'f32):GraphStepResult =
+  ## Named multi-I/O training. Sum weight_i * mean_loss_i (no hidden
+  ## normalization). One backward and one unique-owner optimizer step.
+  if model==nil or model.graph==nil: raise newException(ValueError,"named graph required")
+  if accumIndex<0 or classify(clipMax) in {fcNan,fcInf,fcNegInf} or clipMax<0 or
+      classify(accumScale) in {fcNan,fcInf,fcNegInf} or accumScale<0:
+    raise newException(ValueError,"invalid named graph training controls")
+  let g=model.graph
+  if targets.len!=g.outputs.len or objectives.len!=g.outputs.len:
+    raise newException(ValueError,"graph objective/target count mismatch")
+  for id in g.outputs:
+    let name=g.nodes[id].name
+    if not targets.hasKey(name) or not objectives.hasKey(name):
+      raise newException(ValueError,"missing graph objective/target: " & name)
+    let obj=objectives[name]
+    discard graphObjective(obj.loss,obj.weight)
+    if obj.loss.kind==lMaskedToken:
+      raise newException(ValueError,"masked-token loss not supported by named graph trainer")
+  assertUniformDiffMode(model)
+  if mode==dmManual and model.hasAutogradBound:
+    raise newException(ValueError,"manual graph step requires unbound layers")
+  let slots=model.trainingSlots
+  bindTrainingLayout(opt,slots.physical,slots.ownerIndices)
+  if mode==dmAutograd and not model.hasAutogradBound: bindAutograd(model)
+  result.headLosses=initTable[string,float64]()
+  try:
+    let outputs=forward(model,inputs)
+    var seeds=initTable[string,Tensor]()
+    var combined:Tensor
+    # Stable graph output order, independent of hash-table insertion order.
+    # Validate all heads and stage their gradients before touching durable grads.
+    for id in g.outputs:
+      let name=g.nodes[id].name
+      let obj=objectives[name]
+      if targets[name]==nil: raise newException(ValueError,"nil graph target")
+      let target=targets[name].contiguous
+      let pred=outputs[name].contiguous
+      validateGraphTarget(obj.loss,pred,target)
+      var lt:Tensor
+      if mode==dmManual:
+        noGrad: lt=computeLossTensor(obj.loss,pred,target)
+      else: lt=computeLossTensor(obj.loss,pred,target)
+      let value=float64(lt.basePtr[0])
+      if classify(value) in {fcNan,fcInf,fcNegInf}:
+        raise newException(ValueError,"nonfinite graph head loss")
+      result.headLosses[name]=value
+      result.totalLoss+=float64(obj.weight)*value
+      if mode==dmManual:
+        let grad=computeGrad(obj.loss,pred,target)
+        seeds[name]=scale(grad,obj.weight)
+        for i in 0..<grad.numel:
+          if classify(seeds[name].basePtr[i]) in {fcNan,fcInf,fcNegInf}:
+            raise newException(ValueError,"nonfinite graph head gradient")
+      else:
+        let term=scale(lt,obj.weight)
+        combined=if combined==nil: term else: add(combined,term)
+    if classify(result.totalLoss) in {fcNan,fcInf,fcNegInf}:
+      raise newException(ValueError,"nonfinite total graph loss")
+    if mode==dmAutograd and classify(combined.basePtr[0]) in {fcNan,fcInf,fcNegInf}:
+      raise newException(ValueError,"nonfinite combined graph loss")
+    if accumIndex==0: zeroModelGrads(model)
+    if mode==dmManual: discard backward(model,seeds)
+    elif combined.requiresGrad: backward(combined)
+    if doStep:
+      var sc=accumScale
+      if sc==0.0'f32 and accumStepsOf(model)>1:
+        sc=1.0'f32/Scalar(accumIndex+1)
+      stepModelParameters(model,opt,clipMax,sc)
+  finally:
+    g.lastRun=nil
 
 proc ensureCallbacks(cbs: var seq[Callback], valDl: DataLoader,
                      earlyStopPatience: int, earlyStopMinDelta: float32,
