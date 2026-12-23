@@ -1,0 +1,76 @@
+{
+  "number": 1527,
+  "version": "e2201b51c3d4d076a5e7f9239706e4e789a11ef0",
+  "commands": [
+    [
+      "bash",
+      "tools/run_mixed_precision.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_mixed_precision.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_mixed_precision.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "release",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "bounds",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "sanitize",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_classic_audit.sh"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
