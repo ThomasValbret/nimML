@@ -3,6 +3,7 @@
 ## THP désactivé sur allocShared — backend mmap dédié à qualifier.
 ## Limite mémoire optionnelle via TLS (ExecutionContext.memoryLimit).
 import std/[atomics, posix]
+import ./float16
 
 type
   Scalar* = float32
@@ -71,7 +72,7 @@ type
 
 proc newStorage*[T](n: int, alignment: int = DefaultAlign,
                     zeroed: bool = true; countAllocation = true): Storage[T] =
-  when not (T is float32 or T is float64 or T is int64 or T is int32 or T is int8 or T is bool):
+  when not (T is float32 or T is float64 or T is int64 or T is int32 or T is int8 or T is bool or T is Float16 or T is BFloat16):
     {.error: "unsupported Storage element type".}
   if n < 0 or alignment < sizeof(T) or (alignment and (alignment - 1)) != 0:
     raise newException(ValueError, "taille ou alignement invalide")

@@ -1,6 +1,9 @@
 ## Dtypes runtime (IO / manifeste) et métadonnées Device / Layout.
 ## Le hot path reste monomorphisé via `TensorOf[T]` (voir `tensor.nim`).
 
+import ./float16
+export float16
+
 type
   DType* = enum
     dtFloat64
@@ -30,6 +33,8 @@ const
 proc dtypeOf*(T: typedesc): DType =
   when T is float64: dtFloat64
   elif T is float32: dtFloat32
+  elif T is Float16: dtFloat16
+  elif T is BFloat16: dtBFloat16
   elif T is int64: dtInt64
   elif T is int32: dtInt32
   elif T is int8: dtInt8
