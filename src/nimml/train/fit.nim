@@ -167,6 +167,9 @@ type
 proc graphObjective*(loss:Loss;weight=1.0'f32):GraphObjective =
   if classify(weight) in {fcNan,fcInf,fcNegInf} or weight<=0:
     raise newException(ValueError,"graph objective requires finite positive weight")
+  if loss.kind==lFocal and (classify(loss.gamma) in {fcNan,fcInf,fcNegInf} or
+      classify(loss.alpha) in {fcNan,fcInf,fcNegInf} or loss.gamma<0 or loss.alpha<0):
+    raise newException(ValueError,"invalid graph focal objective")
   GraphObjective(loss:loss,weight:weight)
 
 proc validateGraphTarget(loss:Loss;pred,target:Tensor) =

@@ -111,7 +111,8 @@ block shapeAndBackward:
   doAssert unchanged.layers.len==0 and forward(unchanged,ones([2,1])).shape== @[2,1]
   # Invalid edge port is rejected instead of silently rewritten as out.
   let desc=architectureDesc(m)
-  desc["nodes"][0]["inputs"][0][1]= %"invalid"
+  let src=desc["nodes"][0]["inputs"][0][0].getStr()
+  desc["nodes"][0]["inputs"] = %*[[src,"invalid"]]
   rejects: discard rebuildFromDesc(desc)
   observed("validation","manual","rollback_and_rejections",1,1)
 
@@ -122,17 +123,17 @@ proc hybridGraph():Model =
   let image=vision.input("image",[1,1,2,2])
   let v=vision.node(conv,image,"conv")
   discard vision.output(vision.node(flatten("vision_flat"),v,"flat"),"features")
-  let seq=graph("sequence")
-  let tokens=seq.input("sequence",[1,2,1])
+  let seqBranch=graph("sequence")
+  let tokens=seqBranch.input("sequence",[1,2,1])
   let linear=seqLinear(1,1,"sequence_projection")
   linear.params[0].fill(3); linear.params[1].fill(0)
-  let z=seq.node(linear,tokens,"project")
-  discard seq.output(seq.node(flatten("sequence_flat"),z,"flat"),"features")
+  let z=seqBranch.node(linear,tokens,"project")
+  discard seqBranch.output(seqBranch.node(flatten("sequence_flat"),z,"flat"),"features")
   let parent=graph("hybrid")
   let a=parent.input("image")
   let b=parent.input("sequence")
   let va=parent.inlineGraph(compile(vision),toTable([("image",a)]),"vision")
-  let vb=parent.inlineGraph(compile(seq),toTable([("sequence",b)]),"sequence")
+  let vb=parent.inlineGraph(compile(seqBranch),toTable([("sequence",b)]),"sequence")
   let features=parent.concat([va["features"],vb["features"]],1,"fusion")
   let head=dense(6,1,"head")
   head.W.fill(1); head.b.fill(0)

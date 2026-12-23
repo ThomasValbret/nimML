@@ -29,7 +29,7 @@ type
     layer*: Layer ## nkLayer only; shared by object identity across nodes
     preds*: seq[PortRef]
     outPort*: string
-    shapeHint*: seq[int] ## optional rank/shape hint (inputs)
+    shapeHint*: seq[int] ## optional exact producer shape constraint
     axis*: int ## nkConcat
 
   GraphRun* = ref object

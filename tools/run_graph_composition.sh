@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 profile="${1:-release}"
 source tools/omnitest_proof.sh
 nimml_proof_init
-publish_parameter_proof() {
+publish_graph_proof() {
   local status=$?
   trap - EXIT
   if [[ "$NIMML_PROOF_LEVEL" -ge 2 ]]; then
@@ -14,7 +14,7 @@ publish_parameter_proof() {
   fi
   exit "$status"
 }
-trap publish_parameter_proof EXIT
+trap publish_graph_proof EXIT
 flags=(--hints:off --path:src --threads:on --mm:atomicArc --passL:-lm)
 case "$profile" in
   release) flags+=(-d:release --passC:-O3) ;;
