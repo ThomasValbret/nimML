@@ -1,0 +1,61 @@
+{
+  "number": 1525,
+  "version": "5edb9461ed00925d012936a5df2e880bc922e24d",
+  "commands": [
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "release",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "bounds",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "sanitize",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_classic_audit.sh"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
