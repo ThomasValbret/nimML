@@ -3,7 +3,7 @@
 ## Bornes strictes sur en-tête, offsets et tailles (M4r) ; pas un parseur
 ## générique pour fichiers non fiables (pas de mmap / verrou).
 import std/[json, tables, os, algorithm, sets, strutils]
-import ../core/tensor
+import ../core/[tensor, float16]
 import ../ops/nn_layers
 import ../nn/[transformer_ops, transformer_models]
 
@@ -99,32 +99,6 @@ proc checkedPayloadBytes(nElems, elemSize: int): int =
   trCheck(nElems <= high(int) div elemSize, "payload byte overflow")
   nElems * elemSize
 
-proc bitsF16ToF32(h: uint16): float32 =
-  ## Conversion IEEE754 binary16 → binary32.
-  let sign = uint32(h shr 15) and 1'u32
-  let exp = int((h shr 10) and 0x1F)
-  let mant = uint32(h and 0x3FF)
-  if exp == 0:
-    if mant == 0:
-      return cast[float32](sign shl 31)
-    var m = mant
-    var e = -14
-    while (m and 0x400'u32) == 0:
-      m = m shl 1
-      dec e
-    m = m and 0x3FF'u32
-    let bits = (sign shl 31) or (uint32(e + 127) shl 23) or (m shl 13)
-    return cast[float32](bits)
-  if exp == 31:
-    let bits = (sign shl 31) or (0xFF'u32 shl 23) or (mant shl 13)
-    return cast[float32](bits)
-  let bits = (sign shl 31) or (uint32(exp - 15 + 127) shl 23) or (mant shl 13)
-  cast[float32](bits)
-
-proc bitsBF16ToF32(h: uint16): float32 =
-  ## BF16 = 16 bits de poids fort d'un F32.
-  cast[float32](uint32(h) shl 16)
-
 proc decodeScalar(dtype: string, raw: string, byteOff: int): float32 =
   case dtype
   of "F32":
@@ -133,10 +107,10 @@ proc decodeScalar(dtype: string, raw: string, byteOff: int): float32 =
     cast[float32](u)
   of "F16":
     let u = uint16(ord(raw[byteOff])) or (uint16(ord(raw[byteOff+1])) shl 8)
-    bitsF16ToF32(u)
+    toFloat32(Float16(u))
   of "BF16":
     let u = uint16(ord(raw[byteOff])) or (uint16(ord(raw[byteOff+1])) shl 8)
-    bitsBF16ToF32(u)
+    toFloat32(BFloat16(u))
   else:
     trCheck(false, "unsupported dtype decode")
     0'f32

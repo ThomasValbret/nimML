@@ -130,12 +130,14 @@ proc describeLayer*(l: Layer): JsonNode =
   ## Sérialise une couche connue ; lève si type non supporté.
   if l of DenseLayer:
     let d = DenseLayer(l)
-    return %*{
+    result = %*{
       "type": "dense",
       "in": d.W.shape[0],
       "out": d.W.shape[1],
       "name": d.name
     }
+    if d.densePrecision != dpFloat32: result["precision"] = %($d.densePrecision)
+    return
   if l of DenseFusedLayer:
     let d = DenseFusedLayer(l)
     return %*{
@@ -228,7 +230,13 @@ proc rebuildLayer*(node: JsonNode): Layer =
   let name = if node.hasKey("name"): node["name"].getStr() else: ""
   case t
   of "dense":
-    Layer(dense(node["in"].getInt(), node["out"].getInt(), name))
+    let precision = if node.hasKey("precision"):
+      node["precision"].getStr() else: "dpFloat32"
+    case precision
+    of "dpFloat32": Layer(dense(node["in"].getInt(),node["out"].getInt(),name))
+    of "dpFloat16": Layer(denseMixed(node["in"].getInt(),node["out"].getInt(),dpFloat16,name))
+    of "dpBFloat16": Layer(denseMixed(node["in"].getInt(),node["out"].getInt(),dpBFloat16,name))
+    else: raise newException(ValueError,"unknown Dense precision: " & precision)
   of "denseFused":
     let act = if node.hasKey("act"): parseDenseAct(node["act"].getStr()) else: daRelu
     Layer(denseFused(node["in"].getInt(), node["out"].getInt(), act, name))
@@ -480,7 +488,7 @@ proc architectureDesc*(m: Model): JsonNode =
     var d = describeLayer(m.layers[0])
     d["kind"] = %"languageModel"
     return d
-  if m.name == "mlp":
+  if m.name == "mlp" and not m.layers.anyIt(it of DenseLayer and DenseLayer(it).densePrecision != dpFloat32):
     var sizes = newJArray()
     # Infer sizes from dense/denseFused chain
     var first = true

@@ -13,6 +13,7 @@
 import std/[tables, json, os, strutils, sequtils, times, algorithm]
 import ../core/[alloc, tensor]
 import ../nn/model
+import ../nn/layers/linear
 import ../optim/[optimizer, schedulers]
 import ../data/[rng, dataloader]
 import ../runtime/execution_context
@@ -186,6 +187,17 @@ proc validateModelAgainstMeta(m: Model, meta: JsonNode) =
          meta["layers"].len > 0 and meta["layers"][0].hasKey("type"):
       check(meta["layers"].len == m.layers.len,
             "nombre de couches incompatible")
+    # Precision changes the computation, not the physical FP32 weight shape.
+    # Reject mismatch before restoring any tensors or optimizer state.
+    if meta.hasKey("layers") and meta["layers"].kind == JArray and
+        meta["layers"].len == m.layers.len:
+      for i,l in m.layers:
+        let node=meta["layers"][i]
+        let expected=if node.hasKey("precision"): node["precision"].getStr() else: "dpFloat32"
+        if l of DenseLayer:
+          check($DenseLayer(l).densePrecision == expected,"Dense precision mismatch at layer " & $i)
+        else:
+          check(expected == "dpFloat32","Dense precision on incompatible layer " & $i)
     return
   check(meta.hasKey("nLayers") or meta.hasKey("layers"),
         "métadonnée d'architecture incomplète")

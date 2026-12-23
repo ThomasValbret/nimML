@@ -31,6 +31,8 @@ type
   Tensor* = TensorOf[float32]
   TensorF32* = TensorOf[float32]
   TensorF64* = TensorOf[float64]
+  TensorF16* = TensorOf[Float16]
+  TensorBF16* = TensorOf[BFloat16]
   TensorI32* = TensorOf[int32]
   TensorI64* = TensorOf[int64]
   TensorBool* = TensorOf[bool]
@@ -215,7 +217,10 @@ proc onesOf*[T](shape: openArray[int]): TensorOf[T] =
   if result.numel == 0: return
   let p = result.basePtr
   let n = result.numel
-  for i in 0..<n: p[i] = T(1)
+  for i in 0..<n:
+    when T is Float16: p[i] = toFloat16(1.0'f32)
+    elif T is BFloat16: p[i] = toBFloat16(1.0'f32)
+    else: p[i] = T(1)
 
 proc zeros*(shape: openArray[int]): Tensor = zerosOf[float32](shape)
 proc empty*(shape: openArray[int]): Tensor = emptyOf[float32](shape)
@@ -466,4 +471,15 @@ proc to*[T, U](t: TensorOf[T]; _: typedesc[U]): TensorOf[U] =
   let ps = src.basePtr
   let pd = result.basePtr
   for i in 0..<src.numel:
-    pd[i] = U(ps[i])
+    when T is U:
+      pd[i] = ps[i]
+    elif U is Float16:
+      when T is float32 or T is BFloat16: pd[i] = toFloat16(toFloat32(ps[i]))
+      else: {.error: "convert explicitly through float32 for FP16".}
+    elif U is BFloat16:
+      when T is float32 or T is Float16: pd[i] = toBFloat16(toFloat32(ps[i]))
+      else: {.error: "convert explicitly through float32 for BF16".}
+    elif T is Float16 or T is BFloat16:
+      when U is float32: pd[i] = toFloat32(ps[i])
+      else: {.error: "convert explicitly through float32 from 16-bit float".}
+    else: pd[i] = U(ps[i])
