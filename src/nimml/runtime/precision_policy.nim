@@ -10,7 +10,7 @@ type
   PrecisionOperation* = enum
     precisionMatmul, precisionSum, precisionDot, precisionDense,
     precisionNormalization, precisionAttention, precisionOptimizer,
-    precisionMoments, precisionLogSumExp
+    precisionMoments, precisionLogSumExp, precisionMatvec
   PrecisionPhase* = enum
     precisionForward, precisionBackward
   PrecisionRoute* = enum
@@ -36,7 +36,6 @@ type
 
 const
   FloatingPrecisions* = {dtFloat16, dtBFloat16, dtFloat32, dtFloat64}
-  CompactPrecisions = {dtFloat16, dtBFloat16}
 
 func precisionSpec*(lhs, rhs, output, compute, accumulate: DType;
                     separateProduct = false): PrecisionSpec =
@@ -105,18 +104,21 @@ func precisionCapability*(op: PrecisionOperation; spec: PrecisionSpec;
         spec == uniformPrecision(dtFloat32):
       return precisionLegacyDispatch
     return precisionTypedScalar
-  if spec.separateProduct:
-    return precisionUnavailable
-  if spec.outputType != dtFloat32 or spec.computeType != dtFloat32 or
-     spec.accumulatorType != dtFloat32:
-    return precisionUnavailable
-  if spec.lhsType == dtFloat32 and spec.rhsType == dtFloat32:
-    if op == precisionMatmul:
-      return precisionLegacyDispatch
-  if op == precisionMatmul and spec.lhsType in {dtFloat32, dtFloat16, dtBFloat16} and
-      spec.rhsType in {dtFloat32, dtFloat16, dtBFloat16} and
-      (spec.lhsType in CompactPrecisions or spec.rhsType in CompactPrecisions):
-    return precisionCompactScalar
+  if op in {precisionMatmul, precisionMatvec}:
+    let wide = {dtFloat32,dtFloat64}
+    if not ({spec.outputType,spec.computeType,spec.accumulatorType} <= wide):
+      return precisionUnavailable
+    # Retain exactly the existing F32/compact GEMM routes. All other
+    # supported contractions use a separately rounded, compensated scalar.
+    if op == precisionMatmul and not spec.separateProduct and
+        spec.outputType == dtFloat32 and spec.computeType == dtFloat32 and
+        spec.accumulatorType == dtFloat32:
+      if spec.lhsType == dtFloat32 and spec.rhsType == dtFloat32:
+        return precisionLegacyDispatch
+      if spec.lhsType in {dtFloat32,dtFloat16,dtBFloat16} and
+          spec.rhsType in {dtFloat32,dtFloat16,dtBFloat16}:
+        return precisionCompactScalar
+    return precisionTypedScalar
   precisionUnavailable
 
 func resolvePrecision*(policy: PrecisionPolicy; op: PrecisionOperation;

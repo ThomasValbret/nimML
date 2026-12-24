@@ -126,3 +126,12 @@ its dependency scope is explicitly qualified. Main remains full.
 
 See [precision roadmap](PRECISION_ROADMAP.md), [ISA contract](BACKEND_ISA.md),
 and [mixed baseline](MIXED_PRECISION.md).
+
+## Lot 46 update
+
+The original capability table above is the historical lot 44 baseline.
+Lot 45 added typed reductions (see [precision primitives](PRECISION_PRIMITIVES.md)).
+Lot 46 adds actual typed GEMM/GEMV with F32/F64 compute, accumulator and
+output independently selectable, including F64 storage. See
+[precision matrix contractions](PRECISION_MATMUL.md) for the current routes,
+destination contracts, qualification and measured CPU baseline.

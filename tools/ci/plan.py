@@ -130,7 +130,8 @@ def precision_leaves_isolated():
     names = re.compile(r"\b(?:precisionpolicy|precisionops|PrecisionPolicy|PrecisionSpec|"
                        r"resolvePrecision|precisionCapability|matmulPrecision|"
                        r"sumPrecision|dotPrecision|sumPrecisionAs|dotPrecisionAs|momentsPrecisionAs|logSumExpPrecisionAs|"
-                       r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs)\b", re.I)
+                       r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs|matmulAs|matvecAs|matmulIntoAs|matvecIntoAs|"
+                       r"matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto)\b", re.I)
     sources = list((ROOT / "src/nimml").rglob("*.nim"))
     if not sources:
         return False

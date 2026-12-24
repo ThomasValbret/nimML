@@ -194,3 +194,165 @@ try:
   doAssert memoryUsed(mem)==0
 finally: shutdown(mem)
 echo "PASS 64384 adjacent boundaries, signed midpoint neighbors, 22 oracle cases x 2 contexts, raw storage/stride/precision semantics"
+
+# Lot 46: independent integer/dyadic oracle. Accumulating integer products
+# then dividing by 64 gives an exact reference without floating GEMM.
+proc oracleMatrix(m,k,n:int; threads:int) =
+  let ctx = newExecutionContext(threads=threads,deterministic=true,memoryLimit=1_000_000)
+  try:
+    withContext(ctx):
+      let left = emptyOf[float64]([k,m])
+      let right = emptyOf[float64]([n,k])
+      func lhs(i,p:int):int = (i*37+p*13+3) mod 31-15
+      func rhs(p,j:int):int = (p*17+j*7+5) mod 29-14
+      for i in 0..<m:
+        for p in 0..<k: left.basePtr[p*m+i] = float64(lhs(i,p))/8.0
+      for p in 0..<k:
+        for j in 0..<n: right.basePtr[j*k+p] = float64(rhs(p,j))/8.0
+      let a = left.transpose
+      let b = right.transpose
+      let before = memoryUsed(ctx)
+      let result = matmulPrecisionAs(a,b,fp64,float64)
+      doAssert memoryUsed(ctx)==before+precisionStorageBytes(dtFloat64,m*n)
+      doAssert memoryPeakUsed(ctx)==memoryUsed(ctx)
+      doAssert result.shape == @[m,n]
+      for i in 0..<m:
+        for j in 0..<n:
+          var total = 0'i64
+          for p in 0..<k: total += int64(lhs(i,p)*rhs(p,j))
+          doAssert result[i,j] == float64(total)/64.0
+      let c = emptyOf[float64]([m,n])
+      let initial = memoryUsed(ctx)
+      matmulPrecisionInto(c,a,b,fp64)
+      matmulPrecisionInto(c,a,b,fp64,add=true)
+      doAssert memoryUsed(ctx)==initial and memoryPeakUsed(ctx)==initial
+      for i in 0..<m:
+        for j in 0..<n: doAssert c[i,j]==2.0*result[i,j]
+      if n>0:
+        let v = unsafeTensorOf(right.unsafeStorage,[k],[1],0)
+        let y = matvecPrecisionAs(a,v,fp64,float64)
+        let z = zerosOf[float64]([m])
+        matvecPrecisionInto(z,a,v,fp64)
+        matvecPrecisionInto(z,a,v,fp64,add=true)
+        for i in 0..<m:
+          doAssert y[i]==result[i,0]
+          doAssert z[i]==2.0*y[i]
+    doAssert memoryUsed(ctx)==0
+  finally: shutdown(ctx)
+
+for threads in [1,4]:
+  for shape in [[1,1,1],[1,17,7],[3,7,5],[5,65,3],[7,33,11],
+                [0,5,3],[3,0,5],[3,5,0]]:
+    oracleMatrix(shape[0],shape[1],shape[2],threads)
+
+# Negative strides, nonzero offsets and broadcast inputs.
+let base = fromValues([1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0])
+let revA = unsafeTensorOf(base.unsafeStorage,[2,3],[-4,-1],7)
+let revB = unsafeTensorOf(base.unsafeStorage,[3,2],[-2,1],4)
+let revC = matmulPrecisionAs(revA,revB,fp64,float64)
+doAssert revC[0,0]==8*5+7*3+6*1 and revC[0,1]==8*6+7*4+6*2
+doAssert revC[1,0]==4*5+3*3+2*1 and revC[1,1]==4*6+3*4+2*2
+let broadcast = fromValues([2.0]).broadcastTo([3,5])
+let broadY = matmulAs(revA,broadcast,float64,float64,float64)
+for j in 0..<5:
+  doAssert broadY[0,j]==42.0 and broadY[1,j]==18.0
+let revV = unsafeTensorOf(base.unsafeStorage,[3],[-2],5)
+let revY = matvecAs(revA,revV,float64,float64,float64)
+doAssert revY[0]==8*6+7*4+6*2 and revY[1]==4*6+3*4+2*2
+
+# Product width, not merely output/accumulator width, changes the residual.
+let mx = x.reshape([1,2])
+let my = y.reshape([2,1])
+doAssert matmulPrecisionAs(mx,my,round32,float64)[0,0]==0.0
+doAssert matmulPrecisionAs(mx,my,round64,float64)[0,0]==pow(2.0,-46.0)
+doAssert matvecPrecisionAs(mx,y,round64,float64)[0]==pow(2.0,-46.0)
+let f32wide = newPrecisionPolicy(precisionSpec(dtFloat32,dtFloat32,dtFloat32,dtFloat64,dtFloat64))
+doAssert matmulPrecision(mx,my,f32wide)[0,0]==pow(2'f32,-46'f32)
+let c64 = a64.reshape([1,3])
+let ones64 = onesOf[float64]([3,1])
+doAssert matmulPrecisionAs(c64,ones64,fp64,float64)[0,0]==1.0
+let hugeA = overflowing.reshape([1,3])
+doAssert matmulAs(hugeA,ones64,float64,float64,float64)[0,0]==1e308
+let cancellation = fromValues([1e16,1.0]).reshape([1,2])
+let dest = fullOf[float64]([1,1],-1e16)
+matmulIntoAs(dest,cancellation,onesOf[float64]([2,1]),float64,float64,add=true)
+doAssert dest[0,0]==1.0
+let zeroK = zerosOf[float64]([1,0])
+let zeroB = zerosOf[float64]([0,1])
+dest.basePtr[0] = -0.0
+matmulIntoAs(dest,zeroK,zeroB,float64,float64,add=true)
+doAssert cast[uint64](dest[0,0])==0x8000000000000000'u64
+matmulIntoAs(dest,zeroK,zeroB,float64,float64)
+doAssert cast[uint64](dest[0,0])==0'u64
+doAssert classify(matmulAs(fromValues([0.0]).reshape([1,1]),
+  fromValues([Inf]).reshape([1,1]),float64,float64,float64)[0,0])==fcNan
+doAssert classify(matmulAs(fromValues([1e308,-1e308]).reshape([1,2]),
+  fullOf[float64]([2,1],2.0),float64,float64,float64)[0,0])==fcNan
+
+# All four physical floating formats can feed the typed route; output and
+# compute width remain independent. Old compact route is tested separately.
+let compactPolicy = newPrecisionPolicy(precisionSpec(dtFloat16,dtBFloat16,dtFloat64,dtFloat32,dtFloat64))
+let compactA = revA.to(Float16)
+let compactB = revB.to(BFloat16)
+let compactC = matmulPrecisionAs(compactA,compactB,compactPolicy,float64)
+for i in 0..<2:
+  for j in 0..<2: doAssert compactC[i,j]==revC[i,j]
+
+# Rejections occur before writes or allocation; alias is conservative.
+let guard = fullOf[float64]([2,2],-9.0)
+let aSquare = onesOf[float64]([2,2])
+rejectTensor: matmulIntoAs(aSquare,aSquare,aSquare,float64,float64)
+rejectTensor: matmulIntoAs(guard.transpose,aSquare,aSquare,float64,float64)
+rejectTensor: matmulIntoAs(guard,revA,aSquare,float64,float64)
+let overlap = unsafeTensorOf(guard.unsafeStorage,[2,2],[0,1],0)
+rejectTensor: matmulIntoAs(overlap,aSquare,aSquare,float64,float64)
+let invalid = unsafeTensorOf(base.unsafeStorage,[2,3],[high(int),1],0)
+rejectTensor: matmulIntoAs(guard,invalid,revB,float64,float64)
+for i in 0..<4: doAssert guard.basePtr[i]== -9.0 and aSquare.basePtr[i]==1.0
+rejectPrecision: discard matmulPrecisionAs(revA,revB,fp64,float32)
+rejectPrecision: discard matvecPrecisionAs(revA,y,fp64,float64)
+rejectPrecision: discard matmulPrecisionAs(aSquare,aSquare,newPrecisionPolicy(),float64)
+let trackedMatrix = ones([2,2])
+trackedMatrix.requiresGrad = true
+rejectPrecision: discard matmulPrecisionAs(trackedMatrix,trackedMatrix,newPrecisionPolicy(),float32)
+rejectTensor: matmulIntoAs(trackedMatrix,ones([2,2]),ones([2,2]),float32,float32)
+rejectPrecision: matmulPrecisionInto(zeros([2,2]),ones([2,2]),ones([2,2]),newPrecisionPolicy())
+
+# Exact allocator budget: no scratch or hidden dense copies.
+let budget = precisionStorageTotal([precisionStorageBytes(dtFloat64,15),
+  precisionStorageBytes(dtFloat64,21),precisionStorageBytes(dtFloat64,35)])
+let matrixMemory = newExecutionContext(threads=1,memoryLimit=budget)
+try:
+  withContext(matrixMemory):
+    let a = onesOf[float64]([3,5]).transpose
+    let b = onesOf[float64]([7,3]).transpose
+    let before = memoryUsed(matrixMemory)
+    let outp = matmulPrecisionAs(a,b,fp64,float64)
+    doAssert memoryUsed(matrixMemory)-before==precisionStorageBytes(dtFloat64,35)
+    doAssert memoryPeakUsed(matrixMemory)==budget
+    matmulPrecisionInto(outp,a,b,fp64,add=true)
+    doAssert outp[4,6]==6.0
+  doAssert memoryUsed(matrixMemory)==0
+finally: shutdown(matrixMemory)
+
+# Analytic derivative of sum(A B): dA = ones B^T, dB = A^T ones.
+# This is a raw mathematical oracle, not a claim of typed autograd support.
+let ga = fromValues([1.0,2.0,3.0,4.0,5.0,6.0]).reshape([2,3])
+let gb = fromValues([2.0,-1.0,4.0,3.0,1.0,5.0]).reshape([3,2])
+let gy = onesOf[float64]([2,2])
+let da = matmulAs(gy,gb.transpose,float64,float64,float64)
+let db = matmulAs(ga.transpose,gy,float64,float64,float64)
+for i in 0..<2:
+  for p in 0..<3: doAssert da[i,p]==gb[p,0]+gb[p,1]
+for p in 0..<3:
+  for j in 0..<2: doAssert db[p,j]==ga[0,p]+ga[1,p]
+let delta = 0.125
+for idx in 0..<ga.numel:
+  let old = ga.basePtr[idx]
+  ga.basePtr[idx] = old+delta
+  let hi = sumAs(matmulAs(ga,gb,float64,float64,float64),float64)
+  ga.basePtr[idx] = old-delta
+  let lo = sumAs(matmulAs(ga,gb,float64,float64,float64),float64)
+  ga.basePtr[idx] = old
+  doAssert (hi-lo)/(2*delta)==da.basePtr[idx]
+echo "PASS typed GEMM/GEMV: 16 exact integer oracle shape/context pairs, products, strides, destination/alias, budget, analytic derivatives"

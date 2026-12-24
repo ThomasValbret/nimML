@@ -25,7 +25,7 @@ doAssert resolvePrecision(legacy, precisionMatmul, dtFloat32, dtFloat32).route =
   precisionLegacyDispatch
 doAssert precisionCapability(precisionMatmul, mixed) == precisionCompactScalar
 for op in PrecisionOperation:
-  if op in {precisionSum,precisionDot,precisionMoments,precisionLogSumExp}:
+  if op in {precisionSum,precisionDot,precisionMoments,precisionLogSumExp,precisionMatmul,precisionMatvec}:
     doAssert precisionCapability(op, fp64) == precisionTypedScalar
   else:
     doAssert precisionCapability(op, fp64) == precisionUnavailable
@@ -34,7 +34,7 @@ doAssert precisionCapability(precisionSum, acc64) == precisionTypedScalar
 doAssert precisionCapability(precisionDot, wideProduct) == precisionTypedScalar
 doAssert precisionCapability(precisionMatmul,
   precisionSpec(dtFloat32,dtFloat32,dtFloat32,dtFloat32,dtFloat32,
-                separateProduct=true)) == precisionUnavailable
+                separateProduct=true)) == precisionTypedScalar
 rejects: discard uniformPrecision(dtBool)
 rejects: discard uniformPrecision(dtInt64)
 rejects: discard newPrecisionPolicy(allowed={dtFloat32, dtInt32})
@@ -52,7 +52,7 @@ doAssert layerPlan.source == precisionLayerOverride and layerPlan.route == preci
 doAssert resolvePrecision(legacy, precisionMatmul, dtFloat32, dtFloat32).source == precisionDefault
 rejects: discard resolvePrecision(perOp, precisionMatmul, dtFloat32, dtFloat32)
 rejects: discard resolvePrecision(legacy, precisionMatmul, dtFloat64, dtFloat64)
-rejects: discard resolvePrecision(newPrecisionPolicy(fp64), precisionMatmul, dtFloat64, dtFloat64)
+doAssert resolvePrecision(newPrecisionPolicy(fp64), precisionMatmul, dtFloat64, dtFloat64).route == precisionTypedScalar
 rejects: discard resolvePrecision(legacy, precisionDot,dtFloat32,dtFloat32,
                                   phase=precisionBackward)
 rejects: discard resolvePrecision(newPrecisionPolicy(allowed={dtFloat32}),precisionMatmul,
