@@ -1,0 +1,91 @@
+{
+  "number": 1529,
+  "version": "2e4acd12d0a0644215eadedc8d2a6b79cb4b0232",
+  "commands": [
+    [
+      "bash",
+      "tools/run_activation_checkpoint.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_activation_checkpoint.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_activation_checkpoint.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_mixed_precision.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_mixed_precision.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_mixed_precision.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_graph_composition.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_parameter_ownership.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "release",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "bounds",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_independent_oracles.sh",
+      "sanitize",
+      "all"
+    ],
+    [
+      "bash",
+      "tools/run_classic_audit.sh"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
