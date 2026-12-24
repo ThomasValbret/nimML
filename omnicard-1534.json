@@ -1,0 +1,49 @@
+{
+  "number": 1534,
+  "version": "d95f451de1825a70c5377736ff46d2e961cee644",
+  "commands": [
+    [
+      "bash",
+      "tools/run_precision_policy.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_precision_policy.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_precision_policy.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_precision_policy.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_precision_policy.sh",
+      "isa"
+    ],
+    [
+      "bash",
+      "tools/run_precision_policy.sh",
+      "bench"
+    ],
+    [
+      "bash",
+      "tools/run_mixed_precision.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_neural_reference.sh",
+      "release"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
