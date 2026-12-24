@@ -1,6 +1,6 @@
 ## Value-only precision contracts at the operation boundary.
 ## No global dtype switch, heap allocation, hardware probe or per-element dispatch.
-## This first registry exposes only existing raw forward kernels. Unsupported
+## Registry exposes only implemented raw forward kernels. Unsupported
 ## requests fail closed; adaptive selection and backward are not implemented yet.
 import std/options
 import ../core/[dtype, alloc]
@@ -9,11 +9,12 @@ type
   PrecisionError* = object of ValueError
   PrecisionOperation* = enum
     precisionMatmul, precisionSum, precisionDot, precisionDense,
-    precisionNormalization, precisionAttention, precisionOptimizer
+    precisionNormalization, precisionAttention, precisionOptimizer,
+    precisionMoments, precisionLogSumExp
   PrecisionPhase* = enum
     precisionForward, precisionBackward
   PrecisionRoute* = enum
-    precisionUnavailable, precisionLegacyDispatch, precisionCompactScalar
+    precisionUnavailable, precisionLegacyDispatch, precisionCompactScalar, precisionTypedScalar
   PrecisionSource* = enum
     precisionDefault, precisionLayerOverride, precisionOperationOverride
   PrecisionSpec* = object
@@ -87,13 +88,30 @@ func precisionCapability*(op: PrecisionOperation; spec: PrecisionSpec;
   ## Reports registered kernel families, not proof of AVX/NEON availability,
   ## actual tile dispatch, full-stack dtype training, or numerical error bound.
   validateSpec(spec, FloatingPrecisions)
-  if phase != precisionForward or spec.separateProduct:
+  if phase != precisionForward:
+    return precisionUnavailable
+  if op in {precisionSum, precisionDot, precisionMoments, precisionLogSumExp}:
+    let wide = {dtFloat32,dtFloat64}
+    # Unary operations use identical storage fields. Output and accumulation
+    # are explicit independent F32/F64; moments/logsumexp use one arithmetic
+    # precision internally, not a fictional separately widened compute path.
+    if op != precisionDot and (spec.lhsType != spec.rhsType or spec.separateProduct):
+      return precisionUnavailable
+    if not ({spec.outputType,spec.computeType,spec.accumulatorType} <= wide):
+      return precisionUnavailable
+    if op in {precisionMoments,precisionLogSumExp} and spec.computeType != spec.accumulatorType:
+      return precisionUnavailable
+    if op in {precisionSum, precisionDot} and not spec.separateProduct and
+        spec == uniformPrecision(dtFloat32):
+      return precisionLegacyDispatch
+    return precisionTypedScalar
+  if spec.separateProduct:
     return precisionUnavailable
   if spec.outputType != dtFloat32 or spec.computeType != dtFloat32 or
      spec.accumulatorType != dtFloat32:
     return precisionUnavailable
   if spec.lhsType == dtFloat32 and spec.rhsType == dtFloat32:
-    if op in {precisionMatmul, precisionSum, precisionDot}:
+    if op == precisionMatmul:
       return precisionLegacyDispatch
   if op == precisionMatmul and spec.lhsType in {dtFloat32, dtFloat16, dtBFloat16} and
       spec.rhsType in {dtFloat32, dtFloat16, dtBFloat16} and
@@ -122,7 +140,7 @@ func resolvePrecision*(policy: PrecisionPolicy; op: PrecisionOperation;
   validateSpec(result.spec, policy.allowed)
   if lhs != result.spec.lhsType or rhs != result.spec.rhsType:
     raise newException(PrecisionError, "operand storage differs from precision spec")
-  if op == precisionSum and lhs != rhs:
+  if op in {precisionSum,precisionMoments,precisionLogSumExp} and lhs != rhs:
     raise newException(PrecisionError, "unary precision requires identical storage fields")
   result.route = precisionCapability(op, result.spec, phase)
   if result.route == precisionUnavailable:

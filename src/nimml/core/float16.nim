@@ -56,3 +56,64 @@ func toFloat32*(x: BFloat16): float32 {.inline.} =
   cast[float32](uint32(uint16(x)) shl 16)
 
 func toFloat32*(x: float32): float32 {.inline.} = x
+
+func roundShift64(x: uint64; shift: int): uint64 {.inline.} =
+  ## The callers use 42..53 (F16) or 45..53 (BF16).
+  let q = x shr shift
+  let rem = x and ((1'u64 shl shift)-1'u64)
+  let halfway = 1'u64 shl (shift-1)
+  q + uint64(rem > halfway or (rem == halfway and (q and 1'u64) != 0))
+
+func narrowBinary64(x: float64; fractionBits, exponentBits, bias: static[int]): uint16 {.inline.} =
+  ## Direct integer round-to-nearest-even: binary64 -> target, no F32 transit.
+  ## All finite binary64 subnormals round to zero for these two target formats.
+  let bits = cast[uint64](x)
+  let sign = uint16((bits shr 48) and 0x8000'u64)
+  let exponent = int((bits shr 52) and 0x7ff'u64)
+  let fraction = bits and 0xfffffffffffff'u64
+  const infBits = uint16(((1 shl exponentBits)-1) shl fractionBits)
+  const minNormal = 1 - bias
+  const maxNormal = ((1 shl exponentBits)-2) - bias
+  if exponent == 2047:
+    return sign or infBits or (if fraction == 0: 0'u16 else: uint16(1 shl (fractionBits-1)))
+  if exponent == 0: return sign
+  let e = exponent - 1023
+  if e > maxNormal: return sign or infBits
+  if e < minNormal - fractionBits - 1: return sign
+  let sig = fraction or (1'u64 shl 52)
+  if e < minNormal:
+    return sign or uint16(roundShift64(sig, 52-fractionBits+minNormal-e))
+  # Carry from the rounded significand advances the exponent (possibly Inf).
+  let encoded = (uint64(e+bias-1) shl fractionBits) +
+                roundShift64(sig,52-fractionBits)
+  sign or uint16(encoded)
+
+func toFloat16*(x: float64): Float16 {.inline.} =
+  Float16(narrowBinary64(x,10,5,15))
+
+func toBFloat16*(x: float64): BFloat16 {.inline.} =
+  BFloat16(narrowBinary64(x,7,8,127))
+
+func toFloat64*(x: Float16): float64 {.inline.} = float64(toFloat32(x))
+func toFloat64*(x: BFloat16): float64 {.inline.} = float64(toFloat32(x))
+func toFloat64*(x: float32): float64 {.inline.} = float64(x)
+func toFloat64*(x: float64): float64 {.inline.} = x
+
+func floatingCast*[T,U](x: T; _: typedesc[U]): U {.inline.} =
+  ## Every floating storage pair. Half -> wider is exact for finite inputs.
+  ## Binary64 -> half is rounded once; half NaNs have the existing canonical
+  ## quiet narrowing contract. Same-type copies preserve every bit.
+  when not (T is Float16 or T is BFloat16 or T is float32 or T is float64) or
+       not (U is Float16 or U is BFloat16 or U is float32 or U is float64):
+    {.error: "floatingCast requires floating storage types".}
+  elif T is U: x
+  elif U is Float16:
+    when T is float64: toFloat16(x)
+    else: toFloat16(toFloat32(x))
+  elif U is BFloat16:
+    when T is float64: toBFloat16(x)
+    else: toBFloat16(toFloat32(x))
+  elif U is float64: toFloat64(x)
+  else:
+    when T is float64: float32(x)
+    else: toFloat32(x)

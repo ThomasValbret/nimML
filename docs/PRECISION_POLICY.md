@@ -1,5 +1,9 @@
 # Lot 44 — Precision boundary and CPU baseline
 
+**Historical lot 44 contract and measurements.** Lot 45 extends this registry
+with [direct casts and typed reductions](PRECISION_PRIMITIVES.md). The table
+below records the lot 44 baseline, not the current coverage.
+
 This additive API does **not** make FP64 training or adaptive selection
 available yet. Legacy `Scalar`, tensors, layers and optimizers stay FP32.
 The API describes exact requested storage, output, computation and

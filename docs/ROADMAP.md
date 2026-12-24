@@ -104,3 +104,5 @@ Lot 38: [composable neural graphs and named multi-objective training](GRAPH_COMP
 ## Priorité actualisée — 24 décembre 2026
 
 Quentin approuve la généralisation des précisions FP16/BF16/FP32/FP64, le choix indépendant du stockage, calcul et accumulateur, et l'adaptation par opération orientée CPU. Voir le [programme multiprécision CPU-first, lots 44–58](PRECISION_ROADMAP.md), qui prend la priorité sur la numérotation prospective 42–50 ci-dessus (objectifs HF, quantification, génération, IO et release conservés, non annulés). Les lots 42 et 43 réellement livrés sont respectivement cache de compilation et comparatif FP32 ; le lot 43 est fusionné (CI verte et 1533 réussie). Le lot 44 livre le [contrat de précision](PRECISION_POLICY.md), puis les lots suivants ajouteront les noyaux effectifs, spécialisés bas niveau par architecture et détectés à l'exécution, ainsi que la gestion fine des buffers et du cache sur preuve de gain.
+
+Lot 45 : [conversions directes et réductions typées FP64/F32/half](PRECISION_PRIMITIVES.md). Le calcul GEMM FP64 reste au lot 46 ; aucune promesse de training F64 ou de politique auto complète.
