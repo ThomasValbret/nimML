@@ -1,0 +1,53 @@
+{
+  "number": 1535,
+  "version": "4bb83bbf53879cf24c3355119b4ddcd8bf1611b0",
+  "commands": [
+    [
+      "python3",
+      "tools/precision_primitives_oracle.py"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "bench"
+    ],
+    [
+      "bash",
+      "tools/run_precision_policy.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_mixed_precision.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_neural_reference.sh",
+      "release"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
