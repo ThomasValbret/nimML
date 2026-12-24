@@ -3,8 +3,18 @@ on:
   pull_request:
     paths:
       - 'tools/neural_reference.py'
+      - 'tools/neural_precision.py'
+      - 'tools/test_neural_precision.py'
+      - 'tools/run_neural_reference.sh'
       - 'tests/fixtures/neural_reference.json'
       - 'tests/test_neural_reference.nim'
+      - 'src/nimml/nn/**'
+      - 'src/nimml/core/**'
+      - 'src/nimml/tensor/**'
+      - 'src/nimml/optim/**'
+      - 'src/nimml.nim'
+      - 'tools/compiler_cache.sh'
+      - 'tools/omnitest_proof.sh'
       - '.github/workflows/neural-reference.yml'
   workflow_dispatch:
 permissions:
@@ -18,9 +28,43 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: .github/workflows/neural-reference.yml
+      - name: Validate pairing and ULP contract offline
+        run: python tools/test_neural_precision.py
       - name: Install pinned CPU reference stack
         run: |
           python -m pip install numpy==2.3.5
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-      - name: Confirm independent PyTorch agreement with frozen numeric reference
-        run: python tools/neural_reference.py --verify-torch
+      - name: Verify FP64 oracle and record real FP32 PyTorch observations
+        run: |
+          python tools/neural_reference.py --verify-torch --torch-fp32 --observations build/precision/torch-fp32.csv
+          python -c 'import torch, numpy; print("torch="+torch.__version__+" numpy="+numpy.__version__)' > build/precision/versions.txt
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: '2.4.0'
+      - name: Record actual NimML FP32 observations on the same host
+        env:
+          OMNITEST_PROOF_DIR: ${{ github.workspace }}/build/precision/nim-proof
+          OMNITEST_PROOF_DEPTH: '3'
+        run: bash tools/run_neural_reference.sh release
+      - name: Pair all tensors against the same immutable FP64 oracle
+        run: |
+          python tools/neural_precision.py \
+            --nim build/precision/nim-proof/3/neural-reference-comparisons.csv \
+            --torch build/precision/torch-fp32.csv \
+            --output build/precision/comparison.json \
+            --detail build/precision/comparison.csv
+          git rev-parse HEAD >> build/precision/versions.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neural-precision-attempt-${{ github.run_attempt }}
+          path: |
+            build/precision/torch-fp32.csv
+            build/precision/versions.txt
+            build/precision/comparison.json
+            build/precision/comparison.csv
+            build/precision/nim-proof/2
+            build/precision/nim-proof/3
+          if-no-files-found: warn
