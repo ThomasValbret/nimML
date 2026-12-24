@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile="${1:-release}"
+source tools/compiler_cache.sh
+nimml_cache_enable "$profile"
 source tools/omnitest_proof.sh
 nimml_proof_init
 publish_mixed_proof() {

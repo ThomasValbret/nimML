@@ -16,7 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
+      matrix_x86: ${{ steps.plan.outputs.matrix_x86 }}
+      matrix_arm: ${{ steps.plan.outputs.matrix_arm }}
       mode: ${{ steps.plan.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
@@ -44,12 +45,11 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 18
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix_x86) }}
     env:
       ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-      CCACHE_COMPILERCHECK: content
-      CCACHE_MAXSIZE: 128M
+      CCACHE_MAXSIZE: 256M
       CCACHE_DIR: ${{ github.workspace }}/.ci-ccache
     steps:
       - uses: actions/checkout@v4
@@ -57,61 +57,94 @@ jobs:
         with:
           nim-version: '2.4.0'
       - run: nim --version
-      - name: Verify native ISA
-        if: matrix.profile == 'avx2'
-        run: |
-          grep -qw avx2 /proc/cpuinfo
-          grep -qw fma /proc/cpuinfo
-      - name: Verify ARM architecture
-        if: matrix.profile == 'arm'
-        run: test "$(uname -m)" = aarch64
-      - name: Enable optional compiler cache if preinstalled
-        id: cache-check
-        run: |
-          if command -v ccache >/dev/null && test -e /usr/lib/ccache/gcc; then
-            echo /usr/lib/ccache >> "$GITHUB_PATH"
-            ccache --version
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ccache unavailable; running uncached"
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/cache@v4
-        if: steps.cache-check.outputs.enabled == 'true'
+      - uses: ./.github/actions/ci-unit
         with:
-          path: .ci-ccache
-          key: nimml-ccache-v1-${{ runner.os }}-${{ runner.arch }}-nim240-${{ matrix.profile }}-${{ matrix.shard }}-${{ github.sha }}
-          restore-keys: |
-            nimml-ccache-v1-${{ runner.os }}-${{ runner.arch }}-nim240-${{ matrix.profile }}-${{ matrix.shard }}-
-      - name: Publish detected NimML ISA (once per profile)
-        if: matrix.shard == 1 && matrix.profile != 'demos'
-        env:
-          PROFILE: ${{ matrix.profile }}
+          profile: ${{ matrix.profile }}
+          shard: ${{ matrix.shard }}
+          cases: ${{ matrix.cases }}
+
+  # Cache a verified native Nim distribution instead of bootstrapping on every ARM shard.
+  arm-toolchain:
+    needs: plan
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Identify native toolchain ABI
+        id: abi
         run: |
-          mkdir -p build
-          flags=()
-          if [ "$PROFILE" != bounds ]; then flags+=(-d:release); fi
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc "${flags[@]}" --passL:-lm -o:build/print_isa tools/print_isa.nim
-      - name: Run planned cases
-        env:
-          PROFILE: ${{ matrix.profile }}
-          CASES: ${{ matrix.cases }}
-        run: python3 tools/ci/plan.py run --profile "$PROFILE" --cases "$CASES" --receipt build/ci/receipt.json
-      - name: Cache statistics
-        if: always() && steps.cache-check.outputs.enabled == 'true'
-        run: ccache --show-stats
+          test "$(uname -m)" = aarch64
+          fingerprint=$( { gcc --version; ldd --version; } | sha256sum | cut -d' ' -f1 )
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: nim-cache
+        with:
+          path: .ci-nim-toolchain
+          key: nimml-arm-nim240-v1-${{ steps.abi.outputs.fingerprint }}
+      - uses: jiro4989/setup-nim-action@v2
+        if: steps.nim-cache.outputs.cache-hit != 'true'
+        with:
+          nim-version: '2.4.0'
+      - name: Collect native Nim distribution
+        if: steps.nim-cache.outputs.cache-hit != 'true'
+        run: |
+          root=$(dirname "$(dirname "$(readlink -f "$(command -v nim)")")")
+          mkdir -p .ci-nim-toolchain
+          cp -a "$root/bin" "$root/lib" "$root/config" .ci-nim-toolchain/
+      - name: Verify native compiler and standard library
+        run: |
+          .ci-nim-toolchain/bin/nim --version | grep 'Nim Compiler Version 2.4.0'
+          printf 'import std/strutils\necho "nimml".toUpperAscii\n' > smoke.nim
+          .ci-nim-toolchain/bin/nim c --hints:off --nimcache:"$RUNNER_TEMP/nim-smoke" -o:smoke smoke.nim
+          test "$(./smoke)" = NIMML
+      - uses: actions/cache/save@v4
+        if: steps.nim-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: .ci-nim-toolchain
+          key: nimml-arm-nim240-v1-${{ steps.abi.outputs.fingerprint }}
+      - run: tar -czf arm-nim.tar.gz .ci-nim-toolchain
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: ci-${{ matrix.profile }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          path: build/ci/receipt.json
-          if-no-files-found: warn
+          name: arm-nim-toolchain
+          overwrite: true
+          path: arm-nim.tar.gz
+          retention-days: 7
+
+  arm-units:
+    needs: [plan, arm-toolchain]
+    name: "${{ matrix.profile }} shard ${{ matrix.shard }}"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix_arm) }}
+    env:
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      CCACHE_MAXSIZE: 256M
+      CCACHE_DIR: ${{ github.workspace }}/.ci-ccache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: arm-nim-toolchain
+      - name: Use verified native Nim distribution
+        run: |
+          tar -xzf arm-nim.tar.gz
+          echo "$PWD/.ci-nim-toolchain/bin" >> "$GITHUB_PATH"
+      - run: nim --version
+      - uses: ./.github/actions/ci-unit
+        with:
+          profile: ${{ matrix.profile }}
+          shard: ${{ matrix.shard }}
+          cases: ${{ matrix.cases }}
 
   # Preserve the six historical check names during migration. Every alias is a
   # conservative aggregate of the entire selected matrix, not a bypass of a
   # failed or skipped shard. The new single gate can be required later by an admin.
   gate:
-    needs: [plan, units]
+    needs: [plan, units, arm-toolchain, arm-units]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -123,6 +156,8 @@ jobs:
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
       UNIT_RESULT: ${{ needs.units.result }}
+      ARM_SETUP_RESULT: ${{ needs.arm-toolchain.result }}
+      ARM_UNIT_RESULT: ${{ needs.arm-units.result }}
       MODE: ${{ needs.plan.outputs.mode }}
     steps:
       - name: Require all planned shards
@@ -130,4 +165,6 @@ jobs:
           echo "scope=$MODE plan=$PLAN_RESULT units=$UNIT_RESULT"
           test "$PLAN_RESULT" = success
           test "$UNIT_RESULT" = success
+          test "$ARM_SETUP_RESULT" = success
+          test "$ARM_UNIT_RESULT" = success
           test "$MODE" = targeted || test "$MODE" = full

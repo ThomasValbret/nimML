@@ -1,0 +1,89 @@
+name: Run exact NimML unit shard
+description: Compile with reusable C objects and execute every planned test.
+inputs:
+  profile:
+    required: true
+    description: Test profile
+  shard:
+    required: true
+    description: Shard number
+  cases:
+    required: true
+    description: Exact comma-separated cases
+runs:
+  using: composite
+  steps:
+    - name: Verify native ISA
+      if: inputs.profile == 'avx2'
+      shell: bash
+      run: |
+        grep -qw avx2 /proc/cpuinfo
+        grep -qw fma /proc/cpuinfo
+    - name: Verify ARM architecture
+      if: inputs.profile == 'arm'
+      shell: bash
+      run: test "$(uname -m)" = aarch64
+    - name: Install ccache on hosted runner
+      id: cache-check
+      shell: bash
+      run: |
+        if ! command -v ccache >/dev/null; then
+          sudo apt-get -o Acquire::Retries=2 update -qq &&
+          sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends ccache ||
+          echo "::warning::Could not install optional ccache"
+        fi
+        if command -v ccache >/dev/null; then
+          ccache --version
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: actions/cache@v4
+      if: steps.cache-check.outputs.enabled == 'true'
+      with:
+        path: .ci-ccache
+        key: nimml-ccache-v2-${{ runner.os }}-${{ runner.arch }}-nim240-${{ inputs.profile }}-${{ inputs.shard }}-${{ github.sha }}
+        restore-keys: |
+          nimml-ccache-v2-${{ runner.os }}-${{ runner.arch }}-nim240-${{ inputs.profile }}-${{ inputs.shard }}-
+    - name: Enable content-checked compiler cache
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        source tools/compiler_cache.sh
+        nimml_cache_enable "$PROFILE"
+        if command -v ccache >/dev/null; then
+          echo "$PWD/build/.nimml-ccache-bin" >> "$GITHUB_PATH"
+          printf 'CCACHE_BASEDIR=%s\nCCACHE_COMPILERCHECK=content\nCCACHE_SLOPPINESS=\n' "$PWD" >> "$GITHUB_ENV"
+          ccache --zero-stats
+        fi
+    - name: Verify cache hits and invalidation
+      if: inputs.profile == 'portable' && inputs.shard == '1'
+      shell: bash
+      run: bash tools/run_compile_cache.sh
+    - name: Publish detected NimML ISA (once per profile)
+      if: inputs.shard == '1' && inputs.profile != 'demos'
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        mkdir -p build
+        flags=()
+        if [ "$PROFILE" != bounds ]; then flags+=(-d:release); fi
+        nim c -r --hints:off --path:src --threads:on --mm:atomicArc "${flags[@]}" --passL:-lm -o:build/print_isa tools/print_isa.nim
+    - name: Run planned cases
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        CASES: ${{ inputs.cases }}
+      run: python3 tools/ci/plan.py run --profile "$PROFILE" --cases "$CASES" --receipt build/ci/receipt.json
+    - name: Cache statistics
+      if: always() && steps.cache-check.outputs.enabled == 'true'
+      shell: bash
+      run: ccache --show-stats
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ci-${{ inputs.profile }}-${{ inputs.shard }}-attempt-${{ github.run_attempt }}
+        path: build/ci/receipt.json
+        if-no-files-found: warn

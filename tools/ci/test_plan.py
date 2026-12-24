@@ -23,6 +23,16 @@ class Planner(unittest.TestCase):
             self.assertLessEqual(len(j["cases"].split(",")), plan.TASKS[j["profile"]][2])
             self.assertEqual(j["runner"], plan.TASKS[j["profile"]][1])
 
+    def test_platform_split_preserves_all_shards(self):
+        for chosen in (self.catalogue, plan.scope(["docs/README.md"], self.catalogue)[0]):
+            matrix = plan.matrix_for(chosen)
+            x86, arm = plan.platform_matrices(matrix)
+            self.assertTrue(all(j["profile"] == "arm" for j in arm["include"]))
+            self.assertTrue(all(j["profile"] != "arm" for j in x86["include"]))
+            key = lambda j: (j["profile"], j["shard"], j["cases"])
+            self.assertEqual(sorted(map(key, matrix["include"])),
+                             sorted(map(key, x86["include"] + arm["include"])))
+
     def test_documentation_and_test_changes(self):
         docs, mode = plan.scope(["docs/README.md"], self.catalogue)
         self.assertEqual(mode, "targeted")
