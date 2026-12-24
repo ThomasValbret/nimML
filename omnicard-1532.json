@@ -1,0 +1,13 @@
+{
+  "number": 1532,
+  "version": "2916fc87c94c9858be75d24beb84ef8e2844dea3",
+  "commands": [
+    [
+      "bash",
+      "tools/run_compile_cache.sh"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
