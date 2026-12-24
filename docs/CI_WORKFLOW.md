@@ -23,15 +23,52 @@ original Nimble tasks.
   planning rather than dropping tests. Full selection verifies exact coverage
   (no duplicate/omitted catalogue case). The batch sizes are not an optimized
   per-case timing model yet. Adjust once per-case receipts establish real timings.
-- **Cache**: if ccache is preinstalled with the standard GCC wrapper, use
-  content-based compiler checks, segregated by OS/architecture/Nim/profile/shard.
-  Otherwise compile normally. No cache-hit rate or time improvement is assumed.
+- **C object cache**: hosted CI installs ccache when absent; the portable
+  shard runs a mandatory real cold/warm/invalidation contract. Other shards
+  can still compile uncached if installation fails. The cache uses compiler
+  content, C source, headers and flags, segregated by OS/architecture/Nim/profile/shard.
+  A cache hit is not a test PASS: linking and all selected tests still run.
+- **ARM toolchain**: one job restores a native Nim 2.4.0 distribution keyed
+  by GCC/glibc version fingerprint, or builds and verifies it on a cache miss.
+  All ARM shards consume that job's verified artifact. x86 shards need not
+  wait for ARM setup. Both platform matrices and the toolchain job must pass.
+  The first cold run still needs one native compiler bootstrap; later runs
+  can reuse the cached toolchain. GitHub cache scope and eviction still apply.
 - **Gate**: all selected jobs must complete successfully. Legacy check names
   are retained as aggregate checks, alongside the new NimML CI gate; branch
   protection configuration is not altered. Full main qualification failures
   must be investigated before promoting/releasing, not silently turned green.
-- **Omnitest**: unchanged. Continue to pin the exact tested source and collect
-  proof for each lot.
+- **Omnitest**: the seven qualification runners use the same content-checked
+  cache by default when ccache is installed. It lives outside the isolated
+  checkout, at `$XDG_CACHE_HOME/nimml/ccache/<arch>/<profile>` (default
+  `~/.cache/nimml/ccache/<arch>/<profile>`). Each profile defaults to 512 MiB;
+  override with `CCACHE_MAXSIZE` or `CCACHE_DIR`. No Nim cache directory,
+  test executable or PASS receipt is persisted by this mechanism. Nim still
+  performs semantic analysis and C generation as required. Only identical
+  eligible C compilations are reused, not a package's whole semantic state.
+  A compiler, changed header/source/option or different architecture may
+  require compilation. Depth-3 evidence includes cache counters, cumulative
+  per cache; the contract separately records isolated cold/warm timings.
+
+## Persistent compilation cache on a test host
+
+Install ccache once (Debian/Ubuntu: `sudo apt-get install -y ccache`),
+then run the usual Omnitest card. No server installation is performed by
+the test scripts. `NIMML_CCACHE_MODE=auto` is default, `on` requires ccache,
+and `off` bypasses it. Explicit `CCACHE_DIR` is supported for a dedicated
+persistent volume. Do not copy caches from untrusted hosts; they contain
+compiled code. Never publish or archive the cache itself as test evidence.
+
+```bash
+bash tools/run_compile_cache.sh
+```
+
+This mandatory contract uses an empty private cache, demonstrates an actual
+hit for an unchanged C dependency, verifies misses and fresh output after
+header/flag/source changes, then rebuilds a Nim program with a fresh Nim cache
+and verifies both hits and changed dependency output. Timings are observations,
+not flaky hardcoded speed thresholds. The cold and warm builds use the same
+source paths to avoid path-dependent generated C differences.
 
 ## Local reproductions and selective retries
 
@@ -61,4 +98,4 @@ Shared/core or infrastructure changes need the broader matrix. Runner queues,
 ARM setup and cold caches can dominate; measure real elapsed time and total
 runner minutes before claiming the targets met. This patch does not change
 branch protection, disable existing test cases, schedule a nightly run or
-alter the current Omnitest campaign.
+change numerical test assertions.

@@ -27,6 +27,9 @@ nimml_proof_provenance() {
   [[ "$NIMML_PROOF_LEVEL" -ge 3 ]] || return 0
   # Deliberately omit hostname, environment, paths, credentials and raw lscpu.
   {
+    if declare -F nimml_cache_stats >/dev/null; then
+      nimml_cache_stats || echo "cache stats unavailable" >&2
+    fi
     printf 'source_sha='; git rev-parse HEAD
     printf 'architecture='; uname -m
     printf 'os='; uname -s

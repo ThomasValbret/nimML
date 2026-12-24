@@ -168,6 +168,15 @@ def matrix_for(chosen):
     return {"include": jobs}
 
 
+def platform_matrices(matrix):
+    jobs = matrix["include"]
+    x86 = [j for j in jobs if j["profile"] != "arm"]
+    arm = [j for j in jobs if j["profile"] == "arm"]
+    if not x86 or not arm or len(x86) + len(arm) != len(jobs):
+        raise ValueError("missing platform qualification")
+    return {"include": x86}, {"include": arm}
+
+
 def diff_paths(base: str):
     if not re.fullmatch(r"[a-f0-9]{40}", base):
         raise ValueError("invalid base SHA; refusing incomplete diff")
@@ -241,6 +250,9 @@ def main():
         if args.output:
             with open(args.output, "a") as out:
                 out.write(f"matrix={result}\nmode={mode}\n")
+                x86, arm = platform_matrices(matrix)
+                out.write("matrix_x86=" + json.dumps(x86, separators=(",", ":")) + "\n")
+                out.write("matrix_arm=" + json.dumps(arm, separators=(",", ":")) + "\n")
         else:
             print(result)
         return 0

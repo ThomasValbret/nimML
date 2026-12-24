@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 out="${1:-build/classic-audit}"
 reps="${NIMML_CLASSIC_BENCH_REPS:-5}"
 mkdir -p "$out" build
+source tools/compiler_cache.sh
+nimml_cache_enable release
 source tools/omnitest_proof.sh
 nimml_proof_init
 # Never publish stale metrics from a prior invocation.
