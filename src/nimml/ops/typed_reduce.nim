@@ -191,3 +191,106 @@ proc logSumExpAs*[A,F](a: TensorOf[A]; arithmetic: typedesc[F]): F =
   visitValues(a,x):
     acc.addTerm(F(exp(floatingCast(x,F)-peak)))
   peak + F(ln(acc.value))
+
+# Matrix contractions share the exact same product barrier and compensated
+# accumulator as dotAs. No per-cell tensor/view allocation or validation.
+proc contractCell[A,B,C,F](ap: ptr UncheckedArray[A]; bp: ptr UncheckedArray[B];
+    ai, bi, astep, bstep, k: int; initial: F; compute: typedesc[C]): F {.inline.} =
+  var acc: Compensated[F]
+  acc.addTerm(initial)
+  template termAt(p: int): F =
+    F(separateProduct(floatingCast(ap[ai+p*astep],C),
+                      floatingCast(bp[bi+p*bstep],C)))
+  for p in 0..<k:
+    acc.addTerm(termAt(p))
+  result = acc.value
+  if finite(result) or not finite(initial): return
+  var scale = abs(initial)
+  for p in 0..<k:
+    let term = termAt(p)
+    if not finite(term): return
+    scale = max(scale,abs(term))
+  if scale > F(0):
+    var scaled: Compensated[F]
+    scaled.addTerm(initial/scale)
+    for p in 0..<k:
+      scaled.addTerm(termAt(p)/scale)
+    result = scaled.value * scale
+
+proc contractionShape[A,B](a: TensorOf[A]; b: TensorOf[B]; vector: static bool): seq[int] =
+  checkTensor(a)
+  checkTensor(b)
+  if a.requiresGrad or b.requiresGrad:
+    raise newException(TensorError,"matrix contraction is raw forward only")
+  if a.shape.len != 2 or b.shape.len != (if vector: 1 else: 2) or
+      a.shape[1] != b.shape[0]:
+    raise newException(TensorError,"incompatible matrix contraction operands")
+  when vector: @[a.shape[0]]
+  else: @[a.shape[0],b.shape[1]]
+
+proc validateDestination[A,B,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
+    expected: openArray[int]) =
+  checkTensor(dst)
+  if dst.requiresGrad or dst.shape != expected or not dst.isContiguous:
+    raise newException(TensorError,"contraction destination must be untracked, contiguous and correctly shaped")
+  # Conservative storage-level alias rejection: disjoint views of a shared
+  # allocation are also refused. No partial writes before validation.
+  when R is A:
+    if sameBuffer(dst,a): raise newException(TensorError,"destination aliases lhs")
+  when R is B:
+    if sameBuffer(dst,b): raise newException(TensorError,"destination aliases rhs")
+
+proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
+    compute: typedesc[C]; accumulate: typedesc[F]; add: bool; vector: static bool) =
+  requireArithmetic(C)
+  requireArithmetic(F)
+  requireArithmetic(R)
+  let m = a.shape[0]
+  let k = a.shape[1]
+  let n = (when vector: 1 else: b.shape[1])
+  if m == 0 or n == 0: return
+  if k == 0:
+    if not add:
+      for i in 0..<dst.numel: dst.basePtr[i] = R(0)
+    return
+  let ap = a.unsafeStorage.data
+  let bp = b.unsafeStorage.data
+  let cp = dst.basePtr
+  let ar = a.strides[0]
+  let ac = a.strides[1]
+  let br = b.strides[0]
+  let bc = (when vector: 0 else: b.strides[1])
+  for i in 0..<m:
+    let ai = a.offset+i*ar
+    for j in 0..<n:
+      let ci = i*n+j
+      let initial = if add: F(cp[ci]) else: F(0)
+      cp[ci] = R(contractCell[A,B,C,F](ap,bp,ai,b.offset+j*bc,ac,br,k,initial,C))
+
+proc matmulAs*[A,B,C,F,R](a: TensorOf[A]; b: TensorOf[B];
+    compute: typedesc[C]; accumulate: typedesc[F]; output: typedesc[R]): TensorOf[R] =
+  ## Ordered, separate rounded products and compensated accumulation.
+  ## Output is allocated exactly once, with no scratch storage.
+  let sh = contractionShape(a,b,false)
+  result = emptyOf[R](sh)
+  contractInto(result,a,b,C,F,false,false)
+
+proc matvecAs*[A,B,C,F,R](a: TensorOf[A]; b: TensorOf[B];
+    compute: typedesc[C]; accumulate: typedesc[F]; output: typedesc[R]): TensorOf[R] =
+  let sh = contractionShape(a,b,true)
+  result = emptyOf[R](sh)
+  contractInto(result,a,b,C,F,false,true)
+
+proc matmulIntoAs*[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
+    compute: typedesc[C]; accumulate: typedesc[F]; add = false) =
+  ## add=true includes the old destination, converted to accumulator type,
+  ## as the first compensated term; K=0 is a no-op in add mode.
+  let sh = contractionShape(a,b,false)
+  validateDestination(dst,a,b,sh)
+  contractInto(dst,a,b,C,F,add,false)
+
+proc matvecIntoAs*[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
+    compute: typedesc[C]; accumulate: typedesc[F]; add = false) =
+  let sh = contractionShape(a,b,true)
+  validateDestination(dst,a,b,sh)
+  contractInto(dst,a,b,C,F,add,true)

@@ -349,3 +349,15 @@ Ne pas relancer 1533 : ses preuves restent valides pour son SHA.
   dispersion, erreurs, allocation et chemin réellement exécuté. Priorité
   à la robustesse CPU et à la finesse mémoire, pas à l'usage d'ASM pour
   lui-même.
+
+### Lot 46 — implémentation
+
+- [GEMM/GEMV typés et contrat d'écriture](PRECISION_MATMUL.md) : produit
+  F32/F64 arrondi séparément, accumulation F32/F64 compensée, sortie
+  F32/F64, strides directs, sortie réutilisable sans scratch. Chemins
+  historiques GEMM FP32/compact conservés, autograd typé non livré.
+- Oracle entier exact, cas adverses et gradients analytiques, quatre
+  profils locaux, 210 mesures CPU. La référence scalaire est lente face
+  au GEMM FP32 vectorisé : ne pas la présenter comme une accélération.
+  Cible lot 47 : microkernels F64/mixed, sélection ISA fiable, tuilage et
+  mesure du compromis erreur/latence/mémoire sous contrats identiques.

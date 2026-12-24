@@ -7,40 +7,91 @@ import ./[gemm, reduce, mixed_matmul, typed_reduce]
 
 export precision_policy, typed_reduce
 
-proc matmulPrecision*[A, B](a: TensorOf[A]; b: TensorOf[B];
-    policy: PrecisionPolicy; layerSpec = none(PrecisionSpec)): Tensor =
-  let plan = resolvePrecision(policy, precisionMatmul, dtypeOf(A), dtypeOf(B),
-                              layerSpec = layerSpec)
-  # Raw math functions cannot silently detach a training graph.
-  checkTensor(a)
-  checkTensor(b)
-  if a.requiresGrad or b.requiresGrad:
-    raise newException(PrecisionError, "precisionMatmul is raw forward only")
-  if a.shape.len != 2 or b.shape.len != 2 or a.shape[1] != b.shape[0]:
-    raise newException(PrecisionError, "incompatible matrices")
-  when A is float32 and B is float32:
-    if plan.route != precisionLegacyDispatch:
-      raise newException(PrecisionError, "invalid F32 route")
-    # Existing matmul initializes every output element, including K == 0.
-    result = empty([a.shape[0], b.shape[1]])
-    matmul(result, a, b)
-  elif (A is Float16 or A is BFloat16 or A is float32) and
-       (B is Float16 or B is BFloat16 or B is float32):
-    if plan.route != precisionCompactScalar:
-      raise newException(PrecisionError, "invalid compact route")
-    result = matmulReduced(a, b)
-  else:
-    raise newException(PrecisionError, "unsupported tensor dtype for matmul")
-
 template requireOutput(R: typedesc; plan: PrecisionPlan) =
   when not (R is float32 or R is float64):
-    {.error: "precision reduction output requires float32 or float64".}
+    {.error: "precision output requires float32 or float64".}
   if resultType(plan.spec) != dtypeOf(R):
     raise newException(PrecisionError,"requested result type differs from precision spec")
 
 template requireFloating(T: typedesc) =
   when not (T is Float16 or T is BFloat16 or T is float32 or T is float64):
-    {.error: "precision reduction requires floating storage".}
+    {.error: "precision operation requires floating storage".}
+
+template typedDispatch(plan, call: untyped): untyped =
+  if arithmeticType(plan.spec) == dtFloat32:
+    if accumulationType(plan.spec) == dtFloat32: call(float32,float32)
+    else: call(float32,float64)
+  else:
+    if accumulationType(plan.spec) == dtFloat32: call(float64,float32)
+    else: call(float64,float64)
+
+proc matmulPrecisionAs*[A,B,R](a: TensorOf[A]; b: TensorOf[B];
+    policy: PrecisionPolicy; output: typedesc[R];
+    layerSpec = none(PrecisionSpec)): TensorOf[R] =
+  requireFloating(A)
+  requireFloating(B)
+  let plan = resolvePrecision(policy,precisionMatmul,dtypeOf(A),dtypeOf(B),layerSpec=layerSpec)
+  requireOutput(R,plan)
+  checkTensor(a)
+  checkTensor(b)
+  if a.requiresGrad or b.requiresGrad:
+    raise newException(PrecisionError,"precisionMatmul is raw forward only")
+  if a.shape.len != 2 or b.shape.len != 2 or a.shape[1] != b.shape[0]:
+    raise newException(PrecisionError,"incompatible matrices")
+  if plan.route == precisionLegacyDispatch:
+    when A is float32 and B is float32 and R is float32:
+      result = empty([a.shape[0],b.shape[1]])
+      matmul(result,a,b)
+      return
+    else: raise newException(PrecisionError,"invalid F32 route")
+  if plan.route == precisionCompactScalar:
+    when R is float32 and
+         (A is Float16 or A is BFloat16 or A is float32) and
+         (B is Float16 or B is BFloat16 or B is float32) and
+         (A is Float16 or A is BFloat16 or B is Float16 or B is BFloat16):
+      return matmulReduced(a,b)
+    else: raise newException(PrecisionError,"invalid compact route")
+  template run(C,F: typedesc): untyped = matmulAs(a,b,C,F,R)
+  typedDispatch(plan,run)
+
+proc matmulPrecision*[A,B](a: TensorOf[A]; b: TensorOf[B];
+    policy: PrecisionPolicy; layerSpec = none(PrecisionSpec)): Tensor =
+  matmulPrecisionAs(a,b,policy,float32,layerSpec)
+
+proc matvecPrecisionAs*[A,B,R](a: TensorOf[A]; b: TensorOf[B];
+    policy: PrecisionPolicy; output: typedesc[R];
+    layerSpec = none(PrecisionSpec)): TensorOf[R] =
+  requireFloating(A)
+  requireFloating(B)
+  let plan = resolvePrecision(policy,precisionMatvec,dtypeOf(A),dtypeOf(B),layerSpec=layerSpec)
+  requireOutput(R,plan)
+  checkTensor(a)
+  checkTensor(b)
+  if a.requiresGrad or b.requiresGrad or a.shape.len != 2 or
+      b.shape.len != 1 or a.shape[1] != b.shape[0]:
+    raise newException(PrecisionError,"incompatible raw matvec operands")
+  template run(C,F: typedesc): untyped = matvecAs(a,b,C,F,R)
+  typedDispatch(plan,run)
+
+proc matmulPrecisionInto*[A,B,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
+    policy: PrecisionPolicy; add = false; layerSpec = none(PrecisionSpec)) =
+  requireFloating(A)
+  requireFloating(B)
+  let plan = resolvePrecision(policy,precisionMatmul,dtypeOf(A),dtypeOf(B),layerSpec=layerSpec)
+  requireOutput(R,plan)
+  if plan.route != precisionTypedScalar:
+    raise newException(PrecisionError,"destination mode requires the typed scalar route")
+  template run(C,F: typedesc): untyped = matmulIntoAs(dst,a,b,C,F,add)
+  typedDispatch(plan,run)
+
+proc matvecPrecisionInto*[A,B,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
+    policy: PrecisionPolicy; add = false; layerSpec = none(PrecisionSpec)) =
+  requireFloating(A)
+  requireFloating(B)
+  let plan = resolvePrecision(policy,precisionMatvec,dtypeOf(A),dtypeOf(B),layerSpec=layerSpec)
+  requireOutput(R,plan)
+  template run(C,F: typedesc): untyped = matvecIntoAs(dst,a,b,C,F,add)
+  typedDispatch(plan,run)
 
 proc sumPrecisionAs*[A,R](a: TensorOf[A]; policy: PrecisionPolicy;
     output: typedesc[R]; layerSpec = none(PrecisionSpec)): R =

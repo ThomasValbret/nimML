@@ -3,10 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile="${1:-release}"
-case "$profile" in release|bounds|sanitize|scalar|bench) ;; *) echo "Invalid profile" >&2; exit 2 ;; esac
+case "$profile" in release|bounds|sanitize|scalar|bench|matrixbench) ;; *) echo "Invalid profile" >&2; exit 2 ;; esac
 source tools/compiler_cache.sh
 cache_profile="$profile"
-[[ "$profile" != bench ]] || cache_profile=release
+case "$profile" in bench|matrixbench) cache_profile=release ;; esac
 nimml_cache_enable "$cache_profile"
 source tools/omnitest_proof.sh
 nimml_proof_init
@@ -34,14 +34,19 @@ case "$profile" in
     export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
     ;;
   bench) flags+=(-d:release --passC:-O3); source_file=tools/bench_precision_primitives.nim ;;
+  matrixbench) flags+=(-d:release --passC:-O3); source_file=tools/bench_precision_matmul.nim ;;
 esac
 out="build/precision-primitives/$profile"
 mkdir -p "$out"
 "${NIM:-nim}" c "${flags[@]}" "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" \
   "--nimcache:$out/cache" "-o:$out/run" "$source_file"
-if [[ "$profile" == bench ]]; then
+if [[ "$profile" == bench || "$profile" == matrixbench ]]; then
   "$out/run" | tee "$out/samples.csv"
-  nimml_proof_copy 3 "$out/samples.csv" precision-primitives-samples.csv
+  if [[ "$profile" == matrixbench ]]; then
+    nimml_proof_copy 3 "$out/samples.csv" precision-matmul-samples.csv
+  else
+    nimml_proof_copy 3 "$out/samples.csv" precision-primitives-samples.csv
+  fi
 else
   "$out/run" | tee "$out/test.txt"
   nimml_proof_copy 3 "$out/test.txt" precision-primitives-test.txt
