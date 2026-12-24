@@ -1,0 +1,28 @@
+{
+  "number": 1533,
+  "version": "0e3a8d4c23596c98fa2e519491af8f1a24b32ef4",
+  "commands": [
+    [
+      "python3",
+      "tools/test_neural_precision.py"
+    ],
+    [
+      "bash",
+      "tools/run_neural_reference.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_neural_reference.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_neural_reference.sh",
+      "sanitize"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
