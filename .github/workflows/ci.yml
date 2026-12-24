@@ -1,128 +1,133 @@
 name: NimML CI
 on:
-  push:
   pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
+# Do not cancel qualification of main; each new PR head supersedes its older run.
+concurrency:
+  group: nimml-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
+  plan:
     runs-on: ubuntu-latest
-    # Lot 39: both portable runs exhausted 30 minutes while still compiling
-    # the last tests. Keep all tests and demos; leave 15 minutes of headroom.
-    timeout-minutes: 45
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Test planner and validate current catalogue
+        run: python3 tools/ci/test_plan.py
+      - name: Plan exact test shards
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            python3 tools/ci/plan.py plan --base "$BASE_SHA" --output "$GITHUB_OUTPUT"
+          else
+            python3 tools/ci/plan.py plan --full --output "$GITHUB_OUTPUT"
+          fi
+
+  units:
+    needs: plan
+    name: "${{ matrix.profile }} shard ${{ matrix.shard }}"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        profile: [portable, avx2]
+      max-parallel: 18
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 128M
+      CCACHE_DIR: ${{ github.workspace }}/.ci-ccache
     steps:
       - uses: actions/checkout@v4
       - uses: jiro4989/setup-nim-action@v2
         with:
           nim-version: '2.4.0'
       - run: nim --version
-      - name: Publier ISA détectée
-        run: |
-          mkdir -p build
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
-      - name: Portable suite
-        if: matrix.profile == 'portable'
-        run: nimble test -y
-      - name: Demos (M11)
-        if: matrix.profile == 'portable'
-        run: nimble demos -y
-      - name: AVX2/FMA suite
+      - name: Verify native ISA
         if: matrix.profile == 'avx2'
         run: |
           grep -qw avx2 /proc/cpuinfo
           grep -qw fma /proc/cpuinfo
-          nimble testSimd -y
-      - name: Codes de sortie
-        if: always()
+      - name: Verify ARM architecture
+        if: matrix.profile == 'arm'
+        run: test "$(uname -m)" = aarch64
+      - name: Enable optional compiler cache if preinstalled
+        id: cache-check
         run: |
-          echo "job=test profile=${{ matrix.profile }} conclusion=${{ job.status }}"
-  test-arm:
-    # M8: qualification portable aarch64 (pas de profil AVX2 ici).
-    runs-on: ubuntu-24.04-arm
-    # Lot 18 ARM64 reached the 30-minute ceiling; preserve the full suite.
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
+          if command -v ccache >/dev/null && test -e /usr/lib/ccache/gcc; then
+            echo /usr/lib/ccache >> "$GITHUB_PATH"
+            ccache --version
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ccache unavailable; running uncached"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/cache@v4
+        if: steps.cache-check.outputs.enabled == 'true'
         with:
-          nim-version: '2.4.0'
-      - run: nim --version
-      - run: uname -m
-      - name: Publier ISA détectée
-        run: |
-          mkdir -p build
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
-      - run: nimble test -y
-      - name: Codes de sortie
-        if: always()
-        run: echo "job=test-arm conclusion=${{ job.status }}"
-  test-sanitize:
-    # M8r: ASan + UBSan via --passC/--passL -fsanitize=address,undefined.
-    runs-on: ubuntu-latest
-    # Lot 19 reached the 30-minute ceiling; preserve the full suite.
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: '2.4.0'
-      - run: nim --version
-      - run: gcc --version
-      - name: Publier ISA détectée
-        run: |
-          mkdir -p build
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
-      - name: Suite ASan/UBSan
+          path: .ci-ccache
+          key: nimml-ccache-v1-${{ runner.os }}-${{ runner.arch }}-nim240-${{ matrix.profile }}-${{ matrix.shard }}-${{ github.sha }}
+          restore-keys: |
+            nimml-ccache-v1-${{ runner.os }}-${{ runner.arch }}-nim240-${{ matrix.profile }}-${{ matrix.shard }}-
+      - name: Publish detected NimML ISA (once per profile)
+        if: matrix.shard == 1 && matrix.profile != 'demos'
         env:
-          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1:abort_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: nimble testSanitize -y
-      - name: Codes de sortie
-        if: always()
-        run: echo "job=test-sanitize conclusion=${{ job.status }}"
-  test-bounds:
-    # M8r: contrôles de bornes Nim (sans -d:danger, sans -d:release).
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: '2.4.0'
-      - run: nim --version
-      - name: Publier ISA détectée
+          PROFILE: ${{ matrix.profile }}
         run: |
           mkdir -p build
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --passL:-lm -o:build/print_isa tools/print_isa.nim
-      - name: Suite bornes
-        run: nimble testBounds -y
-      - name: Codes de sortie
+          flags=()
+          if [ "$PROFILE" != bounds ]; then flags+=(-d:release); fi
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc "${flags[@]}" --passL:-lm -o:build/print_isa tools/print_isa.nim
+      - name: Run planned cases
+        env:
+          PROFILE: ${{ matrix.profile }}
+          CASES: ${{ matrix.cases }}
+        run: python3 tools/ci/plan.py run --profile "$PROFILE" --cases "$CASES" --receipt build/ci/receipt.json
+      - name: Cache statistics
+        if: always() && steps.cache-check.outputs.enabled == 'true'
+        run: ccache --show-stats
+      - uses: actions/upload-artifact@v4
         if: always()
-        run: echo "job=test-bounds conclusion=${{ job.status }}"
-  test-pool-stress:
-    # M8r: stress répété du pool (alternative pragmatique à TSan).
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: '2.4.0'
-      - run: nim --version
-      - name: Publier ISA détectée
+          name: ci-${{ matrix.profile }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: build/ci/receipt.json
+          if-no-files-found: warn
+
+  # Preserve the six historical check names during migration. Every alias is a
+  # conservative aggregate of the entire selected matrix, not a bypass of a
+  # failed or skipped shard. The new single gate can be required later by an admin.
+  gate:
+    needs: [plan, units]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ["NimML CI gate", "test (portable)", "test (avx2)", "test-arm", "test-sanitize", "test-bounds", "test-pool-stress"]
+    name: ${{ matrix.check }}
+    env:
+      PLAN_RESULT: ${{ needs.plan.result }}
+      UNIT_RESULT: ${{ needs.units.result }}
+      MODE: ${{ needs.plan.outputs.mode }}
+    steps:
+      - name: Require all planned shards
         run: |
-          mkdir -p build
-          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/print_isa tools/print_isa.nim
-      - name: Stress pool
-        run: nimble testPoolStress -y
-      - name: Codes de sortie
-        if: always()
-        run: echo "job=test-pool-stress conclusion=${{ job.status }}"
-  # Jobs macOS/Windows : runners non disponibles sur cette org
-  # (ex. macos-14-arm64-us-default non supporté). Modules OS présents
-  # (`backend/os/macos.nim`, `windows.nim`) + `tests/test_os_host.nim`
-  # pour qualification locale / CI future.
+          echo "scope=$MODE plan=$PLAN_RESULT units=$UNIT_RESULT"
+          test "$PLAN_RESULT" = success
+          test "$UNIT_RESULT" = success
+          test "$MODE" = targeted || test "$MODE" = full
