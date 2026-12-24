@@ -64,3 +64,58 @@ No fixture regeneration is performed by NimML or Omnitest. Both the PyTorch
 cross-check and NimML CI must pass before treating the independent qualification
 as validated. A local environment without Nim or Torch cannot certify these
 runtime comparisons.
+
+
+## Lot 43 — Matched FP32 accuracy benchmark
+
+Lot 41 validated the independent oracle against FP64 PyTorch, **not** a
+head-to-head FP32 comparison. The NumPy analytical fixture and both original
+acceptance tolerances are unchanged; the existing FP64 check still runs.
+Lot 43 adds an actual CPU PyTorch FP32 execution (pinned PyTorch 2.8.0,
+one thread, deterministic operators) and pairs each observed output/gradient/
+SGD-updated parameter with the exact same fixture coordinate and NimML
+variant on the same CI runner. For the FP16/BF16 variants, both implementations
+round the operands and compute with FP32 masters/gradients under the same STE
+contract; this is not a native-autocast performance comparison.
+
+- All 960 unique PyTorch values and 5,340 NimML values (50 variants) must
+  be present exactly once in their respective receipts. Unknown, duplicated,
+  missing, nonfinite, inconsistent reference or non-binary32 values fail.
+- Absolute, relative (nonzero references), RMSE and integer FP32 ULP distance
+  to the rounded FP64 fixture are measured. Relative/ULP statistics near
+  zero can be misleading: additionally isolate reference magnitudes <= 1e-12,
+  reporting absolute errors there and relative/ULP statistics outside that
+  reporting floor. The floor is **not** a changed acceptance threshold.
+- Report actual paired absolute-error wins, losses and ties for the 5,340
+  matched observations, per variant and globally, alongside unique PyTorch
+  statistics (960 values) and the explicitly repeated matched baseline.
+  No superiority threshold is imposed before empirical calibration.
+- The previous campaign's real receipt has been replayed with this evaluator:
+  5,340/5,340 records accepted, 4,028 correctly rounded to the fixture,
+  95th percentile 2 ULP. Large near-zero ULP distances include key-projection
+  bias gradients whose analytical value should vanish by attention's
+  uniform-logit-shift invariance; the FP64 fixture has small residuals.
+  This is a reason to report absolute error, not to discard the records.
+- Build the reference in CI; the test VPS does not need PyTorch, NumPy,
+  a model download or network access for the Nim-only evaluation. Omnitest
+  depth 3 records the raw values plus the per-variant accuracy summary.
+  CI publishes actual paired CSV and JSON with tested source/tool versions.
+- No numerical kernels have been changed in this lot. The next optimization
+  should be based on the observed largest meaningful same-precision error
+  (for example FP64 intermediate accumulation or compensated summation);
+  benchmark accuracy and runtime before selecting a default implementation.
+
+Local commands when Python, Nim and the optional pinned Torch stack are available:
+
+```bash
+python3 tools/test_neural_precision.py
+python3 tools/neural_reference.py --verify-torch --torch-fp32 --observations build/precision/torch-fp32.csv
+OMNITEST_PROOF_DIR="$PWD/build/precision/nim-proof" OMNITEST_PROOF_DEPTH=3 bash tools/run_neural_reference.sh release
+python3 tools/neural_precision.py --nim build/precision/nim-proof/3/neural-reference-comparisons.csv --torch build/precision/torch-fp32.csv --output build/precision/comparison.json --detail build/precision/comparison.csv
+```
+
+Lot 42 cache precondition: [1531](https://github.com/ThomasValbret/Omnitest/blob/results/runs/run-20261224T133015-3f1a166664b7f519/report.md)
+passed 19 functional units; the failed cache prerequisite was verified alone
+at the same source by [1532](https://github.com/ThomasValbret/Omnitest/blob/results/runs/run-20261224T134352-3c7d1873b6f15d0c/report.md).
+The small cold/warm Nim build took 1.90/0.57 s and reused six C objects.
+This is not a measurement of full-CI wall time.

@@ -7,6 +7,7 @@ PyTorch is an independent second reference, never imported by NimML.
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 from pathlib import Path
@@ -167,16 +168,19 @@ def make():
             "cases":cases}
 
 
-def torch_check(data):
+def torch_check(data, precision="fp64", observations=None):
     import torch
     import torch.nn.functional as F
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
+    compute_dtype = {"fp64": torch.float64, "fp32": torch.float32}[precision]
+    atol, rtol = (2e-9, 2e-8) if precision == "fp64" else (3e-5, 3e-5)
+    rows = []
     total=0
     peak=0.0
     for c in data["cases"]:
         def leaf(z, tracked=True):
-            return torch.tensor(unpack(z),dtype=torch.float64,requires_grad=tracked)
+            return torch.tensor(unpack(z),dtype=compute_dtype,requires_grad=tracked)
         x=leaf(c["x"])
         g=leaf(c["gy"],False)
         p=[leaf(z) for z in c["params"]]
@@ -188,7 +192,7 @@ def torch_check(data):
             def q(a,kind):
                 if kind=="fp32": return a
                 dtype={"fp16":torch.float16,"bf16":torch.bfloat16}[kind]
-                rounded=a.float().to(dtype).double()
+                rounded=a.float().to(dtype).to(a.dtype)
                 # NimML stores rounded operands but propagates FP32 gradients.
                 # This STE deliberately does not emulate torch's native autocast.
                 return a+(rounded-a).detach()
@@ -219,20 +223,37 @@ def torch_check(data):
         for name,val in actual.items():
             arrays=val if isinstance(val,list) else [val]
             refs=c["expected"][name] if isinstance(val,list) else [c["expected"][name]]
-            for a,r in zip(arrays,refs,strict=True):
+            for i,(a,r) in enumerate(zip(arrays,refs,strict=True)):
                 b=unpack(r)
-                np.testing.assert_allclose(a,b,rtol=2e-8,atol=2e-9,err_msg=f'{c["name"]}/{name}')
+                np.testing.assert_allclose(a,b,rtol=rtol,atol=atol,err_msg=f'{c["name"]}/{name}')
+                tensor = {"y": "output", "dx": "input_grad", "grads": f"param_grad{i}",
+                          "updated": f"updated_param{i}"}[name]
+                rows.extend((c["name"], tensor, n, float(v), float(ref))
+                            for n,(v,ref) in enumerate(zip(a.ravel(),b.ravel(),strict=True)))
                 total+=a.size
                 peak=max(peak,float(np.max(np.abs(a-b))))
         print(f"PASS {c['name']}")
-    print(f"PyTorch {torch.__version__}: {len(data['cases'])} cases, {total} values; max_abs_error={peak:.9g}")
+    if total != 960:
+        raise ValueError(f"Unexpected reference coverage: {total}")
+    if observations:
+        path = Path(observations)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(["case", "tensor", "index", "actual", "expected"])
+            writer.writerows(rows)
+    print(f"PyTorch {torch.__version__} CPU {precision}: {len(data['cases'])} cases, {total} values; max_abs_error={peak:.9g}")
 
 
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument("--generate",action="store_true")
     parser.add_argument("--verify-torch",action="store_true")
+    parser.add_argument("--torch-fp32", action="store_true", help="Run the same mathematical contract in FP32")
+    parser.add_argument("--observations", type=Path, help="Record FP32 per-value output (requires --torch-fp32)")
     args=parser.parse_args()
+    if args.observations and not args.torch_fp32:
+        parser.error("--observations requires --torch-fp32")
     if args.generate:
         data=make()
         FIXTURE.write_text(json.dumps(data,sort_keys=True,separators=(",",":"),allow_nan=False)+"\n")
@@ -240,6 +261,8 @@ def main():
         data=json.loads(FIXTURE.read_text())
     if args.verify_torch:
         torch_check(data)
+    if args.torch_fp32:
+        torch_check(data, "fp32", args.observations)
 
 if __name__=="__main__":
     main()
