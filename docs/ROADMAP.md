@@ -100,3 +100,7 @@ not completion of every architecture's Parameter conversion or a stable-key
 optimizer wire-format migration.
 
 Lot 38: [composable neural graphs and named multi-objective training](GRAPH_COMPOSITION.md).
+
+## Priorité actualisée — 24 décembre 2026
+
+Quentin approuve la généralisation des précisions FP16/BF16/FP32/FP64, le choix indépendant du stockage, calcul et accumulateur, et l'adaptation par opération orientée CPU. Voir le [programme multiprécision CPU-first, lots 44–58](PRECISION_ROADMAP.md), qui prend la priorité sur la numérotation prospective 42–50 ci-dessus (objectifs HF, quantification, génération, IO et release conservés, non annulés). Les lots 42 et 43 réellement livrés sont respectivement cache de compilation et comparatif FP32 ; le lot 43 est en cours de qualification.
