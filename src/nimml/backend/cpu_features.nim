@@ -58,6 +58,7 @@ proc osSupportsZmm(): bool =
 
 proc hardwareAvx2Fma*: bool =
   when defined(amd64) or defined(i386):
+    if cpuidLeaf(0, 0).eax < 7'u32: return false
     let leaf1 = cpuidLeaf(1, 0)
     let leaf7 = cpuidLeaf(7, 0)
     let avx = (leaf1.ecx and (1'u32 shl 28)) != 0
@@ -96,8 +97,29 @@ proc hardwareAvx512Vnni*: bool =
 proc hardwareAvx512Bf16*: bool =
   when defined(amd64) or defined(i386):
     if not hardwareAvx512Fma(): return false
+    if cpuidLeaf(7, 0).eax < 1'u32: return false
     let leaf7 = cpuidLeaf(7, 1)
     (leaf7.eax and (1'u32 shl 5)) != 0
+  else:
+    false
+
+proc hardwareF16c*: bool =
+  ## x86 conversion instructions only: does not imply FP16 arithmetic or AVX2.
+  when defined(amd64) or defined(i386):
+    if cpuidLeaf(0, 0).eax < 1'u32: return false
+    let leaf1 = cpuidLeaf(1, 0)
+    let required = (1'u32 shl 27) or (1'u32 shl 28) or (1'u32 shl 29)
+    if (leaf1.ecx and required) != required: return false
+    osSupportsYmm()
+  else:
+    false
+
+proc hardwareAvx512Fp16*: bool =
+  ## Conservative feature check under the existing AVX-512 runtime contract.
+  ## Detection is not a promise that an FP16 kernel is implemented.
+  when defined(amd64) or defined(i386):
+    if not hardwareAvx512Fma(): return false
+    (cpuidLeaf(7, 0).edx and (1'u32 shl 23)) != 0
   else:
     false
 
@@ -116,7 +138,10 @@ when (defined(arm64) or defined(aarch64)) and defined(linux):
     AtHwcap = 16.culong
     AtHwcap2 = 26.culong
     HwcapSve = 1.culong shl 22
-    Hwcap2Asimddp = 1.culong shl 4
+    HwcapAsimddp = 1.culong shl 20  # HWCAP, not HWCAP2/SVEBITPERM.
+    HwcapFphp = 1.culong shl 9
+    HwcapAsimdhp = 1.culong shl 10
+    Hwcap2Bf16 = 1.culong shl 14
 
 proc hardwareSve*: bool =
   ## SVE via AT_HWCAP (Linux). Absent sur Apple Silicon actuel.
@@ -131,20 +156,44 @@ proc hardwareSve*: bool =
     false
 
 proc hardwareDotProd*: bool =
-  ## ARM DotProd (INT8) — AT_HWCAP2 bit 4 sur Linux ; sur Apple : présent depuis M1.
+  ## ARM DotProd (INT8) — AT_HWCAP bit 20 sur Linux ; sur Apple : présent depuis M1.
   when defined(arm64) or defined(aarch64):
     when defined(macosx):
       true
     elif defined(linux):
-      (getauxval(AtHwcap2) and Hwcap2Asimddp) != 0
+      (getauxval(AtHwcap) and HwcapAsimddp) != 0
     else:
       false
   else:
     false
 
+proc hardwareArmFp16*: bool =
+  ## Linux AArch64: both scalar and ASIMD half precision arithmetic.
+  ## Unknown platforms remain false until their OS detection is implemented.
+  when (defined(arm64) or defined(aarch64)) and defined(linux):
+    let required = HwcapFphp or HwcapAsimdhp
+    (getauxval(AtHwcap) and required) == required
+  else:
+    false
+
+proc hardwareArmBf16*: bool =
+  ## Linux AArch64 AdvSIMD BF16 (distinct from SVE BF16).
+  when (defined(arm64) or defined(aarch64)) and defined(linux):
+    (getauxval(AtHwcap2) and Hwcap2Bf16) != 0
+  else:
+    false
+
+type CpuPrecisionFeatures* = object
+  ## Snapshot for diagnostics/planning; no probing in kernel inner loops.
+  detectedIsa*: CpuIsa
+  f16cConversion*, avx512Fp16*, avx512Bf16*: bool
+  neonFp16*, neonBf16*, neonDotProd*, sve*: bool
+  cache*: CpuCacheInfo
+
 proc detectCpuCacheInfo*: CpuCacheInfo =
   result = CpuCacheInfo()
   when defined(amd64) or defined(i386):
+    if cpuidLeaf(0, 0).eax < 4'u32: return
     for i in 0'u32 .. 8'u32:
       let leaf = cpuidLeaf(4, i)
       let cacheType = leaf.eax and 0x1f'u32
@@ -190,3 +239,12 @@ proc cpuIsaName*(isa: CpuIsa): string =
   of isaAvx512Fma: "avx512+fma"
   of isaNeon: "neon"
   of isaSve: "sve"
+
+proc detectCpuPrecisionFeatures*(): CpuPrecisionFeatures =
+  ## Snapshot outside hot loops. detectedIsa is the baseline dispatch choice,
+  ## not a context override, nor a ranking of mixed-precision implementations.
+  CpuPrecisionFeatures(detectedIsa: detectCpuIsa(),
+    f16cConversion: hardwareF16c(), avx512Fp16: hardwareAvx512Fp16(),
+    avx512Bf16: hardwareAvx512Bf16(), neonFp16: hardwareArmFp16(),
+    neonBf16: hardwareArmBf16(), neonDotProd: hardwareDotProd(),
+    sve: hardwareSve(), cache: detectCpuCacheInfo())

@@ -54,6 +54,15 @@ DOMAIN_PREFIX = {
     "src/nimml/nn/layers/": NEURAL | NLP,
     "src/nimml/nn/architectures/": NEURAL | NLP,
 }
+# Additive raw forward policy has no consumers in legacy kernels. Only these
+# exact leaf modules use the focused policy/reference/sentinel path. Shared
+# CPU feature detection, alloc, facade, kernel implementations and catalogue
+# edits still force full coverage.
+PRECISION_LEAVES = frozenset({
+    "src/nimml/runtime/precision_policy.nim",
+    "src/nimml/ops/precision_ops.nim",
+})
+PRECISION_CASES = frozenset({"test_precision_policy", "test_neural_reference", "test_cpu_profile"})
 SENTINELS = frozenset({"tensor_safety", "ci_robustesse", "mixed_precision", "layer_ctx", "isa_dispatch"})
 STR = r'"(?:[^"\\]|\\.)*"'
 EXPR = re.compile(rf"(?:{STR}|san)(?:\s*&\s*(?:{STR}|san))*\Z")
@@ -113,12 +122,36 @@ def load_catalog() -> dict[str, list[dict]]:
     return parse_catalog((ROOT / "nimml.nimble").read_text())
 
 
+def precision_leaves_isolated():
+    # Keep the fast path only while the registry is an opt-in leaf. A future
+    # integration in a layer/context (including through the facade) must switch
+    # back to full until that consumer's dependency coverage is classified.
+    names = re.compile(r"\b(?:precisionpolicy|precisionops|PrecisionPolicy|PrecisionSpec|"
+                       r"resolvePrecision|precisionCapability|matmulPrecision|"
+                       r"sumPrecision|dotPrecision)\b", re.I)
+    sources = list((ROOT / "src/nimml").rglob("*.nim"))
+    if not sources:
+        return False
+    for source in sources:
+        path = source.relative_to(ROOT).as_posix()
+        if path in PRECISION_LEAVES or path == "src/nimml/init.nim":
+            continue
+        if names.search(source.read_text(encoding="utf-8").replace("_", "")):
+            return False
+    return True
+
+
 def scope(paths: list[str], catalogue: dict[str, list[dict]], full: bool = False):
     known = {c["path"] for group in catalogue.values() for c in group}
     changed, selected_domains = set(), set()
     for path in paths:
         if path in known:
             changed.add(Path(path).stem)
+        elif path in PRECISION_LEAVES:
+            if precision_leaves_isolated():
+                changed.update(PRECISION_CASES)
+            else:
+                full = True
         elif (path.startswith("docs/") and path.endswith(".md")) or path in {"README.md", "LICENSE"}:
             continue
         else:

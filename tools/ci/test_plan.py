@@ -57,6 +57,41 @@ class Planner(unittest.TestCase):
         scoped, _ = plan.scope(["src/nimml/classic/tree.nim"], expanded)
         self.assertIn(new, scoped["portable"])
 
+    def test_precision_leaf_scope(self):
+        for path in plan.PRECISION_LEAVES:
+            chosen, mode = plan.scope([path], self.catalogue)
+            self.assertEqual(mode, "targeted")
+            for profile in ("portable", "avx2", "arm", "bounds", "sanitize"):
+                available = {c["case"] for c in self.catalogue[profile]}
+                selected = {c["case"] for c in chosen[profile]}
+                self.assertIn("test_precision_policy", available)
+                self.assertIn("test_precision_policy", selected)
+                self.assertTrue((plan.PRECISION_CASES & available) <= selected)
+                self.assertTrue(({"test_"+x for x in plan.SENTINELS} & available) <= selected)
+            self.assertNotIn("test_classic_numerics",
+                             {c["case"] for c in chosen["portable"]})
+        with patch.object(plan, "precision_leaves_isolated", return_value=False):
+            self.assertEqual(plan.scope(list(plan.PRECISION_LEAVES), self.catalogue),
+                             (self.catalogue, "full"))
+        for shared in ("src/nimml/backend/cpu_features.nim",
+                       "src/nimml/ops/gemm.nim", "src/nimml/init.nim"):
+            chosen, mode = plan.scope(list(plan.PRECISION_LEAVES)+[shared], self.catalogue)
+            self.assertEqual((chosen, mode), (self.catalogue, "full"))
+
+    def test_precision_consumer_detection(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "src/nimml"
+            src.mkdir(parents=True)
+            file = src / "some_layer.nim"
+            file.write_text("import nimml\n")
+            with patch.object(plan, "ROOT", root):
+                self.assertTrue(plan.precision_leaves_isolated())
+                file.write_text("import nimml\nlet p: Precision_Policy\n")
+                self.assertFalse(plan.precision_leaves_isolated())
+
     def test_fail_closed_scope(self):
         for path in ["src/nimml/core/alloc.nim", "src/nimml/nn/model.nim",
                      ".github/workflows/ci.yml", "nimml.nimble", "tests/fixtures/x",
