@@ -1,0 +1,43 @@
+{
+  "number": 1536,
+  "version": "3419013b832bdc2f6483d4dd440eba5d69578ded",
+  "commands": [
+    [
+      "python3",
+      "tools/ci/test_plan.py"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "matrixbench"
+    ],
+    [
+      "bash",
+      "tools/run_precision_policy.sh",
+      "release"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
