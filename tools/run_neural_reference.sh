@@ -35,3 +35,10 @@ mkdir -p "build/neural-reference/$profile"
   "--nimcache:build/neural-reference/$profile/cache" \
   "-o:build/neural-reference/$profile/test" tests/test_neural_reference.nim
 "build/neural-reference/$profile/test"
+# The existing numeric assertions remain authoritative. Enrich depth-3
+# receipts without requiring NumPy/PyTorch or network access on the test host.
+if [[ "$NIMML_PROOF_LEVEL" -ge 3 ]]; then
+  python3 tools/neural_precision.py \
+    --nim "$OMNITEST_PROOF_DIR/3/neural-reference-comparisons.csv" \
+    --output "$OMNITEST_PROOF_DIR/2/neural-precision-summary.json"
+fi
