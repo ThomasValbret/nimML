@@ -25,10 +25,13 @@ doAssert resolvePrecision(legacy, precisionMatmul, dtFloat32, dtFloat32).route =
   precisionLegacyDispatch
 doAssert precisionCapability(precisionMatmul, mixed) == precisionCompactScalar
 for op in PrecisionOperation:
-  doAssert precisionCapability(op, fp64) == precisionUnavailable
+  if op in {precisionSum,precisionDot,precisionMoments,precisionLogSumExp}:
+    doAssert precisionCapability(op, fp64) == precisionTypedScalar
+  else:
+    doAssert precisionCapability(op, fp64) == precisionUnavailable
   doAssert precisionCapability(op, fp32, precisionBackward) == precisionUnavailable
-doAssert precisionCapability(precisionSum, acc64) == precisionUnavailable
-doAssert precisionCapability(precisionDot, wideProduct) == precisionUnavailable
+doAssert precisionCapability(precisionSum, acc64) == precisionTypedScalar
+doAssert precisionCapability(precisionDot, wideProduct) == precisionTypedScalar
 doAssert precisionCapability(precisionMatmul,
   precisionSpec(dtFloat32,dtFloat32,dtFloat32,dtFloat32,dtFloat32,
                 separateProduct=true)) == precisionUnavailable

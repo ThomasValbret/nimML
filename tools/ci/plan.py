@@ -61,8 +61,9 @@ DOMAIN_PREFIX = {
 PRECISION_LEAVES = frozenset({
     "src/nimml/runtime/precision_policy.nim",
     "src/nimml/ops/precision_ops.nim",
+    "src/nimml/ops/typed_reduce.nim",
 })
-PRECISION_CASES = frozenset({"test_precision_policy", "test_neural_reference", "test_cpu_profile"})
+PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile"})
 SENTINELS = frozenset({"tensor_safety", "ci_robustesse", "mixed_precision", "layer_ctx", "isa_dispatch"})
 STR = r'"(?:[^"\\]|\\.)*"'
 EXPR = re.compile(rf"(?:{STR}|san)(?:\s*&\s*(?:{STR}|san))*\Z")
@@ -128,7 +129,8 @@ def precision_leaves_isolated():
     # back to full until that consumer's dependency coverage is classified.
     names = re.compile(r"\b(?:precisionpolicy|precisionops|PrecisionPolicy|PrecisionSpec|"
                        r"resolvePrecision|precisionCapability|matmulPrecision|"
-                       r"sumPrecision|dotPrecision)\b", re.I)
+                       r"sumPrecision|dotPrecision|sumPrecisionAs|dotPrecisionAs|momentsPrecisionAs|logSumExpPrecisionAs|"
+                       r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs)\b", re.I)
     sources = list((ROOT / "src/nimml").rglob("*.nim"))
     if not sources:
         return False

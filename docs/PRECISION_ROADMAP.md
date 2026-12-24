@@ -9,9 +9,10 @@ Python ni GPU obligatoire. Python/PyTorch/NumPy servent uniquement aux
 oracles et benchmarks de développement.
 
 **Statut :** plan approuvé ; lot 43 fusionné et campagne 1533 réussie.
-Lot 44 : première API de contrats, registre et baseline CPU livrés pour
-qualification ; [contrat et limites du lot 44](PRECISION_POLICY.md).
-Les lots 45+ restent des objectifs, pas des capacités livrées. Les numéros ci-dessous
+Lot 44 : [PR #131 fusionnée](https://github.com/ThomasValbret/nimML/pull/131),
+CI verte ; campagne 1534 en cours au démarrage du lot 45.
+Lot 45 : [conversions directes et réductions typées](PRECISION_PRIMITIVES.md)
+livrées pour qualification. Les lots 46+ restent des objectifs. Les numéros ci-dessous
 sont des unités d'intégration proposées, ajustables à la taille et aux preuves.
 Le [plan historique](ROADMAP.md) lots 42–50 contient des objectifs encore
 pertinents (HF/tokenizer, quantification compacte, KV/génération,

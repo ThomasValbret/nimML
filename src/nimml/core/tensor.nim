@@ -137,10 +137,22 @@ proc reachableIndexRange*(shape, strides: openArray[int], offset: int): tuple[mi
     if shape[i] == 0:
       return (0, -1)  # tenseur vide : aucun accès
     let last = shape[i] - 1
-    if strides[i] > 0:
-      maxI += last * strides[i]
-    elif strides[i] < 0:
-      minI += last * strides[i]
+    if last == 0: continue
+    let stride = strides[i]
+    if stride > 0:
+      if last > high(int) div stride:
+        raise newException(TensorError, "view span overflow")
+      let delta = last * stride
+      if maxI > high(int) - delta:
+        raise newException(TensorError, "view span overflow")
+      maxI += delta
+    elif stride < 0:
+      if stride < low(int) div last:
+        raise newException(TensorError, "view span overflow")
+      let delta = last * stride
+      if minI < low(int) - delta:
+        raise newException(TensorError, "view span overflow")
+      minI += delta
   (minI, maxI)
 
 proc validateGeometry*[T](buf: Storage[T]; shape, strides: openArray[int]; offset: int) =
@@ -463,23 +475,75 @@ proc broadcastTo*[T](t: TensorOf[T], shape: openArray[int]): TensorOf[T] =
   when T is float32:
     maybeTrackView(result, t, ViewMeta(kind: voBroadcast))
 
+type TensorReadCursor*[T] = object
+  ## Internal read-only logical traversal. The retained tensor owns the data.
+  ## Geometry must not be changed through unsafe APIs during traversal.
+  view: TensorOf[T]
+  remaining, position: int
+  linear: bool
+  inlineIndices: array[8,int]
+  extraIndices: seq[int] # only used at ranks > 8, O(rank)
+
+proc newTensorReadCursor*[T](t: TensorOf[T]): TensorReadCursor[T] =
+  checkTensor(t)
+  result.view = t
+  result.remaining = t.numel
+  result.position = t.offset
+  result.linear = t.isContiguous
+  if not result.linear and t.shape.len > result.inlineIndices.len:
+    result.extraIndices = newSeq[int](t.shape.len)
+
+proc nextTensorValue*[T](cursor: var TensorReadCursor[T]): T {.inline.} =
+  if cursor.remaining <= 0:
+    raise newException(TensorError, "read cursor exhausted")
+  result = cursor.view.storage.data[cursor.position]
+  dec cursor.remaining
+  if cursor.remaining == 0: return
+  if cursor.linear:
+    inc cursor.position
+    return
+  let t = cursor.view
+  # Each carry resets within the already validated reachable span; never
+  # temporarily walk one element past a dimension (important for negative strides).
+  for d in countdown(t.shape.len-1,0):
+    template indexAt: untyped =
+      (if t.shape.len <= cursor.inlineIndices.len:
+        cursor.inlineIndices[d] else: cursor.extraIndices[d])
+    let index = indexAt
+    if index + 1 < t.shape[d]:
+      if t.shape.len <= cursor.inlineIndices.len: cursor.inlineIndices[d] = index + 1
+      else: cursor.extraIndices[d] = index + 1
+      cursor.position += t.strides[d]
+      break
+    cursor.position -= index * t.strides[d]
+    if t.shape.len <= cursor.inlineIndices.len: cursor.inlineIndices[d] = 0
+    else: cursor.extraIndices[d] = 0
+
+template convertElement(T,U: typedesc; value: untyped): untyped =
+  when T is U: value
+  elif (T is Float16 or T is BFloat16 or T is float32 or T is float64) and
+       (U is Float16 or U is BFloat16 or U is float32 or U is float64):
+    floatingCast(value,U)
+  elif U is Float16 or U is BFloat16 or T is Float16 or T is BFloat16:
+    {.error: "convert explicitly through float32 between integer and half".}
+  else: U(value)
+
 proc to*[T, U](t: TensorOf[T]; _: typedesc[U]): TensorOf[U] =
-  ## Conversion explicite élément par élément (allouante).
+  ## Explicit raw cast (not a differentiable cast yet). Contiguous fast path,
+  ## logical view traversal otherwise; no full-size source materialization.
+  ## Existing integer conversion rules retained.
+  checkTensor(t)
   result = emptyOf[U](t.shape)
-  if t.numel == 0: return
-  let src = t.contiguous
-  let ps = src.basePtr
+  let n = t.numel
+  if n == 0: return
   let pd = result.basePtr
-  for i in 0..<src.numel:
+  if t.isContiguous:
+    let ps = t.basePtr
     when T is U:
-      pd[i] = ps[i]
-    elif U is Float16:
-      when T is float32 or T is BFloat16: pd[i] = toFloat16(toFloat32(ps[i]))
-      else: {.error: "convert explicitly through float32 for FP16".}
-    elif U is BFloat16:
-      when T is float32 or T is Float16: pd[i] = toBFloat16(toFloat32(ps[i]))
-      else: {.error: "convert explicitly through float32 for BF16".}
-    elif T is Float16 or T is BFloat16:
-      when U is float32: pd[i] = toFloat32(ps[i])
-      else: {.error: "convert explicitly through float32 from 16-bit float".}
-    else: pd[i] = U(ps[i])
+      copyMem(pd,ps,n*sizeof(T))
+    else:
+      for i in 0..<n: pd[i] = convertElement(T,U,ps[i])
+  else:
+    var cursor = newTensorReadCursor(t)
+    for i in 0..<n:
+      pd[i] = convertElement(T,U,nextTensorValue(cursor))
