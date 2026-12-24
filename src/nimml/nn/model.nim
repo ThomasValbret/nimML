@@ -3,12 +3,13 @@
 ## `setup` is filled by `train/configure.configure` (typed as RootRef to avoid nn→train cycle).
 ## `graph != nil` ⇒ topo execution via `nn/graph` (mono or named multi I/O).
 import std/[strutils, tables]
-import ../core/tensor
+import ../core/[tensor, autograd]
 import ../ops/nn_layers
 import ./parameter
 import ./layers/linear
 import ./graph
-export graph
+import ./activation_checkpoint
+export graph, activation_checkpoint
 
 type
   Model* = ref object
@@ -16,6 +17,9 @@ type
     name*: string
     setup*: RootRef ## ModelSetup from train/configure when configured
     graph*: CompiledGraph ## nil ⇒ Sequential legacy path
+    checkpointEnabled: bool
+    checkpointSpan, checkpointBudget: int
+    checkpointRun: ActivationCheckpointRun
 
 # ------------------------------------------------- construction
 proc sequential*(layers: varargs[Layer]): Model =
@@ -107,10 +111,65 @@ proc assertUniformDiffMode*(m: Model) =
     raise newException(ValueError,
       "mixed differentiation modes on model layers; bind or unbind all")
 
+proc activationCheckpointingEnabled*(m: Model): bool = m.checkpointEnabled
+
+proc enableActivationCheckpointing*(m: Model; segmentLayers=0; maxBoundaryBytes=0) =
+  ## Runtime-only policy. Replan each training forward (including smaller batches).
+  if m == nil or not m.isSequential or segmentLayers < 0 or maxBoundaryBytes < 0:
+    raise newException(ValueError,"invalid sequential activation checkpoint policy")
+  validateCheckpointLayers(m.layers)
+  discardCheckpointRun(m.checkpointRun)
+  m.checkpointRun = nil
+  # Remove stale regular-manual caches when switching policy.
+  for l in m.layers:
+    discard takeRunCtx(l)
+    l.cacheY = nil
+  m.checkpointSpan = segmentLayers
+  m.checkpointBudget = maxBoundaryBytes
+  m.checkpointEnabled = true
+
+proc disableActivationCheckpointing*(m: Model) =
+  discardCheckpointRun(m.checkpointRun)
+  m.checkpointRun = nil
+  if m.checkpointEnabled:
+    for l in m.layers:
+      if l != nil:
+        discard takeRunCtx(l)
+        l.cacheY = nil
+  m.checkpointEnabled = false
+
+proc activationMemoryPlan*(m: Model; inputShape: openArray[int]): ActivationCheckpointPlan =
+  if m == nil or not m.isSequential:
+    raise newException(ValueError,"activation memory planning requires Sequential")
+  planActivationMemory(m.layers,inputShape,m.checkpointSpan,m.checkpointBudget)
+
+proc retainedCheckpointBytes*(m: Model): int =
+  ## Manual pending forward only. Autograd runs are owned by their returned tensor.
+  savedActivationBytes(m.checkpointRun)
+
 # ------------------------------------------------- forward / backward
 proc forward*(m: Model, x: Tensor): Tensor =
   if m.graph != nil:
     return forward(m.graph, x, useAutograd = m.hasAutogradBound)
+  if m.checkpointEnabled:
+    discardCheckpointRun(m.checkpointRun)
+    m.checkpointRun = nil
+    if isGradEnabled() and not m.isTraining:
+      for l in m.layers:
+        if l.training:
+          raise newException(ValueError,"activation checkpoint requires uniform training mode")
+    if m.isTraining and isGradEnabled():
+      validateCheckpointLayers(m.layers)
+      for l in m.layers:
+        # Inference using the ordinary path may have left non-checkpoint caches.
+        discard takeRunCtx(l)
+        l.cacheY = nil
+      assertUniformDiffMode(m)
+      if m.hasAutogradBound:
+        return checkpointAutogradForward(m.layers,x,m.checkpointSpan,m.checkpointBudget)
+      let pair = checkpointManualForward(m.layers,x,m.checkpointSpan,m.checkpointBudget)
+      m.checkpointRun = pair.run
+      return pair.y
   result = x
   for l in m.layers:
     if l.autogradBound:
@@ -129,6 +188,13 @@ proc backward*(m: Model, gy: Tensor): Tensor =
   ## Manual model backward. Raises if any layer is autograd-bound.
   if m.graph != nil:
     return backward(m.graph, gy)
+  if m.checkpointEnabled:
+    let run = m.checkpointRun
+    m.checkpointRun = nil
+    if not matchesCheckpointLayers(run,m.layers) or m.hasAutogradBound:
+      discardCheckpointRun(run)
+      raise newException(ValueError,"missing or incompatible manual checkpoint forward")
+    return checkpointBackward(run,gy)
   result = gy
   for i in countdown(m.layers.len - 1, 0):
     result = manualBackward(m.layers[i], result)

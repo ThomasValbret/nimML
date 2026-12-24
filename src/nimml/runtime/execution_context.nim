@@ -107,6 +107,11 @@ proc streamSeed(ctx: ExecutionContext, streamId: uint64): uint64 {.inline.} =
 proc memoryUsed*(ctx: ExecutionContext): int =
   ctx.memoryAccount.used.load()
 
+proc memoryPeakUsed*(ctx: ExecutionContext): int =
+  ## Lifetime peak allocator-accounted bytes (positive memoryLimit only).
+  ## Includes alignment overhead and scratch; not process RSS.
+  ctx.memoryAccount.peak.load()
+
 proc installThreadLocals(ctx: ExecutionContext) {.inline.} =
   runtimeThreadState.context = RootRef(ctx)
   runtimeThreadState.deterministic = ctx.deterministic
