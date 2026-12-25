@@ -1,0 +1,51 @@
+{
+  "number": 1547,
+  "version": "7d73409e91a7e66984091a9037e0f3985b9632de",
+  "commands": [
+    [
+      "python3",
+      "tools/ci/test_plan.py"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh"
+    ],
+    [
+      "bash",
+      "tools/bench_typed_transformer.sh"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
