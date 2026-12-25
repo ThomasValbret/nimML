@@ -1,0 +1,52 @@
+{
+  "number": 1546,
+  "version": "1b31f6ba23637c9ced80b013a4a6afe82a2d10a3",
+  "commands": [
+    [
+      "python3",
+      "tools/ci/test_plan.py"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/bench_typed_transformer.sh"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
