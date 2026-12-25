@@ -434,8 +434,101 @@ def summarize_lot58(path):
     return {"schema":1,"scope":"warm cached backward, interleaved explicit/auto schedules; phase wall times for split only; payload not RSS; no speed gate",
             "groups":result,"comparisons":comparisons,"torch_backward":optional_torch58(result)}
 
+def summarize_lot59(path):
+    keys=("dtype","threads","context","head_width","kv_heads","backend","accumulation","arm")
+    groups=defaultdict(dict)
+    supported={"backendAvx2":"isaAvx2Fma","backendAvx512":"isaAvx512Fma","backendNeon":"isaNeon"}
+    for r in csv.DictReader(Path(path).open(newline="")):
+        key=tuple(r[k] for k in keys)
+        dtype,t,n,d,g,be,mode,arm=key
+        t,n,d,g=map(int,(t,n,d,g))
+        rep=int(r["rep"]); ms=float(r["ms"])
+        assert r["isa"]==supported[be] and 0<=rep<5 and math.isfinite(ms) and ms>0
+        assert rep not in groups[key] and dtype in ("f32","f64")
+        assert int(r["score_keys"])==int(r["dp_keys"])==4*n*(n+1)//2
+        stage,waves,qc,kc,qn,kn,pairs,singles=map(int,(r["staging_bytes"],r["waves"],r["query_chunks"],
+            r["kv_chunks"],r["query_ns"],r["kv_ns"],r["kv_pairs"],r["kv_singles"]))
+        assert 0<=stage<=4*1024*1024
+        size=8 if dtype=="f64" else 4
+        if r["schedule"]=="tbsSplit":
+            assert arm!="groups" and stage>0 and qc>=waves and kc>=waves and qn>0 and kn>0
+            tile=min(64,n)
+            slots=min((n+tile-1)//tile,(4*1024*1024)//(2*size*4*n*tile))*tile
+            assert stage==2*4*n*slots*size and waves==(n+slots-1)//slots
+            assert 2*pairs+singles==g*n
+            if r["layout"]=="tblPairs":
+                assert arm!="rows" and pairs==g*(n//2) and singles==g*(n%2)
+            else:
+                assert arm!="pairs" and r["layout"]=="tblRows" and pairs==0 and singles==g*n
+        else:
+            assert r["schedule"]=="tbsGroups" and r["layout"]=="tblRows" and arm in ("groups","auto")
+            assert stage==waves==qc==kc==qn==kn==pairs==singles==0
+        a=[int(r[f"groups_pair{i}_ns"]) for i in range(3)]
+        b=[int(r[f"split_pair{i}_ns"]) for i in range(3)]
+        c=[int(r[f"pair_pair{i}_ns"]) for i in range(3)]
+        if r["schedule_phase"]=="tspSettled":
+            assert arm=="auto" and int(r["arms"])==3 and int(r["schedule_completed"])==12 and min(a+b+c)>0
+            def wins(x,y,ratio):
+                return sum(v*ratio<w for v,w in zip(x,y))>=2 and statistics.median(x)*ratio<statistics.median(y)
+            chosen="rows" if wins(b,a,1.10) else "groups"
+            if wins(c,a,1.10) and (chosen=="groups" or wins(c,b,1.05)):
+                chosen="pairs"
+            assert r["schedule_chosen"]==r["schedule"]==("tbsGroups" if chosen=="groups" else "tbsSplit")
+            assert r["chosen_layout"]==r["layout"]==("tblPairs" if chosen=="pairs" else "tblRows")
+        else:
+            assert r["schedule_phase"]=="tspBypass" and int(r["arms"])==int(r["schedule_completed"])==0
+            assert a==b==c==[0,0,0]
+            if arm=="auto":
+                assert r["schedule"]=="tbsGroups" and (t<2 or g>t//2)
+        groups[key][rep]=r
+    backends={k[5] for k in groups}
+    expected=set()
+    for dtype in ("f32","f64"):
+        for be in backends:
+            for n,d,g,t in [(128,64,1,1),(128,64,1,4),(128,64,4,8),(512,64,1,4),
+                    (512,64,1,8),(512,64,2,8),(1024,64,1,4),(128,128,1,4),(512,128,1,4)]:
+                expected.update((dtype,str(t),str(n),str(d),str(g),be,"tgaCompensated",arm)
+                    for arm in ("groups","rows","pairs","auto"))
+            for n,d,t in [(128,64,1),(128,128,4),(512,64,4)]:
+                expected.update((dtype,str(t),str(n),str(d),"1",be,"tgaNative",arm)
+                    for arm in ("groups","rows","pairs","auto"))
+    assert backends and backends<=set(supported) and set(groups)==expected
+    result=[]
+    stable=("schedule","layout","isa","staging_bytes","waves","kv_pairs","kv_singles",
+            "schedule_phase","schedule_completed","schedule_chosen","chosen_layout","arms",
+            *(f"{a}_pair{i}_ns" for a in ("groups","split","pair") for i in range(3)))
+    for key,reps in sorted(groups.items()):
+        assert set(reps)==set(range(5))
+        r=reps[0];samples=[float(reps[i]["ms"]) for i in range(5)]
+        assert all(all(x[k]==r[k] for k in stable) for x in reps.values())
+        result.append(dict(zip(keys,key))|{"schedule":r["schedule"],"layout":r["layout"],"isa":r["isa"],
+            "samples_ms":samples,"median_ms":statistics.median(samples),
+            "query_median_ms":statistics.median(int(x["query_ns"])/1e6 for x in reps.values()),
+            "kv_median_ms":statistics.median(int(x["kv_ns"])/1e6 for x in reps.values()),
+            "staging_bytes":int(r["staging_bytes"]),"waves":int(r["waves"]),
+            "kv_pairs":int(r["kv_pairs"]),"kv_singles":int(r["kv_singles"]),
+            "calibration":{k:r[k] for k in stable[7:]}})
+    paired=defaultdict(dict)
+    for r in result:paired[tuple(r[k] for k in keys[:-1])][r["arm"]]=r
+    comparisons=[]
+    for key,m in sorted(paired.items()):
+        a,b,c,z=(m[k] for k in ("groups","rows","pairs","auto"))
+        fastest=min((a,b,c),key=lambda x:x["median_ms"])
+        comparisons.append(dict(zip(keys[:-1],key))|{
+            "groups_ms":a["median_ms"],"rows_ms":b["median_ms"],"pairs_ms":c["median_ms"],
+            "rows_over_pairs":b["median_ms"]/c["median_ms"],
+            "rows_over_pairs_per_round":[x/y for x,y in zip(b["samples_ms"],c["samples_ms"])],
+            "kv_rows_over_pairs":b["kv_median_ms"]/c["kv_median_ms"],
+            "producer_rows_over_pairs":b["query_median_ms"]/c["query_median_ms"],
+            "auto_ms":z["median_ms"],"auto_schedule":z["schedule"],"auto_layout":z["layout"],
+            "best_explicit":fastest["arm"],"auto_over_best":z["median_ms"]/fastest["median_ms"]})
+    print("Lot 59:",len(result),"arm groups,",len(groups)*5,"validated samples")
+    return {"schema":1,"scope":"same fixed ISA, warmed cached VJP; paired rows vs packed pair layout+kernel (combined effect); phase wall times include barriers; exact gradient parity in executable; no speed gate",
+            "groups":result,"comparisons":comparisons}
+
 if __name__=="__main__":
-    report=(summarize_lot58 if sys.argv[3:]==["--lot58"] else
+    report=(summarize_lot59 if sys.argv[3:]==["--lot59"] else
+            summarize_lot58 if sys.argv[3:]==["--lot58"] else
             summarize_bias_trace if sys.argv[3:]==["--bias-trace"] else
             summarize_lm57 if sys.argv[3:]==["--lm57"] else
             (lambda path:summarize_lot56(path,tuned=True)) if sys.argv[3:]==["--lot57"] else

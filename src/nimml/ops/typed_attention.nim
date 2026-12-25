@@ -24,12 +24,15 @@ type
   TypedAttentionKernel* = enum takAuto, takScalar, takScoreOnly, takValuesOnly
   TypedGradientAccumulation* = enum tgaCompensated, tgaNative
   TypedAttentionBackwardSchedule* = enum tbsAuto, tbsGroups, tbsSplit
+  TypedAttentionBackwardLayout* = enum tblAuto,tblRows,tblPairs
   TypedAttentionSchedulePhase* = enum tspBypass,tspWarmup,tspSample,tspSettled,tspAbandoned,tspFull
   TypedAttentionScheduleStats* = object
     phase*:TypedAttentionSchedulePhase
     completed*,failures*:int
     chosen*:TypedAttentionBackwardSchedule
-    groupsNs*,splitNs*:array[3,int64]
+    groupsNs*,splitNs*,pairNs*:array[3,int64] ## splitNs is rows in three-arm calibration
+    chosenLayout*:TypedAttentionBackwardLayout
+    arms*:int ## 2 for fixed layout; 3 for auto layout (one warmup and three measured rounds)
   TypedAttentionBackwardStats* = object
     isa*:CpuIsa
     scoreVectorKeys*,scoreScalarKeys*,scoreReplayKeys*:int
@@ -40,7 +43,9 @@ type
     schedule*:TypedAttentionBackwardSchedule ## actual schedule (never auto)
     scheduleTuning*:TypedAttentionScheduleStats
     stagingBytes*,waves*,queryChunks*,kvChunks*:int
-    kvVectorKeys*,kvScalarKeys*:int ## key-owner kernel calls, including masked keys
+    layout*:TypedAttentionBackwardLayout ## actual split layout; rows on group fallback
+    kvPairs*,kvSingles*:int ## disjoint key-owner calls (not number of lanes)
+    kvVectorKeys*,kvScalarKeys*:int ## keys covered by vector/scalar portions, including masked keys
     queryNs*,kvNs*:int64 ## split producer/consumer wall time, includes pool barriers
   TypedAttentionStats* = object
     isa*: CpuIsa
@@ -57,6 +62,7 @@ type
     kernel*: TypedAttentionKernel ## auto = ordered ISA tiles; others isolate reference/one phase
     backwardSchedule*:TypedAttentionBackwardSchedule ## auto: split underfilled KV groups
     backwardScratchBytes*:int ## 0 = default; positive lowers payload cap
+    backwardLayout*:TypedAttentionBackwardLayout ## pair-packed or historical row-major staging
   AttentionSum[F] = object
     total, correction: F
   AttentionShape[F] = object
@@ -67,6 +73,7 @@ type
     gradientAccumulation:TypedGradientAccumulation
     backwardSchedule:TypedAttentionBackwardSchedule
     backwardScratchBytes:int
+    backwardLayout:TypedAttentionBackwardLayout
   TypedAttentionCache*[F] = ref object
     q,k,v,y,stats: TensorOf[F]
     shape: AttentionShape[F]
@@ -108,10 +115,10 @@ proc lastTypedAttentionStats*():TypedAttentionStats =
 
 proc typedAttentionConfig*(causal = false; queryStart = -1; window = 0;
     scale = 0.0; kernel=takAuto; gradientAccumulation=tgaCompensated;
-    backwardSchedule=tbsAuto; backwardScratchBytes=0): TypedAttentionConfig =
+    backwardSchedule=tbsAuto; backwardScratchBytes=0; backwardLayout=tblAuto): TypedAttentionConfig =
   TypedAttentionConfig(causal:causal,queryStart:queryStart,window:window,scale:scale,
     kernel:kernel,gradientAccumulation:gradientAccumulation,backwardSchedule:backwardSchedule,
-    backwardScratchBytes:backwardScratchBytes)
+    backwardScratchBytes:backwardScratchBytes,backwardLayout:backwardLayout)
 
 proc add[F](s: var AttentionSum[F]; x: F) {.inline.} =
   let t=s.total+x
@@ -152,7 +159,7 @@ proc shapeFor[F:SomeFloat](q:TensorOf[F]; batch,groups,keys,dk,dv:int;
   if config.backwardScratchBytes<0:fail("negative typed attention backward scratch cap")
   result=AttentionShape[F](batch:batch,heads:q.shape[1],groups:groups,
     queries:q.shape[2],keys:keys,dk:dk,dv:dv,causal:config.causal,window:config.window,kernel:config.kernel,gradientAccumulation:config.gradientAccumulation,
-    backwardSchedule:config.backwardSchedule,backwardScratchBytes:config.backwardScratchBytes)
+    backwardSchedule:config.backwardSchedule,backwardScratchBytes:config.backwardScratchBytes,backwardLayout:config.backwardLayout)
   if config.causal:
     result.start=if config.queryStart == -1: keys-result.queries else: config.queryStart
     if result.start<0 or result.start>=keys or result.queries>keys-result.start:
@@ -392,20 +399,22 @@ proc backwardProbabilities[F:SomeFloat](dispatch:OrderedAttentionDispatch;
   true
 
 # Bounded per-calling-thread real-call schedule calibration. Keep it
-# separate from ISA tuning: during these eight real calls the resolved ISA is
+# separate from ISA tuning: during these eight or twelve real calls the resolved ISA is
 # held fixed; only after settling may the existing ISA tuner sample.
 const ScheduleTuneSlots=128
 type
-  ScheduleKey=array[19,int]
+  ScheduleKey=array[20,int]
   ScheduleEntry=object
     used,busy:bool
     key:ScheduleKey
     step,failures:int
     chosen:TypedAttentionBackwardSchedule
-    groupsNs,splitNs:array[3,int64]
+    chosenLayout:TypedAttentionBackwardLayout
+    groupsNs,splitNs,pairNs:array[3,int64]
   ScheduleTicket=object
-    slot,step:int
+    slot,step,arms,arm:int
     selected:TypedAttentionBackwardSchedule
+    layout,fixedLayout:TypedAttentionBackwardLayout
     stats:TypedAttentionScheduleStats
     started:MonoTime
 var scheduleCache {.threadvar.}:array[ScheduleTuneSlots,ScheduleEntry]
@@ -413,26 +422,36 @@ var scheduleCache {.threadvar.}:array[ScheduleTuneSlots,ScheduleEntry]
 func medianSchedule(a:array[3,int64]):int64 {.inline.} =
   max(min(a[0],a[1]),min(max(a[0],a[1]),a[2]))
 
-proc beginSchedule(key:ScheduleKey):ScheduleTicket =
+proc beginSchedule(key:ScheduleKey;fixedLayout:TypedAttentionBackwardLayout;threeWay:bool):ScheduleTicket =
   result.selected=tbsGroups
+  result.layout=tblRows
+  result.fixedLayout=fixedLayout
   result.stats.chosen=tbsGroups
+  result.stats.chosenLayout=tblRows
+  result.arms=if threeWay:3 else:2
+  result.stats.arms=result.arms
   let start=int(cast[uint](hash(key)) mod uint(ScheduleTuneSlots))
   for offset in 0..<ScheduleTuneSlots:
     let at=(start+offset) mod ScheduleTuneSlots
     let e=addr scheduleCache[at]
     if not e.used:
-      e.used=true;e.key=key;e.chosen=tbsGroups
+      e.used=true;e.key=key;e.chosen=tbsGroups;e.chosenLayout=tblRows
     elif e.key!=key:continue
     if e.busy:return
     result.stats=TypedAttentionScheduleStats(completed:e.step,failures:e.failures,
-      chosen:e.chosen,groupsNs:e.groupsNs,splitNs:e.splitNs)
+      chosen:e.chosen,groupsNs:e.groupsNs,splitNs:e.splitNs,pairNs:e.pairNs,
+      chosenLayout:e.chosenLayout,arms:result.arms)
     if e.failures>=2:
       result.stats.phase=tspAbandoned;return
-    if e.step==8:
-      result.stats.phase=tspSettled;result.selected=e.chosen;return
-    const order=[tbsGroups,tbsSplit,tbsSplit,tbsGroups,tbsGroups,tbsSplit,tbsSplit,tbsGroups]
-    result.selected=order[e.step]
-    result.stats.phase=if e.step<2:tspWarmup else:tspSample
+    if e.step==4*result.arms:
+      result.stats.phase=tspSettled;result.selected=e.chosen;result.layout=e.chosenLayout;return
+    # Latin-square measured rounds with one warmup per candidate.
+    const order2=[0,1,1,0,0,1,1,0]
+    const order3=[0,1,2, 1,2,0, 2,0,1, 0,1,2]
+    result.arm=if threeWay:order3[e.step] else:order2[e.step]
+    result.selected=if result.arm==0:tbsGroups else:tbsSplit
+    result.layout=if result.arm==2:tblPairs elif result.arm==1:fixedLayout else:tblRows
+    result.stats.phase=if e.step<result.arms:tspWarmup else:tspSample
     result.slot=at+1;result.step=e.step
     e.busy=true
     result.started=getMonoTime()
@@ -453,19 +472,29 @@ proc finishSchedule(t:var ScheduleTicket;success:bool):TypedAttentionScheduleSta
   e.busy=false;t.slot=0
   if not success or ns<=0:
     inc e.failures;result.failures=e.failures;return
-  if e.step>=2:
-    let pair=(e.step-2) div 2
-    if t.selected==tbsSplit:e.splitNs[pair]=ns
-    else:e.groupsNs[pair]=ns
+  if e.step>=t.arms:
+    let pair=(e.step-t.arms) div t.arms
+    case t.arm
+    of 0:e.groupsNs[pair]=ns
+    of 1:e.splitNs[pair]=ns
+    else:e.pairNs[pair]=ns
   inc e.step
-  if e.step==8:
-    var votes=0
-    for i in 0..2:
-      if float64(e.splitNs[i])*1.10<float64(e.groupsNs[i]):inc votes
-    if votes>=2 and float64(medianSchedule(e.splitNs))*1.10<float64(medianSchedule(e.groupsNs)):
+  if e.step==4*t.arms:
+    template wins(candidate,baseline:untyped;ratio:float64):bool =
+      block:
+        var votes=0
+        for i in 0..2:
+          if float64(candidate[i])*ratio<float64(baseline[i]):inc votes
+        votes>=2 and float64(medianSchedule(candidate))*ratio<float64(medianSchedule(baseline))
+    if wins(e.splitNs,e.groupsNs,1.10):
       e.chosen=tbsSplit
-  result.completed=e.step;result.chosen=e.chosen
-  result.groupsNs=e.groupsNs;result.splitNs=e.splitNs
+      # In the two-arm case the split arm may have been explicitly paired.
+      e.chosenLayout=t.fixedLayout
+    if t.arms==3 and wins(e.pairNs,e.groupsNs,1.10) and
+        (e.chosen==tbsGroups or wins(e.pairNs,e.splitNs,1.05)):
+      e.chosen=tbsSplit;e.chosenLayout=tblPairs
+  result.completed=e.step;result.chosen=e.chosen;result.chosenLayout=e.chosenLayout
+  result.groupsNs=e.groupsNs;result.splitNs=e.splitNs;result.pairNs=e.pairNs
 
 proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     upstream:TensorOf[F]):TypedAttentionGradients[F] =
@@ -505,6 +534,13 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   let capacity=parallelCapacity()
   let autoSplit=capacity>=2 and groups<=capacity div 2 and rows>=capacity*4 and
     work>=1_000_000.0 and span>=32 and span>=s.keys div 4
+  # Pair-packed staging has the same payload cap and wave length as rows.
+  # Auto calibrates all three real VJPs for the eligible dense geometry.
+  # Explicit split without a layout override retains the historical layout.
+  let fixedLayout=if s.backwardLayout==tblPairs and resolved.kvPairGrad!=nil:tblPairs else:tblRows
+  let threeWay=s.backwardLayout==tblAuto and resolved.kvPairGrad!=nil and
+    s.keys>=128 and min(s.dk,s.dv)>=64
+  var pairLayout=fixedLayout==tblPairs
   var staging:Storage[F]
   var slots=0
   var scheduleTrial:ScheduleTicket
@@ -526,9 +562,10 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
       if s.backwardSchedule==tbsAuto:
         let key:ScheduleKey=[ord(F is float64),ord(comp),ord(resolved.isa),s.batch,s.heads,s.groups,
           s.queries,s.keys,s.dk,s.dv,s.start,s.window,ord(s.causal),upstream.strides[0],
-          upstream.strides[1],upstream.strides[2],capacity,candidate,ord(orderedTuningAllowed())]
-        scheduleTrial=beginSchedule(key)
+          upstream.strides[1],upstream.strides[2],capacity,candidate,ord(orderedTuningAllowed()),2*ord(fixedLayout)+ord(threeWay)]
+        scheduleTrial=beginSchedule(key,fixedLayout,threeWay)
         wantSplit=scheduleTrial.selected==tbsSplit
+        pairLayout=scheduleTrial.layout==tblPairs
       if wantSplit:
         slots=candidate
         try:
@@ -544,7 +581,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   var trial:OrderedTuneTicket
   if scheduleTrial.slot==0 and resolved.isa==isaAvx512Fma and s.kernel==takAuto and gs==1 and
       s.dk in [64,128] and s.dv in [64,128] and span>=16 and work>=65536.0:
-    let key:OrderedTuneKey=[(if split:3+slots else:1),ord(F is float64),ord(comp),s.batch,s.heads,s.groups,
+    let key:OrderedTuneKey=[(if split:3+slots+(if pairLayout:TypedAttentionScratchLimit else:0) else:1),ord(F is float64),ord(comp),s.batch,s.heads,s.groups,
       s.queries,s.keys,s.dk,s.dv,s.start,s.window,ord(s.causal),
       upstream.strides[0],upstream.strides[1],upstream.strides[2],parallelCapacity()]
     trial=beginOrderedTune(key,resolved.isa,orderedTuningAllowed())
@@ -570,11 +607,16 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   # Per-element ordering is unchanged: dQ visits increasing key indices,
   # dK/dV increasing query head/position. Groups never share output rows.
   startOrderedTune(trial)
-  var waves,queryChunks,kvChunks,kvVectorKeys,kvScalarKeys:int
+  var waves,queryChunks,kvChunks,kvVectorKeys,kvScalarKeys,kvPairs,kvSingles:int
   var queryNs,kvNs:int64
   if split:
     let pp=staging.data
     let dsp=cast[ptr UncheckedArray[F]](addr pp[rows*slots])
+    # Each pair is a compact [rows,2] panel. A sole trailing slot (only
+    # possible for a sub-tile odd key count) is [rows,1]. No padding.
+    template pairStep(off: int):int = min(2,slots-(off div 2)*2)
+    template pairAt(row,off:int):int =
+      (off div 2)*2*rows+row*pairStep(off)+off mod 2
     let share=s.heads div s.groups
     let gbs=upstream.strides[0];let ghs=upstream.strides[1];let gis=upstream.strides[2]
     let sp=stats.basePtr
@@ -593,6 +635,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
       # balances the causal triangle without atomics or reordering a sum.
       parallelForWork(rows,waveWork,proc(first,last:int) {.gcsafe.} =
         var counts:BackwardCounts
+        var localP,localDS:array[TypedAttentionTile,F]
         for task in first..<last:
           let local=task mod s.queries
           let i=if local mod 2==0:local div 2 else:s.queries-1-local div 2
@@ -604,24 +647,43 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
             dp[row]=rowDot(gy,yp,gi,row*s.dv,1,1,s.dv,F(1))
             if not finite(dp[row]):rp[row]=1;continue
           let offset=row*slots
-          zeroMem(addr pp[offset],length*sizeof(F))
+          if not pairLayout:zeroMem(addr pp[offset],length*sizeof(F))
           let (lo,hi)=keyRange(s,i)
           let peak=sp[row*2];let mass=sp[row*2+1]
           var blockBase=base
           while blockBase<finish:
             let blockEnd=blockBase+min(tile,finish-blockBase)
             let j=max(lo,blockBase);let count=min(hi,blockEnd)-j
+            if pairLayout:zeroMem(addr localP[0],(blockEnd-blockBase)*sizeof(F))
             if count>0:
               let ki=(group*s.keys+j)*s.dk;let vi=(group*s.keys+j)*s.dv
               let at=offset+j-base
+              let prob=if pairLayout:addr localP[j-blockBase] else:addr pp[at]
+              let ds=if pairLayout:addr localDS[j-blockBase] else:addr dsp[at]
               if not backwardProbabilities(dispatch,qp,kp,vp,gy,qi,ki,vi,gi,1,s.dk,s.dv,count,
-                  s.scale,peak,mass,dp[row],cast[ptr UncheckedArray[F]](addr pp[at]),
-                  cast[ptr UncheckedArray[F]](addr dsp[at]),counts):
+                  s.scale,peak,mass,dp[row],cast[ptr UncheckedArray[F]](prob),
+                  cast[ptr UncheckedArray[F]](ds),counts):
                 rp[row]=1;break
               dispatch.queryGrad(addr dqp[qi],(if comp:addr cqp[qi] else:nil),addr kp[ki],
-                addr pp[at],addr dsp[at],int64(count),int64(s.dk))
+                prob,ds,int64(count),int64(s.dk))
               if s.dk>=dispatch.lanes:inc counts.uv
               if s.dk mod dispatch.lanes!=0 or s.dk<dispatch.lanes:inc counts.us
+            if pairLayout:
+              # A complete pair is two adjacent weights; compute its
+              # panel address once and walk panels at a constant stride.
+              let blockLen=blockEnd-blockBase
+              var at=(blockBase-base)*rows+row*2
+              var t=0
+              while t+1<blockLen:
+                pp[at]=localP[t];pp[at+1]=localP[t+1]
+                # Masked / underflowed probabilities never read ds.
+                if localP[t]!=F(0):dsp[at]=localDS[t]
+                if localP[t+1]!=F(0):dsp[at+1]=localDS[t+1]
+                at+=2*rows;t+=2
+              if t<blockLen:
+                let tail=pairAt(row,blockBase-base+t)
+                pp[tail]=localP[t]
+                if localP[t]!=F(0):dsp[tail]=localDS[t]
             blockBase=blockEnd
           if comp and finish==s.keys and rp[row]==0:
             for z in qi..<qi+s.dk:dqp[z]+=cqp[z]
@@ -640,26 +702,39 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
       # Consumers own disjoint keys, visit original head/query order, and
       # finalize corrections in registers. Barrier above publishes staging;
       # barrier below permits reuse. No additional score/dP/exp evaluations.
-      parallelForWork(groups*length,waveWork,proc(first,last:int) {.gcsafe.} =
+      let owners=if pairLayout:1+(length-1) div 2 else:length
+      parallelForWork(groups*owners,waveWork,proc(first,last:int) {.gcsafe.} =
         for task in first..<last:
-          let local=task mod length
-          let off=if local mod 2==0:local div 2 else:length-1-local div 2
-          let group=task div length
+          let local=task mod owners
+          let owner=if local mod 2==0:local div 2 else:owners-1-local div 2
+          let off=if pairLayout:owner*2 else:owner
+          let paired=pairLayout and off+1<length
+          let group=task div owners
           let key=base+off
           let row=group*groupRows
           let ki=(group*s.keys+key)*s.dk;let vi=(group*s.keys+key)*s.dv
+          # Each key keeps its exact query order. The pair visits only
+          # the union of the two causal/window intervals, skipping p=0.
+          let lastKey=key+ord(paired)
           let firstI=if s.causal:clamp(key-s.start,0,s.queries) else:0
           let lastI=if s.causal and s.window>0:
-            clamp(key+min(s.window-1,s.keys-1-key)-s.start+1,0,s.queries)
+            clamp(lastKey+min(s.window-1,s.keys-1-lastKey)-s.start+1,0,s.queries)
             else:s.queries
-          dispatch.kvGrad(addr dkp[ki],addr dvp[vi],addr qp[row*s.dk],addr gy[(group div s.groups)*gbs+(group mod s.groups)*share*ghs],
-            addr pp[row*slots+off],addr dsp[row*slots+off],int64(groupRows),int64(s.dk),
-            int64(s.dv),int64(slots),int64(s.queries),int64(firstI),int64(lastI),
+          let at=if pairLayout:pairAt(row,off) else:row*slots+off
+          let step=if pairLayout:pairStep(off) else:slots
+          let kernel=if paired:dispatch.kvPairGrad else:dispatch.kvGrad
+          kernel(addr dkp[ki],addr dvp[vi],addr qp[row*s.dk],addr gy[(group div s.groups)*gbs+(group mod s.groups)*share*ghs],
+            addr pp[at],addr dsp[at],int64(groupRows),int64(s.dk),
+            int64(s.dv),int64(step),int64(s.queries),int64(firstI),int64(lastI),
             int64(ghs),int64(gis),cint(comp))
         discard phaseChunks.fetchAdd(1,moRelaxed)
       )
       kvNs+=(getMonoTime()-kStart).inNanoseconds
       kvChunks+=phaseChunks.load(moRelaxed)
+      if pairLayout:
+        kvPairs+=groups*(length div 2)
+        kvSingles+=groups*(length mod 2)
+      else:kvSingles+=groups*length
       inc waves
       waveBase=finish
     if max(s.dk,s.dv)>=dispatch.lanes:kvVectorKeys=groups*s.keys
@@ -758,7 +833,8 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     schedule:(if split:tbsSplit else:tbsGroups),
     scheduleTuning:finishSchedule(scheduleTrial,
       split==(scheduleTrial.selected==tbsSplit) and sr.load(moRelaxed)==0 and pr.load(moRelaxed)==0),
-    stagingBytes:2*rows*slots*sizeof(F),
+    stagingBytes:2*rows*slots*sizeof(F),layout:(if split and pairLayout:tblPairs else:tblRows),
+    kvPairs:kvPairs,kvSingles:kvSingles,
     waves:waves,queryChunks:queryChunks,kvChunks:kvChunks,kvVectorKeys:kvVectorKeys,
     kvScalarKeys:kvScalarKeys,queryNs:queryNs,kvNs:kvNs)
 
