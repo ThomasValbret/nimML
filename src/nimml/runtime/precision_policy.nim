@@ -14,7 +14,7 @@ type
   PrecisionPhase* = enum
     precisionForward, precisionBackward
   PrecisionRoute* = enum
-    precisionUnavailable, precisionLegacyDispatch, precisionCompactScalar, precisionTypedScalar
+    precisionUnavailable, precisionLegacyDispatch, precisionCompactScalar, precisionTypedScalar, precisionTypedCpu
   PrecisionSource* = enum
     precisionDefault, precisionLayerOverride, precisionOperationOverride
   PrecisionSpec* = object
@@ -109,7 +109,7 @@ func precisionCapability*(op: PrecisionOperation; spec: PrecisionSpec;
     if not ({spec.outputType,spec.computeType,spec.accumulatorType} <= wide):
       return precisionUnavailable
     # Retain exactly the existing F32/compact GEMM routes. All other
-    # supported contractions use a separately rounded, compensated scalar.
+    # supported contractions use a separately rounded, compensated arithmetic (CPU SIMD when eligible).
     if op == precisionMatmul and not spec.separateProduct and
         spec.outputType == dtFloat32 and spec.computeType == dtFloat32 and
         spec.accumulatorType == dtFloat32:
@@ -118,6 +118,10 @@ func precisionCapability*(op: PrecisionOperation; spec: PrecisionSpec;
       if spec.lhsType in {dtFloat32,dtFloat16,dtBFloat16} and
           spec.rhsType in {dtFloat32,dtFloat16,dtBFloat16}:
         return precisionCompactScalar
+    if spec.outputType == dtFloat64 and spec.accumulatorType == dtFloat64 and
+        ((spec.lhsType == dtFloat64 and spec.rhsType == dtFloat64 and spec.computeType == dtFloat64) or
+         (spec.lhsType == dtFloat32 and spec.rhsType == dtFloat32)):
+      return precisionTypedCpu
     return precisionTypedScalar
   precisionUnavailable
 

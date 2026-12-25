@@ -1,15 +1,27 @@
-## Portable, ordered precision-aware forward reductions. No full-size copies
+## Ordered precision-aware forward reductions/contractions. No full-size copies
 ## or pool submissions: contiguous pointer loop; O(rank) strided cursor.
-## Subsequent lots may specialize kernels but must preserve these contracts.
+## CPU contraction microkernels preserve the scalar ordered contract.
 import std/math
 import ../core/[dtype, tensor]
+import ../backend/cpu_features
+import ../backend/precision/ordered_contract
 
 type
   TypedMoments*[F] = object
     count*: int
     mean*, variance*: F # population variance (ddof=0)
+  TypedContractionStats* = object
+    ## Thread-local observation of the last raw typed contraction, not a plan
+    ## promise. Native cells = finite SIMD results; replayed cells = fallback.
+    isa*: CpuIsa
+    nativeCells*, scalarCells*, replayedCells*: int
   Compensated[F] = object
     total, correction: F
+
+var lastContraction {.threadvar.}: TypedContractionStats
+
+proc lastTypedContractionStats*(): TypedContractionStats =
+  lastContraction
 
 template requireArithmetic(F: typedesc) =
   when not (F is float32 or F is float64):
@@ -248,6 +260,7 @@ proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
   let m = a.shape[0]
   let k = a.shape[1]
   let n = (when vector: 1 else: b.shape[1])
+  lastContraction = TypedContractionStats(isa:isaScalar)
   if m == 0 or n == 0: return
   if k == 0:
     if not add:
@@ -260,12 +273,87 @@ proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
   let ac = a.strides[1]
   let br = b.strides[0]
   let bc = (when vector: 0 else: b.strides[1])
-  for i in 0..<m:
-    let ai = a.offset+i*ar
-    for j in 0..<n:
+  template scalarCell(i,j: int) =
+    block:
       let ci = i*n+j
       let initial = if add: F(cp[ci]) else: F(0)
-      cp[ci] = R(contractCell[A,B,C,F](ap,bp,ai,b.offset+j*bc,ac,br,k,initial,C))
+      cp[ci] = R(contractCell[A,B,C,F](ap,bp,a.offset+i*ar,b.offset+j*bc,ac,br,k,initial,C))
+      inc lastContraction.scalarCells
+
+  # FP64 accum/output, F64 storage or matching F32 storage. Other contracts
+  # retain the scalar reference (including mixed storage and compact half).
+  # Complete SIMD lanes compute independent cells, never horizontal K sums.
+  when F is float64 and R is float64 and
+       ((A is float64 and B is float64 and C is float64) or
+        (A is float32 and B is float32)):
+    if k >= 8 and (m >= 2 or n >= 2):
+      let mode = (when A is float64: orderedF64
+                  elif C is float32: orderedF32Product
+                  else: orderedF64Product)
+      let dispatch = orderedDispatch(mode)
+      if dispatch.kernel != nil:
+        let lanes = dispatch.lanes
+        # Prefer contiguous rows of B, otherwise contiguous rows of A
+        # (transposed inputs / GEMV), then strided independent lanes.
+        let alongN = n >= lanes and (bc == 1 or ar != 1 or m < lanes)
+        if alongN or m >= lanes:
+          lastContraction.isa = dispatch.isa
+          let addFlag = cint(ord(add))
+          if alongN:
+            # Small N/M tiles preserve nearby cache lines across adjacent
+            # rows, keeping the complete ordered K state in vector registers.
+            const rowTile = 8
+            const colTile = 64
+            var i0 = 0
+            while i0 < m:
+              let iEnd = i0+min(rowTile,m-i0)
+              var j0 = 0
+              while j0 < n:
+                let jEnd = j0+min(colTile,n-j0)
+                for i in i0..<iEnd:
+                  var j = j0
+                  while jEnd-j >= lanes:
+                    let mask = dispatch.kernel(offsetPtr(cp,i*n+j),
+                      offsetPtr(ap,a.offset+i*ar), offsetPtr(bp,b.offset+j*bc),
+                      int64(k),int64(ac),int64(br),int64(bc),1'i64,addFlag)
+                    if mask == (1'u32 shl lanes)-1:
+                      lastContraction.nativeCells += lanes
+                    else:
+                      for l in 0..<lanes:
+                        if (mask and (1'u32 shl l)) != 0:
+                          inc lastContraction.nativeCells
+                        else:
+                          inc lastContraction.replayedCells
+                          scalarCell(i,j+l)
+                    j += lanes
+                  while j < jEnd:
+                    scalarCell(i,j)
+                    inc j
+                j0 = jEnd
+              i0 = iEnd
+          else:
+            var i = 0
+            while m-i >= lanes:
+              for j in 0..<n:
+                let mask = dispatch.kernel(offsetPtr(cp,i*n+j),
+                  offsetPtr(bp,b.offset+j*bc),offsetPtr(ap,a.offset+i*ar),
+                  int64(k),int64(br),int64(ac),int64(ar),int64(n),addFlag)
+                if mask == (1'u32 shl lanes)-1:
+                  lastContraction.nativeCells += lanes
+                else:
+                  for l in 0..<lanes:
+                    if (mask and (1'u32 shl l)) != 0:
+                      inc lastContraction.nativeCells
+                    else:
+                      inc lastContraction.replayedCells
+                      scalarCell(i+l,j)
+              i += lanes
+            while i < m:
+              for j in 0..<n: scalarCell(i,j)
+              inc i
+          return
+  for i in 0..<m:
+    for j in 0..<n: scalarCell(i,j)
 
 proc matmulAs*[A,B,C,F,R](a: TensorOf[A]; b: TensorOf[B];
     compute: typedesc[C]; accumulate: typedesc[F]; output: typedesc[R]): TensorOf[R] =

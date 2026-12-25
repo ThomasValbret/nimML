@@ -62,6 +62,9 @@ PRECISION_LEAVES = frozenset({
     "src/nimml/runtime/precision_policy.nim",
     "src/nimml/ops/precision_ops.nim",
     "src/nimml/ops/typed_reduce.nim",
+    "src/nimml/backend/precision/ordered_contract.nim",
+    "src/nimml/backend/precision/ordered_contract.c",
+    "tools/bench_precision_matmul.nim",
 })
 PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile"})
 SENTINELS = frozenset({"tensor_safety", "ci_robustesse", "mixed_precision", "layer_ctx", "isa_dispatch"})
@@ -131,7 +134,7 @@ def precision_leaves_isolated():
                        r"resolvePrecision|precisionCapability|matmulPrecision|"
                        r"sumPrecision|dotPrecision|sumPrecisionAs|dotPrecisionAs|momentsPrecisionAs|logSumExpPrecisionAs|"
                        r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs|matmulAs|matvecAs|matmulIntoAs|matvecIntoAs|"
-                       r"matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto)\b", re.I)
+                       r"matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
     sources = list((ROOT / "src/nimml").rglob("*.nim"))
     if not sources:
         return False
@@ -155,7 +158,9 @@ def scope(paths: list[str], catalogue: dict[str, list[dict]], full: bool = False
                 changed.update(PRECISION_CASES)
             else:
                 full = True
-        elif (path.startswith("docs/") and path.endswith(".md")) or path in {"README.md", "LICENSE"}:
+        elif ((path.startswith("docs/") and path.endswith(".md")) or
+              re.fullmatch(r"docs/benchmarks/precision-lot[0-9]+-local\.csv", path) or
+              path in {"README.md", "LICENSE"}):
             continue
         else:
             domain = next((v for prefix, v in DOMAIN_PREFIX.items() if path.startswith(prefix)), None)

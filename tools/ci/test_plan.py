@@ -91,7 +91,7 @@ class Planner(unittest.TestCase):
                 self.assertTrue(plan.precision_leaves_isolated())
                 file.write_text("import nimml\nlet p: Precision_Policy\n")
                 self.assertFalse(plan.precision_leaves_isolated())
-                for name in ("matmul_As", "matvecPrecisionAs", "matmulPrecisionInto", "matvecIntoAs"):
+                for name in ("matmul_As", "matvecPrecisionAs", "matmulPrecisionInto", "matvecIntoAs", "ordered_dispatch", "lastTypedContractionStats", "precisionTypedCpu"):
                     file.write_text("import nimml\nlet f = " + name + "\n")
                     self.assertFalse(plan.precision_leaves_isolated(), name)
 

@@ -361,3 +361,20 @@ Ne pas relancer 1533 : ses preuves restent valides pour son SHA.
   au GEMM FP32 vectorisé : ne pas la présenter comme une accélération.
   Cible lot 47 : microkernels F64/mixed, sélection ISA fiable, tuilage et
   mesure du compromis erreur/latence/mémoire sous contrats identiques.
+
+
+### Lot 47 — native ordered contraction
+
+- 1535 [9/9](https://github.com/ThomasValbret/Omnitest/blob/results/runs/run-20261224T180738-63c6b7de815b2afb/report.md)
+  et 1536 [7/7](https://github.com/ThomasValbret/Omnitest/blob/results/runs/run-20261224T180738-35ef30e9dbdf1352/report.md)
+  qualifiés à leurs SHA exacts. Aucune relance.
+- [Contractions SIMD ordonnées](PRECISION_MATMUL.md) : F64 et F32
+  avec accumulation/sortie F64 ; produit F32 et produit élargi distincts.
+  Dispatch CPU fail-safe, cache tiles fixes et vectorisation indépendante
+  des cellules, aucun changement de l'ordre K ou copie pleine taille,
+  repli scalaire des tails et exceptions. Tests de parité bit à bit
+  et noyau scalaire conservé. ARM à confirmer en CI ; la calibration
+  des seuils/tuiles, multithreading et packing restent des lots ultérieurs.
+- Lot 48 : conversion compacte vectorisée par bloc FP16/BF16,
+  accumulation FP32, même méthodologie de mesure et contrôle des
+  allocations. Ne pas promouvoir les halfs sans gain mesuré.

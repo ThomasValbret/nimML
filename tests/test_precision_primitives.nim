@@ -356,3 +356,95 @@ for idx in 0..<ga.numel:
   ga.basePtr[idx] = old
   doAssert (hi-lo)/(2*delta)==da.basePtr[idx]
 echo "PASS typed GEMM/GEMV: 16 exact integer oracle shape/context pairs, products, strides, destination/alias, budget, analytic derivatives"
+
+# Lot 47: compare the identical product/Neumaier contract bit-for-bit across
+# every safe backend. Independent integer oracle above remains unchanged.
+# Shapes cross full vector groups, tile boundaries, and scalar tails.
+import nimml/backend/cpu_features
+
+proc identical(a,b: float64) =
+  if classify(a) == fcNan: doAssert classify(b) == fcNan
+  else: doAssert cast[uint64](a) == cast[uint64](b), $a & " != " & $b
+
+proc compareBackend[T,C](backend: BackendKind; compute: typedesc[C]) =
+  const m=9
+  const k=19
+  const n=67
+  let scalarCtx = newExecutionContext(threads=1,backend=backendScalar,deterministic=true)
+  let nativeCtx = newExecutionContext(threads=1,backend=backend,deterministic=true)
+  let a = emptyOf[T]([m,k])
+  let b = emptyOf[T]([k,n])
+  for i in 0..<a.numel:
+    a.basePtr[i] = T(float64((i*41+5) mod 73-36)/7.0 * pow(2.0,float64(i mod 21-10)))
+  for i in 0..<b.numel:
+    b.basePtr[i] = T(float64((i*29+11) mod 97-48)/9.0 * pow(2.0,float64(i mod 17-8)))
+  # One contaminated output column and nearby finite lanes exercise replay.
+  b.basePtr[3*n+1] = T(Inf)
+  b.basePtr[7*n+2] = T(NaN)
+  when T is float64:
+    # Accumulator overflow recoverable by scaling in scalar replay.
+    for p in 0..<k: b.basePtr[p*n+3] = 0.0
+    a.basePtr[0]=1.0; a.basePtr[1]=1.0; a.basePtr[2]=1.0
+    b.basePtr[3]=1e308; b.basePtr[n+3]=1e308; b.basePtr[2*n+3]= -1e308
+    b.basePtr[4]=cast[float64](1'u64)
+  else:
+    # Distinct FP32 and FP64 rounded products, including range overflow.
+    a.basePtr[0]=T(1.0+pow(2.0,-23.0)); a.basePtr[1]=T(-(1.0+pow(2.0,-22.0)))
+    b.basePtr[0]=T(1.0+pow(2.0,-23.0)); b.basePtr[n]=T(1)
+    b.basePtr[4]=cast[float32](1'u32)
+  let leftT = emptyOf[T]([k,m])
+  let rightT = emptyOf[T]([n,k])
+  for i in 0..<m:
+    for p in 0..<k: leftT.basePtr[p*m+i]=a[i,p]
+  for p in 0..<k:
+    for j in 0..<n: rightT.basePtr[j*k+p]=b[p,j]
+  let negative = unsafeTensorOf(b.unsafeStorage,[k,n],[n,-1],n-1)
+  let broadcast = unsafeTensorOf(b.unsafeStorage,[k,n],[n,0],0)
+  var nativeCount = 0
+  var replayCount = 0
+  try:
+    for pair in [(a,b),(leftT.transpose,rightT.transpose),(a,negative),(a,broadcast)]:
+      let reference = emptyOf[float64]([m,n])
+      let actual = emptyOf[float64]([m,n])
+      for add in [false,true]:
+        for i in 0..<reference.numel:
+          reference.basePtr[i] = if i mod 11 == 0: -0.0 else: float64(i mod 17-8)/3.0
+          actual.basePtr[i]=reference.basePtr[i]
+        withContext(scalarCtx):
+          matmulIntoAs(reference,pair[0],pair[1],C,float64,add)
+          doAssert lastTypedContractionStats().nativeCells==0
+        withContext(nativeCtx):
+          matmulIntoAs(actual,pair[0],pair[1],C,float64,add)
+          let stats=lastTypedContractionStats()
+          doAssert stats.nativeCells+stats.scalarCells==m*n
+          nativeCount+=stats.nativeCells
+          replayCount+=stats.replayedCells
+        for i in 0..<actual.numel: identical(reference.basePtr[i],actual.basePtr[i])
+    let v=emptyOf[T]([k])
+    for p in 0..<k: v.basePtr[p]=T(float64(p mod 5-2)/3.0)
+    for left in [a,leftT.transpose]:
+      let refv=emptyOf[float64]([m])
+      let got=emptyOf[float64]([m])
+      withContext(scalarCtx): matvecIntoAs(refv,left,v,C,float64)
+      withContext(nativeCtx):
+        matvecIntoAs(got,left,v,C,float64)
+        let stats=lastTypedContractionStats()
+        doAssert stats.nativeCells+stats.scalarCells==m
+        nativeCount+=stats.nativeCells
+      for i in 0..<m: identical(refv[i],got[i])
+    when defined(nimmlForceScalar) or not (defined(gcc) or defined(clang)):
+      doAssert nativeCount==0
+    else:
+      if nativeCtx.isa != isaScalar:
+        doAssert nativeCount>0 and replayCount>0
+      else: doAssert nativeCount==0 and replayCount==0
+    echo "PASS ordered SIMD backend=",nativeCtx.isa," storage=",dtypeName(dtypeOf(T)),
+      " product=",dtypeName(dtypeOf(C))," finite SIMD cells=",nativeCount," replay=",replayCount
+  finally:
+    shutdown(scalarCtx)
+    shutdown(nativeCtx)
+
+for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+  compareBackend[float64,float64](backend,float64)
+  compareBackend[float32,float32](backend,float32)
+  compareBackend[float32,float64](backend,float64)
