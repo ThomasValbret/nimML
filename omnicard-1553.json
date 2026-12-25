@@ -1,0 +1,34 @@
+{
+  "number": 1553,
+  "version": "6b97bbff1f4c4afcab9cda6632e47db3f0d229c5",
+  "commands": [
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot59"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
