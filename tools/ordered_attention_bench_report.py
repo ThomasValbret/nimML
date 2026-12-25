@@ -300,8 +300,143 @@ def summarize_bias_trace(path):
     return {"schema":1,"scope":"Decimal85 sum of exact binary64 frozen adjoints; inherited includes forward and upstream VJP errors plus binary64 rounding of published Decimal oracle; not full stage attribution","rows":rows}
 
 
+def optional_torch58(groups):
+    """Same saved-forward VJP geometry; default SDPA vs forced math.
+    Neither reports the internal selected kernel or equivalent cache memory."""
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError as exc:
+        return {"status":"unavailable","reason":str(exc)}
+    results,unavailable=[],[]
+    for r in groups:
+        if r["backend"]!="backendAuto" or r["requested"]!="tbsAuto":continue
+        n,d,g,t=map(int,(r["context"],r["head_width"],r["kv_heads"],r["threads"]))
+        if n>512 or t not in (1,4,8):continue
+        dt=torch.float64 if r["dtype"]=="f64" else torch.float32
+        torch.set_num_threads(t)
+        def pattern(shape,seed):
+            return (((torch.arange(math.prod(shape),dtype=torch.int64)*17+seed*13)%97)-48).to(dt).reshape(shape)/512
+        q,k,v=[x.requires_grad_() for x in (pattern((1,4,n,d),3),pattern((1,g,n,d),1),pattern((1,g,n,d),2))]
+        gy=pattern((1,4,n,d),4)
+        geom={k:r[k] for k in ("dtype","threads","context","head_width","kv_heads")}
+        # Create each saved forward separately; alternate warmed backward
+        # calls. Default means framework policy, not a claimed flash kernel.
+        runs={}
+        from contextlib import nullcontext
+        def scope(mode):
+            return nullcontext() if mode=="default" else torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
+        for mode in ("default","math"):
+            try:
+                with scope(mode):
+                    y=F.scaled_dot_product_attention(q,k,v,is_causal=True,dropout_p=0.0,**({"enable_gqa":True} if g!=4 else {}))
+                    for _ in range(2):
+                        out=torch.autograd.grad(y,(q,k,v),gy,retain_graph=True)
+                    assert all(torch.isfinite(x).all() for x in out)
+                    runs[mode]=(y,[])
+            except (AttributeError,TypeError,NotImplementedError,RuntimeError) as exc:
+                unavailable.append(geom|{"mode":mode,"reason":str(exc)})
+        for rep in range(5):
+            for mode in list(runs)[::1 if rep%2==0 else -1]:
+                y,samples=runs[mode]
+                try:
+                    with scope(mode):
+                        start=time.perf_counter_ns()
+                        torch.autograd.grad(y,(q,k,v),gy,retain_graph=True)
+                        samples.append((time.perf_counter_ns()-start)/1e6)
+                except (AttributeError,TypeError,NotImplementedError,RuntimeError) as exc:
+                    unavailable.append(geom|{"mode":mode,"reason":str(exc)})
+                    del runs[mode]
+        for mode,(_,samples) in runs.items():
+            assert len(samples)==5 and min(samples)>0
+            tm=statistics.median(samples)
+            results.append(geom|{"mode":mode,"torch_ms":samples,"torch_median_ms":tm,
+                "nim_median_ms":r["median_ms"],"nim_schedule":r["schedule"],"nim_isa":r["isa"],
+                "torch_over_nim":tm/r["median_ms"]})
+    return {"status":("partial" if results else "unavailable") if unavailable else "measured",
+            "torch":torch.__version__,"torch_config":torch.__config__.show(),
+            "scope":"CPU cached backward only; different forward caches; default API policy (actual kernel not traced); Nim and Torch runs not interleaved",
+            "groups":results,"unavailable":unavailable}
+
+def summarize_lot58(path):
+    keys=("dtype","threads","context","head_width","kv_heads","backend","accumulation","requested")
+    groups=defaultdict(dict)
+    for r in csv.DictReader(Path(path).open(newline="")):
+        key=tuple(r[k] for k in keys)
+        rep=int(r["rep"]); ms=float(r["ms"])
+        assert 0<=rep<5 and math.isfinite(ms) and ms>0 and rep not in groups[key]
+        n,d,g,t=map(int,(r["context"],r["head_width"],r["kv_heads"],r["threads"]))
+        size=8 if r["dtype"]=="f64" else 4
+        stage,waves,qc,kc,ch=map(int,(r["staging_bytes"],r["waves"],r["query_chunks"],r["kv_chunks"],r["chunks"]))
+        assert int(r["score_vector_keys"])+int(r["score_scalar_keys"])==4*n*(n+1)//2
+        assert int(float(r["delta_bytes"]))==4*n*size
+        assert 0<=stage<=4*1024*1024
+        correction=int(float(r["correction_bytes"]))
+        expected_correction=4*n*d*size if r["accumulation"]=="tgaCompensated" else 0
+        if r["schedule"]=="tbsSplit":
+            assert r["requested"]!="tbsGroups" and stage>0 and qc>=waves and kc>=waves and ch==qc+kc
+            slots=stage//(2*4*n*size)
+            assert slots>0 and stage==slots*2*4*n*size and waves==(n+slots-1)//slots
+            assert correction==expected_correction and int(r["kv_vector_keys"])==g*n
+            assert int(r["query_ns"])>0 and int(r["kv_ns"])>0
+        else:
+            assert r["schedule"]=="tbsGroups" and stage==waves==qc==kc==0 and 1<=ch<=min(t,g)
+            assert int(r["kv_vector_keys"])==int(r["kv_scalar_keys"])==int(r["query_ns"])==int(r["kv_ns"])==0
+            if expected_correction:expected_correction+=g*min(64,n)*2*d*size
+            assert correction==expected_correction
+        phase=r["schedule_phase"]
+        if phase=="tspSettled":
+            a=[int(r[f"groups_pair{i}_ns"]) for i in range(3)]
+            b=[int(r[f"split_pair{i}_ns"]) for i in range(3)]
+            assert min(a+b)>0 and int(r["schedule_completed"])==8 and r["requested"]=="tbsAuto"
+            choose=sum(y*1.10<x for x,y in zip(a,b))>=2 and statistics.median(b)*1.10<statistics.median(a)
+            assert r["schedule_chosen"]==r["schedule"]==("tbsSplit" if choose else "tbsGroups")
+        else:assert phase=="tspBypass",(key,phase)
+        groups[key][rep]=r
+    backends={k[5] for k in groups}
+    expected=set()
+    for dtype in ("f32","f64"):
+        auto=[(t,128,64,g) for t in (1,2,4,8) for g in (1,2,4)]
+        auto += [(t,512,64,g) for t in (1,4,8) for g in (1,2)]+[(4,1024,64,1)]
+        for t,n,d,g in auto:
+            expected.update((dtype,str(t),str(n),str(d),str(g),"backendAuto","tgaCompensated",sc)
+                            for sc in ("tbsAuto","tbsGroups","tbsSplit"))
+        for be in backends-{"backendAuto"}:
+            expected.update((dtype,str(t),"128","128","1",be,p,sc)
+                            for t in (1,4) for p in ("tgaNative","tgaCompensated")
+                            for sc in ("tbsAuto","tbsGroups","tbsSplit"))
+    # Explicit ISA contexts also need 8 real auto-schedule calls to settle.
+    assert "backendAuto" in backends and set(groups)==expected
+    result=[]
+    for key,reps in sorted(groups.items()):
+        assert set(reps)==set(range(5))
+        r=reps[0];samples=[float(reps[i]["ms"]) for i in range(5)]
+        assert all(x["schedule"]==r["schedule"] and x["isa"]==r["isa"] and x["staging_bytes"]==r["staging_bytes"] for x in reps.values())
+        result.append(dict(zip(keys,key))|{"schedule":r["schedule"],"isa":r["isa"],
+            "samples_ms":samples,"median_ms":statistics.median(samples),"chunks":int(r["chunks"]),
+            "query_chunks":int(r["query_chunks"]),"kv_chunks":int(r["kv_chunks"]),"waves":int(r["waves"]),
+            "staging_bytes":int(r["staging_bytes"]),"correction_bytes":int(float(r["correction_bytes"])),
+            "delta_bytes":int(float(r["delta_bytes"])),
+            "query_median_ms":statistics.median(int(x["query_ns"])/1e6 for x in reps.values()),
+            "kv_median_ms":statistics.median(int(x["kv_ns"])/1e6 for x in reps.values()),
+            "schedule_tuning":{"phase":r["schedule_phase"],"chosen":r["schedule_chosen"],
+                "groups_ns":[int(r[f"groups_pair{i}_ns"]) for i in range(3)],
+                "split_ns":[int(r[f"split_pair{i}_ns"]) for i in range(3)]}})
+    paired=defaultdict(dict)
+    for r in result:paired[tuple(r[k] for k in keys[:-1])][r["requested"]]=r
+    comparisons=[]
+    for key,m in paired.items():
+        a,b,c=(m[k] for k in ("tbsGroups","tbsSplit","tbsAuto"))
+        comparisons.append(dict(zip(keys[:-1],key))|{"groups_ms":a["median_ms"],"split_ms":b["median_ms"],
+            "auto_ms":c["median_ms"],"auto_schedule":c["schedule"],"groups_over_split":a["median_ms"]/b["median_ms"],
+            "groups_over_auto":a["median_ms"]/c["median_ms"]})
+    print("Lot 58:",len(result),"schedule groups,",len(groups)*5,"validated samples")
+    return {"schema":1,"scope":"warm cached backward, interleaved explicit/auto schedules; phase wall times for split only; payload not RSS; no speed gate",
+            "groups":result,"comparisons":comparisons,"torch_backward":optional_torch58(result)}
+
 if __name__=="__main__":
-    report=(summarize_bias_trace if sys.argv[3:]==["--bias-trace"] else
+    report=(summarize_lot58 if sys.argv[3:]==["--lot58"] else
+            summarize_bias_trace if sys.argv[3:]==["--bias-trace"] else
             summarize_lm57 if sys.argv[3:]==["--lm57"] else
             (lambda path:summarize_lot56(path,tuned=True)) if sys.argv[3:]==["--lot57"] else
             summarize_backward if sys.argv[3:]==["--backward"] else

@@ -163,7 +163,7 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
         let n=128
         let q=patterned([1,4,n,width],3,F);let k=patterned([1,groups,n,width],1,F)
         let v=patterned([1,groups,n,width],2,F);let dy=patterned([1,4,n,width],4,F)
-        let cache=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true)).cache
+        let cache=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,backwardSchedule=tbsGroups)).cache
         var refg:TypedAttentionGradients[F]
         for i,ctx in contexts:
           withContext(ctx):
@@ -278,7 +278,76 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F]) =
           for p in m.parameters:p.zeroGrad()
     for ctx in contexts:ctx.shutdown()
 
-if paramCount()==1 and paramStr(1)=="--lm57":
+proc lot58Pair[F:SomeFloat](width,n,groups,threads:int;backend:BackendKind;
+    mode:TypedGradientAccumulation;_:typedesc[F]) =
+  const dtype=(when F is float64:"f64" else:"f32")
+  let q=patterned([1,4,n,width],3,F);let k=patterned([1,groups,n,width],1,F)
+  let v=patterned([1,groups,n,width],2,F);let dy=patterned([1,4,n,width],4,F)
+  let ctx=newExecutionContext(threads=threads,backend=backend,memoryLimit=128*1024*1024)
+  withContext(ctx):
+    const schedules=[tbsGroups,tbsSplit,tbsAuto]
+    var caches:array[3,TypedAttentionCache[F]]
+    var expected:TypedAttentionGradients[F]
+    for i,sc in schedules:
+      caches[i]=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
+        gradientAccumulation=mode,backwardSchedule=sc)).cache
+      let g=typedAttentionBackward(caches[i],dy)
+      if i==0:expected=g
+      else:
+        assertSame(g.dq,expected.dq);assertSame(g.dk,expected.dk);assertSame(g.dv,expected.dv)
+    # Auto ISA selection uses real calls with schedule-specific keys. The
+    # diagnostic explicit schedules are interleaved, including warmup.
+    let warmups=if backend==backendAuto:2*OrderedTuneCalls else:OrderedTuneCalls
+    for warm in 1..<warmups:
+      for j in 0..<schedules.len:
+        let i=if warm mod 2==0:j else:schedules.high-j
+        discard typedAttentionBackward(caches[i],dy)
+    for rep in 0..<5:
+      for j in 0..<schedules.len:
+        let i=if rep mod 2==0:j else:schedules.high-j
+        let start=getMonoTime()
+        let grad=typedAttentionBackward(caches[i],dy)
+        let ms=elapsed(start);let st=lastTypedAttentionBackwardStats()
+        assertSame(grad.dq,expected.dq);assertSame(grad.dk,expected.dk);assertSame(grad.dv,expected.dv)
+        let visible=4*n*(n+1) div 2
+        doAssert st.scoreVectorKeys+st.scoreScalarKeys==visible
+        doAssert st.dpVectorKeys+st.dpScalarKeys==visible and st.scoreReplayKeys==0 and st.dpReplayKeys==0
+        echo dtype,",",threads,",",n,",",width,",",groups,",",backend,",",mode,",",schedules[i],",",
+          st.schedule,",",st.isa,",",rep,",",ms,",",st.scoreVectorKeys,",",st.scoreScalarKeys,",",
+          st.workerChunks,",",st.queryChunks,",",st.kvChunks,",",st.waves,",",st.stagingBytes,",",
+          st.correctionBytes,",",st.deltaBytes,",",st.queryNs,",",st.kvNs,",",st.kvVectorKeys,",",
+          st.kvScalarKeys,",",st.tuning.phase,",",st.tuning.completed,",",st.scheduleTuning.phase,",",
+          st.scheduleTuning.completed,",",st.scheduleTuning.chosen,",",st.scheduleTuning.groupsNs[0],",",
+          st.scheduleTuning.groupsNs[1],",",st.scheduleTuning.groupsNs[2],",",st.scheduleTuning.splitNs[0],",",
+          st.scheduleTuning.splitNs[1],",",st.scheduleTuning.splitNs[2]
+  ctx.shutdown()
+
+proc lot58Bench[F:SomeFloat](_:typedesc[F]) =
+  # Focus on the measured MQA/GQA problem. MHA is a negative control;
+  # 512 and 1024 tokens force bounded waves, rather than a quadratic buffer.
+  for threads in [1,2,4,8]:
+    for g in [1,2,4]:
+      lot58Pair(64,128,g,threads,backendAuto,tgaCompensated,F)
+  for threads in [1,4,8]:
+    for g in [1,2]:
+      lot58Pair(64,512,g,threads,backendAuto,tgaCompensated,F)
+  lot58Pair(64,1024,1,4,backendAuto,tgaCompensated,F)
+  for be in pairedBackends():
+    if be!=backendAuto:
+      for t in [1,4]:
+        for policy in [tgaNative,tgaCompensated]:
+          lot58Pair(128,128,1,t,be,policy,F)
+
+if paramCount()==1 and paramStr(1) in ["--lot58","--lot58-quick"]:
+  echo "dtype,threads,context,head_width,kv_heads,backend,accumulation,requested,schedule,isa,rep,ms,score_vector_keys,score_scalar_keys,chunks,query_chunks,kv_chunks,waves,staging_bytes,correction_bytes,delta_bytes,query_ns,kv_ns,kv_vector_keys,kv_scalar_keys,tuning_phase,tuning_completed,schedule_phase,schedule_completed,schedule_chosen,groups_pair0_ns,groups_pair1_ns,groups_pair2_ns,split_pair0_ns,split_pair1_ns,split_pair2_ns"
+  if paramStr(1)=="--lot58":
+    lot58Bench(float32)
+    lot58Bench(float64)
+  else:
+    for t in [1,2,4,8]:
+      lot58Pair(64,128,1,t,backendAuto,tgaCompensated,float32)
+      lot58Pair(64,128,1,t,backendAuto,tgaCompensated,float64)
+elif paramCount()==1 and paramStr(1)=="--lm57":
   echo "dtype,threads,d,hidden,tokens,layers,heads,kv_heads,vocab,policy,rep,ms,sum_loss,accounted_peak_bytes"
   benchLanguage(float32)
   benchLanguage(float64)

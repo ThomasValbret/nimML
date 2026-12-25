@@ -3,6 +3,7 @@ import nimml/core/[tensor, autograd, alloc]
 import nimml/ops/typed_attention
 import nimml/runtime/execution_context
 import nimml/backend/dispatch
+import nimml/parallel/pool
 import nimml/backend/precision/[ordered_attention,ordered_contract]
 
 let cases=parseFile("tests/fixtures/typed_attention.json")
@@ -130,6 +131,7 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
   reject: discard typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,queryStart=1))
   reject: discard typedAttentionForward(q,k,v,typedAttentionConfig(scale= -1))
   reject: discard typedAttentionForward(q,k,v,typedAttentionConfig(scale=NaN))
+  reject: discard typedAttentionForward(q,k,v,typedAttentionConfig(backwardScratchBytes= -1))
   reject: discard typedAttentionForward(q,k,onesOf[F]([1,1,3,3]))
   reject: discard typedAttentionBackward(TypedAttentionCache[F](nil),q)
   reject: discard newTypedKvCache(1,1,2,3,3,F,pageSize=2,maxPayloadBytes=1)
@@ -370,6 +372,13 @@ proc backwardCancellation[F:SomeFloat](_:typedesc[F]) =
         doAssert st.scoreVectorKeys>0 and st.updateVectorTiles>0 and st.updateScalarTiles>0
       sameOrdered(grad.dq,refD.dq,"cancellation Q");sameOrdered(grad.dk,refD.dk,"cancellation K")
       sameOrdered(grad.dv,refD.dv,"cancellation V")
+      var splitCfg=cfg;splitCfg.backwardSchedule=tbsSplit
+      splitCfg.backwardScratchBytes=2*TypedAttentionTile*sizeof(F)
+      let splitD=typedAttentionBackward(typedAttentionForward(q,k,v,splitCfg).cache,gy)
+      doAssert splitD.dq.basePtr[0]==expected
+      sameOrdered(splitD.dq,grad.dq,"split cancellation Q")
+      sameOrdered(splitD.dk,grad.dk,"split cancellation K")
+      sameOrdered(splitD.dv,grad.dv,"split cancellation V")
       let stridedGrad=typedAttentionBackward(fw.cache,strided(gy))
       doAssert lastTypedAttentionBackwardStats().updateVectorTiles==0
       sameOrdered(stridedGrad.dq,grad.dq,"strided upstream Q")
@@ -382,6 +391,8 @@ proc backwardCancellation[F:SomeFloat](_:typedesc[F]) =
       v2.basePtr[0]=F(1);v2.basePtr[64]=F(-1)
       let d2=typedAttentionBackward(typedAttentionForward(q2,k2,v2,cfg).cache,g2)
       doAssert d2.dk.basePtr[0]==expected and d2.dk.basePtr[64] == (-expected)
+      let split2=typedAttentionBackward(typedAttentionForward(q2,k2,v2,splitCfg).cache,g2)
+      doAssert split2.dk.basePtr[0]==expected and split2.dk.basePtr[64] == (-expected)
       # Single key: p=1 exactly, dV sums across queries and shared heads.
       let q3=zerosOf[F]([1,3,1,64]);let k3=zerosOf[F]([1,1,1,64])
       let v3=zerosOf[F]([1,1,1,64]);let g3=zerosOf[F]([1,3,1,64])
@@ -389,6 +400,8 @@ proc backwardCancellation[F:SomeFloat](_:typedesc[F]) =
         for z in 0..<64:g3.basePtr[i*64+z]=x
       let d3=typedAttentionBackward(typedAttentionForward(q3,k3,v3,cfg).cache,g3)
       for z in 0..<64:doAssert d3.dv.basePtr[z]==expected
+      let split3=typedAttentionBackward(typedAttentionForward(q3,k3,v3,splitCfg).cache,g3)
+      for z in 0..<64:doAssert split3.dv.basePtr[z]==expected
     # A zero probability must not use a speculative, overflowing dP.
     let zq1=zerosOf[F]([1,1,1,64]);zq1.basePtr[0]=F(1)
     let zk1=zerosOf[F]([1,1,64,64]);let zv1=zerosOf[F]([1,1,64,64])
@@ -412,6 +425,11 @@ proc backwardCancellation[F:SomeFloat](_:typedesc[F]) =
     sameOrdered(fastR.dq,refR.dq,"backward score replay dQ")
     sameOrdered(fastR.dk,refR.dk,"backward score replay dK")
     sameOrdered(fastR.dv,refR.dv,"backward score replay dV")
+    let splitR=typedAttentionBackward(typedAttentionForward(rq,rk,rv,
+      typedAttentionConfig(scale=small,backwardSchedule=tbsSplit)).cache,rg)
+    sameOrdered(splitR.dq,refR.dq,"split score replay dQ")
+    sameOrdered(splitR.dk,refR.dk,"split score replay dK")
+    sameOrdered(splitR.dv,refR.dv,"split score replay dV")
     # Finite input but an unrepresentable gradient must reject; no
     # published partial output or fallback to a different precision.
     let u=fullOf[F]([1,2,1,64],(when F is float64:F(1e308) else:F(3e38)))
@@ -495,3 +513,189 @@ proc realCallTuning[F:SomeFloat](_:typedesc[F]) =
 
 realCallTuning(float32)
 realCallTuning(float64)
+
+# Same-ISA schedule parity is bitwise on every architecture, including
+# negative zero. Cross-ISA tests above retain their historical ARM tolerance.
+proc identicalSchedule[F:SomeFloat](a,b:TypedAttentionGradients[F]) =
+  for (x,y) in [(a.dq,b.dq),(a.dk,b.dk),(a.dv,b.dv)]:
+    doAssert x.shape==y.shape
+    for i in 0..<x.numel:
+      when F is float64:
+        doAssert cast[uint64](x.basePtr[i])==cast[uint64](y.basePtr[i]),"split FP64 @" & $i
+      else:
+        doAssert cast[uint32](x.basePtr[i])==cast[uint32](y.basePtr[i]),"split FP32 @" & $i
+
+proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
+  # MQA; multi-batch GQA window with an unreachable suffix and uneven widths;
+  # noncausal asymmetric attention; entirely scalar feature tails.
+  for (b,h,g,n,m,kw,vw,causal,start,window) in [
+      (1,4,1,65,129,64,67,true,-1,0),
+      (2,4,2,37,137,65,64,true,13,23),
+      (1,4,2,33,131,128,64,false,-1,0),
+      (1,3,3,7,19,3,5,true,-1,4)]:
+    let q=patterned([b,h,n,kw],11,F);let k=patterned([b,g,m,kw],12,F)
+    let v=patterned([b,g,m,vw],13,F);let gy=patterned([b,h,n,vw],14,F)
+    let tile=min(m,TypedAttentionTile)
+    let cap=2*b*h*n*tile*sizeof(F)
+    var visible=0
+    for i in 0..<n:
+      let hi=if causal:(if start == -1:m-n else:start)+i+1 else:m
+      visible+=b*h*(if window>0:min(window,hi) else:hi)
+    for mode in [tgaNative,tgaCompensated]:
+      let cfg=typedAttentionConfig(causal,start,window,gradientAccumulation=mode,backwardSchedule=tbsGroups)
+      var scfg=cfg;scfg.backwardSchedule=tbsSplit;scfg.backwardScratchBytes=cap
+      let cache=typedAttentionForward(q,k,v,cfg).cache
+      let splitCache=typedAttentionForward(q,k,v,scfg).cache
+      for be in [backendScalar,backendAvx2,backendAvx512,backendNeon]:
+        let want=case be
+          of backendAvx2:isaAvx2Fma
+          of backendAvx512:isaAvx512Fma
+          of backendNeon:isaNeon
+          else:isaScalar
+        if be!=backendScalar and (resolveBackend(be)!=want or orderedAttentionDispatch(F is float64,want).queryGrad==nil):continue
+        for threads in (if be==backendScalar: @[1,4] else: @[1,4,8]):
+          let ctx=newExecutionContext(threads=threads,backend=be,deterministic=true,memoryLimit=32*1024*1024)
+          withContext(ctx):
+            let refg=typedAttentionBackward(cache,gy)
+            let supported=orderedAttentionDispatch(F is float64).queryGrad!=nil
+            for dy in [gy,tokenMajor(gy),strided(gy)]:
+              let d=typedAttentionBackward(splitCache,dy)
+              let st=lastTypedAttentionBackwardStats()
+              identicalSchedule(d,refg)
+              doAssert st.scoreVectorKeys+st.scoreScalarKeys==visible
+              doAssert st.dpVectorKeys+st.dpScalarKeys==visible
+              if supported and dy.strides[3]==1:
+                doAssert st.schedule==tbsSplit and st.stagingBytes==cap
+                doAssert st.waves==(m+tile-1) div tile
+                doAssert st.queryChunks>=st.waves and st.kvChunks>=st.waves
+                doAssert st.workerChunks==st.queryChunks+st.kvChunks
+                doAssert st.correctionBytes==(if mode==tgaCompensated:float64(q.numel*sizeof(F)) else:0.0)
+                if threads>1 and b*h*n*tile*(kw+vw)>=65536:
+                  doAssert st.queryChunks>st.waves and st.kvChunks>st.waves
+              else:
+                doAssert st.schedule==tbsGroups and st.stagingBytes==0
+            # Explicit cap below one tile must preserve the baseline rather
+            # than allocating outside the limit. Same cache can retry safely.
+            scfg.backwardScratchBytes=1
+            let tiny=typedAttentionForward(q,k,v,scfg).cache
+            identicalSchedule(typedAttentionBackward(tiny,gy),refg)
+            doAssert lastTypedAttentionBackwardStats().schedule==tbsGroups
+            scfg.backwardScratchBytes=cap
+          ctx.shutdown()
+          doAssert ctx.memoryUsed==0
+    echo "Split schedule bitwise, multi-wave, both accumulations, masks, KV/head strides, cap: ",b,"/",h,"/",g," ",n,"x",m," ",kw,"/",vw," ",(when F is float64:"FP64" else:"FP32")," PASS"
+
+  # Automatic underfilled MQA and budget fallback. Limit is calibrated on
+  # the group VJP payload (not on the setup/cache allocations).
+  let q=patterned([1,4,128,64],1,F);let k=patterned([1,1,128,64],2,F)
+  let v=patterned([1,1,128,64],3,F);let gy=patterned([1,4,128,64],4,F)
+  let groups=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,backwardSchedule=tbsGroups)).cache
+  let auto=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true)).cache
+  let ctx=newExecutionContext(threads=4,backend=backendAuto,memoryLimit=32*1024*1024)
+  withContext(ctx):
+    let refg=typedAttentionBackward(groups,gy)
+    let supported=orderedAttentionDispatch(F is float64).queryGrad!=nil
+    var settled=tbsGroups
+    const order=[tbsGroups,tbsSplit,tbsSplit,tbsGroups,tbsGroups,tbsSplit,tbsSplit,tbsGroups]
+    for rep in 0..<11:
+      identicalSchedule(typedAttentionBackward(auto,gy),refg)
+      let st=lastTypedAttentionBackwardStats()
+      if supported:
+        doAssert st.scheduleTuning.completed==min(rep+1,8)
+        if rep<8:
+          doAssert st.schedule==order[rep] and st.tuning.phase==otpBypass
+          if rep<2:doAssert st.scheduleTuning.phase==tspWarmup
+          else:doAssert st.scheduleTuning.phase==tspSample
+          if rep==7:
+            settled=st.scheduleTuning.chosen
+            var votes=0
+            let a=st.scheduleTuning.groupsNs;let b=st.scheduleTuning.splitNs
+            for i in 0..2:
+              doAssert min(a[i],b[i])>0
+              if float64(b[i])*1.10<float64(a[i]):inc votes
+            let ma=max(min(a[0],a[1]),min(max(a[0],a[1]),a[2]))
+            let mb=max(min(b[0],b[1]),min(max(b[0],b[1]),b[2]))
+            doAssert settled==(if votes>=2 and float64(mb)*1.10<float64(ma):tbsSplit else:tbsGroups)
+        else:
+          doAssert st.scheduleTuning.phase==tspSettled and st.schedule==settled
+        if st.schedule==tbsSplit:doAssert st.queryChunks>=4 and st.kvChunks>=4
+      else:doAssert st.schedule==tbsGroups and st.scheduleTuning.phase==tspBypass
+  ctx.shutdown()
+  doAssert ctx.memoryUsed==0
+  let probe=newExecutionContext(threads=4,memoryLimit=32*1024*1024)
+  withContext(probe):discard typedAttentionBackward(groups,gy)
+  let peak=probe.memoryPeakUsed
+  probe.shutdown()
+  doAssert probe.memoryUsed==0
+  let tight=newExecutionContext(threads=4,memoryLimit=peak)
+  withContext(tight):
+    discard typedAttentionBackward(auto,gy)
+    doAssert lastTypedAttentionBackwardStats().schedule==tbsGroups
+  tight.shutdown()
+  doAssert tight.memoryUsed==0
+  let tooTight=newExecutionContext(threads=4,memoryLimit=peak-1)
+  var failedBudget=false
+  withContext(tooTight):
+    try:discard typedAttentionBackward(auto,gy)
+    except MemoryLimitError:failedBudget=true
+  doAssert failedBudget and tooTight.memoryUsed==0
+  tooTight.shutdown()
+
+  # Nested jobs must not recursively submit split work. The outer job
+  # owns the thread budget even if the cached attention requested split.
+  let nestedCache=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,backwardSchedule=tbsSplit)).cache
+  let nested=newExecutionContext(threads=4)
+  withContext(nested):
+    let refg=typedAttentionBackward(groups,gy)
+    parallelForWork(2,1_000_000.0,proc(first,last:int) {.gcsafe.} =
+      for j in first..<last:
+        let d=typedAttentionBackward(nestedCache,gy)
+        doAssert lastTypedAttentionBackwardStats().schedule==tbsGroups
+        identicalSchedule(d,refg)
+    )
+  nested.shutdown()
+
+  # A failed real schedule trial is not a timing sample. Two failures
+  # abandon the exact key, and a later finite VJP uses groups without
+  # retaining staging or the rejected gradient.
+  let aq=zerosOf[F]([1,4,64,64]);let ak=zerosOf[F]([1,1,128,64])
+  let ac=typedAttentionForward(aq,ak,ak,typedAttentionConfig()).cache
+  let hugeGy=fullOf[F]([1,4,64,64],(when F is float64:F(1e308) else:F(3e38)))
+  let benign=zerosOf[F]([1,4,64,64])
+  let abandoned=newExecutionContext(threads=4,memoryLimit=8*1024*1024)
+  withContext(abandoned):
+    if orderedAttentionDispatch(F is float64).queryGrad!=nil:
+      for i in 0..<2:
+        reject:discard typedAttentionBackward(ac,hugeGy)
+      discard typedAttentionBackward(ac,benign)
+      let st=lastTypedAttentionBackwardStats()
+      doAssert st.schedule==tbsGroups and st.scheduleTuning.phase==tspAbandoned
+      doAssert st.scheduleTuning.completed==0 and st.scheduleTuning.failures==2
+  abandoned.shutdown()
+  doAssert abandoned.memoryUsed==0
+
+  # Zero probability suppresses overflowing dP; nonfinite dV rejects the
+  # entire unpublished result. Force split even on a tiny geometry.
+  let zq=zerosOf[F]([1,2,1,64]);let zk=zerosOf[F]([1,1,64,64])
+  let zv=zerosOf[F]([1,1,64,64]);let zg=zerosOf[F]([1,2,1,64])
+  let large=(when F is float64:F(1e308) else:F(3e38))
+  zq.basePtr[0]=F(1);zq.basePtr[64]=F(1)
+  for j in 1..<64:zk.basePtr[j*64]=F(-1000);zv.basePtr[j*64]=large
+  zg.basePtr[0]=large
+  let good=typedAttentionForward(zq,zk,zv,typedAttentionConfig(scale=1,backwardSchedule=tbsSplit)).cache
+  let bad=typedAttentionForward(zq,zk,zv,typedAttentionConfig(scale=1,backwardSchedule=tbsGroups)).cache
+  let edge=newExecutionContext(threads=4,memoryLimit=4*1024*1024)
+  withContext(edge):
+    let d=typedAttentionBackward(good,zg)
+    identicalSchedule(d,typedAttentionBackward(bad,zg))
+    doAssert d.dv.basePtr[0]==large and d.dv.basePtr[64]==F(0)
+    zg.basePtr[64]=large
+    reject:discard typedAttentionBackward(good,zg)
+    zg.basePtr[64]=F(0)
+    identicalSchedule(typedAttentionBackward(good,zg),d)
+  edge.shutdown()
+  doAssert edge.memoryUsed==0
+  echo "Automatic split, accounted fallback/rollback, zero-probability overflow and retry PASS"
+
+splitSchedule(float32)
+splitSchedule(float64)

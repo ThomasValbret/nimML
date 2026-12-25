@@ -103,14 +103,28 @@ ATTR void NAME(T *out,const T *values,const T *weights,int64_t count, \
         } \
         STORE(dq+z,a); if(COMP) STORE(cq+z,c); \
     } \
-    for(int64_t z=0;z+L<=vw;z+=L){ \
-        V g; LOAD(g,gy+z); \
+    /* Key-major dV only for the measured favorable geometry classes. \
+     * Other widths/ISAs keep the historical feature-major loop. */ \
+    if((!COMP && sizeof(T)==8 && L>=4 && vw==64) || (COMP && sizeof(T)==4 && L==16 && vw==128)){ \
         for(int64_t t=0;t<count;t++){ \
-            if(prob[t]==(T)0)continue; \
-            V b,e={0}; LOAD(b,dv+t*vw+z); V x=g*prob[t]; \
-            if(COMP){ LOAD(e,cv+t*vw+z); STEP(V,U,b,e,x); STORE(cv+t*vw+z,e); } \
-            else b+=x; \
-            STORE(dv+t*vw+z,b); \
+            T weight=prob[t]; if(weight==(T)0)continue; \
+            for(int64_t z=0;z+L<=vw;z+=L){ \
+                V g,b,e={0}; LOAD(g,gy+z); LOAD(b,dv+t*vw+z); V x=g*weight; \
+                if(COMP){ LOAD(e,cv+t*vw+z); STEP(V,U,b,e,x); STORE(cv+t*vw+z,e); } \
+                else b+=x; \
+                STORE(dv+t*vw+z,b); \
+            } \
+        } \
+    }else{ \
+        for(int64_t z=0;z+L<=vw;z+=L){ \
+            V g; LOAD(g,gy+z); \
+            for(int64_t t=0;t<count;t++){ \
+                if(prob[t]==(T)0)continue; \
+                V b,e={0}; LOAD(b,dv+t*vw+z); V x=g*prob[t]; \
+                if(COMP){ LOAD(e,cv+t*vw+z); STEP(V,U,b,e,x); STORE(cv+t*vw+z,e); } \
+                else b+=x; \
+                STORE(dv+t*vw+z,b); \
+            } \
         } \
     } \
 } while(0)
@@ -118,6 +132,78 @@ ATTR void NAME(T *out,const T *values,const T *weights,int64_t count, \
 A void NAME(T*dq,T*dk,T*dv,T*cq,T*ck,T*cv,const T*q,const T*k,const T*gy, \
             const T*prob,const T*ds,int64_t count,int64_t kw,int64_t vw){ \
     if(cq){ GRAD_BODY(T,V,U,L,1); } else { GRAD_BODY(T,V,U,L,0); } \
+}
+
+/* Split backward: a query owner visits its keys in the original order;
+ * a KV owner visits every contributing head/query in the original order.
+ * Keep dK/dV and their Neumaier corrections in registers until completion
+ * of the entire key. No correction arrays, cross-thread floating writes,
+ * or horizontal reassociation. Masked/underflowed p skips even the ds read.
+ */
+#define SCALAR_STEP(T,sum,corr,x) do { \
+    T prev=(sum), t=prev+(x); \
+    if(fabs((double)prev)>=fabs((double)(x))) (corr)+=(prev-t)+(x); \
+    else (corr)+=((x)-t)+prev; \
+    (sum)=t; \
+} while(0)
+
+#define QUERY_BODY(T,V,U,L,COMP) do { \
+    int64_t z=0; \
+    for(;z+L<=kw;z+=L){ \
+        V a,c={0}; LOAD(a,dq+z); if(COMP)LOAD(c,cq+z); \
+        for(int64_t t=0;t<count;t++){ \
+            if(prob[t]==(T)0)continue; \
+            V b; LOAD(b,k+t*kw+z); V x=b*ds[t]; \
+            if(COMP){ STEP(V,U,a,c,x); }else a+=x; \
+        } \
+        STORE(dq+z,a); if(COMP)STORE(cq+z,c); \
+    } \
+    for(;z<kw;z++){ \
+        T a=dq[z],c=COMP?cq[z]:(T)0; \
+        for(int64_t t=0;t<count;t++){ \
+            if(prob[t]==(T)0)continue; T x=k[t*kw+z]*ds[t]; \
+            if(COMP){ SCALAR_STEP(T,a,c,x); }else a+=x; \
+        } \
+        dq[z]=a; if(COMP)cq[z]=c; \
+    } \
+} while(0)
+#define QUERY_GRAD(A,NAME,T,V,U,L) \
+A void NAME(T*dq,T*cq,const T*k,const T*prob,const T*ds,int64_t count,int64_t kw){ \
+    if(cq){ QUERY_BODY(T,V,U,L,1); }else{ QUERY_BODY(T,V,U,L,0); } \
+}
+
+/* Row-major staging keeps producers contiguous. The consumer stride is
+ * bounded by one wave; skip the mask's excluded query interval rather than
+ * walking the whole causal/window triangle. q is a contiguous snapshot; gy has contiguous features with independent
+ * head/token strides (or caller-selected legacy fallback). One call owns exactly one key. */
+#define KV_REDUCE(T,V,U,L,COMP,DEST,SRC,WIDTH,WEIGHT,HEADSTEP,ROWSTEP) do { \
+    int64_t z=0; \
+    for(;z+L<=WIDTH;z+=L){ \
+        V a={0},c={0}; \
+        for(int64_t h=0;h<nrows;h+=queries) \
+            for(int64_t r=h+first;r<h+last;r++){ \
+                if(prob[r*step]==(T)0)continue; \
+                V b; LOAD(b,SRC+(h/queries)*HEADSTEP+(r-h)*ROWSTEP+z); V x=b*WEIGHT[r*step]; \
+                if(COMP){ STEP(V,U,a,c,x); }else a+=x; \
+            } \
+        if(COMP)a+=c; STORE(DEST+z,a); \
+    } \
+    for(;z<WIDTH;z++){ \
+        T a=0,c=0; \
+        for(int64_t h=0;h<nrows;h+=queries) \
+            for(int64_t r=h+first;r<h+last;r++){ \
+                if(prob[r*step]==(T)0)continue; T x=SRC[(h/queries)*HEADSTEP+(r-h)*ROWSTEP+z]*WEIGHT[r*step]; \
+                if(COMP){ SCALAR_STEP(T,a,c,x); }else a+=x; \
+            } \
+        DEST[z]=COMP?a+c:a; \
+    } \
+} while(0)
+#define KV_GRAD(A,NAME,T,V,U,L) \
+A void NAME(T*dk,T*dv,const T*q,const T*gy,const T*prob,const T*ds, \
+            int64_t nrows,int64_t kw,int64_t vw,int64_t step,int64_t queries, \
+            int64_t first,int64_t last,int64_t gyHeadStep,int64_t gyRowStep,int comp){ \
+    if(comp){ KV_REDUCE(T,V,U,L,1,dk,q,kw,ds,(queries*kw),kw); KV_REDUCE(T,V,U,L,1,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
+    else{ KV_REDUCE(T,V,U,L,0,dk,q,kw,ds,(queries*kw),kw); KV_REDUCE(T,V,U,L,0,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
 }
 
 /* Ordered row reductions for projection bias and grouped embedding
@@ -213,15 +299,23 @@ TRANS_SCORE(A5,nml_attn_scores_avx512_f32,float,f16,u16,16,8,trans16f)
 TRANS_SCORE(A5,nml_attn_scores_avx512_f64,double,d8,ud8,8,4,trans8d)
 VALUE(A2,nml_attn_values_avx2_f32,float,f8,8)
 GRAD(A2,nml_attn_grad_avx2_f32,float,f8,u8,8)
+QUERY_GRAD(A2,nml_attn_query_grad_avx2_f32,float,f8,u8,8)
+KV_GRAD(A2,nml_attn_kv_grad_avx2_f32,float,f8,u8,8)
 ROWS(A2,nml_grad_rows_avx2_f32,float,f8,u8,8)
 VALUE(A2,nml_attn_values_avx2_f64,double,d4,4)
 GRAD(A2,nml_attn_grad_avx2_f64,double,d4,u4,4)
+QUERY_GRAD(A2,nml_attn_query_grad_avx2_f64,double,d4,u4,4)
+KV_GRAD(A2,nml_attn_kv_grad_avx2_f64,double,d4,u4,4)
 ROWS(A2,nml_grad_rows_avx2_f64,double,d4,u4,4)
 VALUE(A5,nml_attn_values_avx512_f32,float,f16,16)
 GRAD(A5,nml_attn_grad_avx512_f32,float,f16,u16,16)
+QUERY_GRAD(A5,nml_attn_query_grad_avx512_f32,float,f16,u16,16)
+KV_GRAD(A5,nml_attn_kv_grad_avx512_f32,float,f16,u16,16)
 ROWS(A5,nml_grad_rows_avx512_f32,float,f16,u16,16)
 VALUE(A5,nml_attn_values_avx512_f64,double,d8,8)
 GRAD(A5,nml_attn_grad_avx512_f64,double,d8,ud8,8)
+QUERY_GRAD(A5,nml_attn_query_grad_avx512_f64,double,d8,ud8,8)
+KV_GRAD(A5,nml_attn_kv_grad_avx512_f64,double,d8,ud8,8)
 ROWS(A5,nml_grad_rows_avx512_f64,double,d8,ud8,8)
 #elif defined(__aarch64__)
 typedef float f4 __attribute__((vector_size(16)));
@@ -235,8 +329,12 @@ SCORE(,nml_attn_scores_neon_f32,float,f4,u4,4,EMPTY_INDEX,G4)
 SCORE(,nml_attn_scores_neon_f64,double,d2,u2,2,EMPTY_INDEX,G2)
 VALUE(,nml_attn_values_neon_f32,float,f4,4)
 GRAD(,nml_attn_grad_neon_f32,float,f4,u4,4)
+QUERY_GRAD(,nml_attn_query_grad_neon_f32,float,f4,u4,4)
+KV_GRAD(,nml_attn_kv_grad_neon_f32,float,f4,u4,4)
 ROWS(,nml_grad_rows_neon_f32,float,f4,u4,4)
 VALUE(,nml_attn_values_neon_f64,double,d2,2)
 GRAD(,nml_attn_grad_neon_f64,double,d2,u2,2)
+QUERY_GRAD(,nml_attn_query_grad_neon_f64,double,d2,u2,2)
+KV_GRAD(,nml_attn_kv_grad_neon_f64,double,d2,u2,2)
 ROWS(,nml_grad_rows_neon_f64,double,d2,u2,2)
 #endif
