@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source tools/compiler_cache.sh
+nimml_cache_enable release
+source tools/omnitest_proof.sh
+nimml_proof_init
+out=build/ordered-attention/bench
+mkdir -p "$out"
+"${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm \
+  "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" "--nimcache:$out/cache" "-o:$out/bench" tools/bench_ordered_attention.nim
+"$out/bench" | tee "$out/samples.csv"
+python3 tools/ordered_attention_bench_report.py "$out/samples.csv" "$out/summary.json"
+nimml_proof_copy 3 "$out/samples.csv" ordered-attention-cpu.csv
+nimml_proof_copy 3 "$out/summary.json" ordered-attention-summary.json

@@ -71,6 +71,14 @@ PRECISION_LEAVES = frozenset({
     "src/nimml/nn/typed_transformer.nim",
     "src/nimml/backend/precision/ordered_contract.nim",
     "src/nimml/backend/precision/ordered_contract.c",
+    "src/nimml/backend/precision/ordered_attention.nim",
+    "src/nimml/backend/precision/ordered_attention.c",
+    "tests/fixtures/typed_attention_wide.json",
+    "tools/typed_attention_wide_oracle.py",
+    "tools/run_typed_attention.sh",
+    "tools/bench_ordered_attention.nim",
+    "tools/bench_ordered_attention.sh",
+    "tools/ordered_attention_bench_report.py",
     "src/nimml/backend/precision/strict_optimizer.nim",
     "src/nimml/backend/precision/strict_optimizer.c",
     "tools/bench_precision_matmul.nim",
@@ -143,7 +151,7 @@ def precision_leaves_isolated():
                        r"resolvePrecision|precisionCapability|matmulPrecision|"
                        r"sumPrecision|dotPrecision|sumPrecisionAs|dotPrecisionAs|momentsPrecisionAs|logSumExpPrecisionAs|"
                        r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs|matmulAs|matvecAs|matmulIntoAs|matvecIntoAs|"
-                       r"typedtransformer|typedtransformerconfig|typedtransformerblockspec|typedtransformergradresult|typedlanguagemodel|typedlanguagebatch|typedlanguagetrainresult|typedlanguagesampling|typedgenerationsession|typedgenerationstats|newtypedtransformer|newtypedlanguagemodel|newtypedgenerationsession|accumulatetransformergradient|accumulatelanguageloss|traintypedlanguagestep|appendtypedtokens|generatetypednext|typedlanguagecheckpoint|restoretypedlanguagecheckpoint|typedaffine|typednorm|typedffnactivation|sessionlogits|sessiontokens|sessionstats|readparameterrows|parametergeneration|typedattention|typedattentionconfig|typedattentionforward|typedattentionbackward|typedattentioncached|typedattentioncache|typedattentiongradients|typedkvcache|typedkvstats|newtypedkvcache|appendkv|truncatekv|kvstats|typednormalization|typedlogits|typedlayernorm|typedlayernormforward|typedbatchnorm|typedbatchnormforward|newtypedbatchnorm1d|typednormbackward|typedsoftmax|softmaxlogitsraw|typedcrossentropy|crossentropylogitsraw|typednormcache|typednormforward|typednormgradients|typedlogitsloss|typedbatchnorm1d|typednumericalerror|typeddensenorm|accumulatecrossentropy|traincrossentropystep|typedclassificationbatchresult|typedclassificationtrainresult|autograd64|typedmlp|newtypedmlp|typeddense|accumulatemse|trainmsestep|withtypedreads|readparametermatmul|commitreadgradients|typedoptimizer|typedparameter|parameterprecision|typedsgdconfig|typedadamwconfig|trackedvalue|accumulatetracked|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|strictoptimizer|strictOptDispatch|strictTileDispatch|lastTypedStepStats|typedStepStats|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
+                       r"typedtransformer|typedtransformerconfig|typedtransformerblockspec|typedtransformergradresult|typedlanguagemodel|typedlanguagebatch|typedlanguagetrainresult|typedlanguagesampling|typedgenerationsession|typedgenerationstats|newtypedtransformer|newtypedlanguagemodel|newtypedgenerationsession|accumulatetransformergradient|accumulatelanguageloss|traintypedlanguagestep|appendtypedtokens|generatetypednext|typedlanguagecheckpoint|restoretypedlanguagecheckpoint|typedaffine|typednorm|typedffnactivation|sessionlogits|sessiontokens|sessionstats|readparameterrows|parametergeneration|typedattention|typedattentionconfig|typedattentionkernel|typedattentionstats|lasttypedattentionstats|orderedattention|orderedattentiondispatch|takauto|takscalar|takscoreonly|takvaluesonly|typedattentionforward|typedattentionbackward|typedattentioncached|typedattentioncache|typedattentiongradients|typedkvcache|typedkvstats|newtypedkvcache|appendkv|truncatekv|kvstats|typednormalization|typedlogits|typedlayernorm|typedlayernormforward|typedbatchnorm|typedbatchnormforward|newtypedbatchnorm1d|typednormbackward|typedsoftmax|softmaxlogitsraw|typedcrossentropy|crossentropylogitsraw|typednormcache|typednormforward|typednormgradients|typedlogitsloss|typedbatchnorm1d|typednumericalerror|typeddensenorm|accumulatecrossentropy|traincrossentropystep|typedclassificationbatchresult|typedclassificationtrainresult|autograd64|typedmlp|newtypedmlp|typeddense|accumulatemse|trainmsestep|withtypedreads|readparametermatmul|commitreadgradients|typedoptimizer|typedparameter|parameterprecision|typedsgdconfig|typedadamwconfig|trackedvalue|accumulatetracked|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|strictoptimizer|strictOptDispatch|strictTileDispatch|lastTypedStepStats|typedStepStats|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
     sources = list((ROOT / "src/nimml").rglob("*.nim"))
     if not sources:
         return False
@@ -163,11 +171,14 @@ def precision_leaves_isolated():
 def scope(paths: list[str], catalogue: dict[str, list[dict]], full: bool = False):
     known = {c["path"] for group in catalogue.values() for c in group}
     changed, selected_domains = set(), set()
+    isolated = None
     for path in paths:
         if path in known:
             changed.add(Path(path).stem)
         elif path in PRECISION_LEAVES:
-            if precision_leaves_isolated():
+            if isolated is None:
+                isolated = precision_leaves_isolated()
+            if isolated:
                 changed.update(PRECISION_CASES)
             else:
                 full = True
