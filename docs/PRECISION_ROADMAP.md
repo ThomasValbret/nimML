@@ -410,3 +410,20 @@ Ne pas relancer 1533 : ses preuves restent valides pour son SHA.
   during tracing, no FP64 optimizer yet.
 - Next lot 50: typed Parameters and optimizer state/masters, ownership,
   atomic loss-scaling/overflow and persistence.
+
+### Lot 50 — typed ownership and optimizer
+
+- [1539: 8/8 at exact lot-49 SHA](https://github.com/ThomasValbret/Omnitest/blob/526b0104af667ab2d158ef3ddc15f40fd6e756a8/runs/run-20261225T061743-8bdbb57a2b5bec77/report.md),
+  110.155 s cumulative attempts, no retries. Identical proof on release,
+  bounds, sanitizer and scalar: 4292 values, max absolute error
+  3.552713678800501e-15. CI and PyTorch FP64 comparison green.
+- [Typed optimizer](TYPED_OPTIMIZER.md): independent storage, master,
+  gradient, state and compute types; SGD/AdamW, unique owners, explicit
+  microbatch/loss-scale divisor, global nonfinite/overflow preflight,
+  constant-scratch commit, bit-exact standalone snapshot/restore.
+  Legacy FP32 path unchanged. Typed fit/model integration, automatic scaler
+  coordination, and portable binary streaming checkpoint still outstanding.
+- Next: propagate these typed owners into training/layers and per-operation
+  precision policies, with explicit incompatibility/fallback diagnostics
+  and memory-constrained mixed training. Qualify native ISA optimizer paths
+  after measuring the scalar contract.

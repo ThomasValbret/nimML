@@ -1,0 +1,187 @@
+import std/[json, math]
+import nimml/core/[tensor, dtype, autograd, alloc]
+import nimml/ops/autograd64
+import nimml/optim/typed_optimizer
+import nimml/runtime/execution_context
+
+template reject(body: untyped) =
+  block:
+    var rejected = false
+    try: body
+    except ValueError: rejected = true
+    doAssert rejected
+
+var comparisons = 0
+var peak = 0.0
+proc close(x,y: float64; tol = 2e-15) =
+  doAssert classify(x) notin {fcNan,fcInf,fcNegInf}
+  inc comparisons
+  peak = max(peak,abs(x-y))
+  doAssert abs(x-y) <= tol*max(1.0,abs(y)), $x & " != " & $y
+
+let oracle = parseFile("tests/fixtures/typed_optimizer.json")
+let p64 = parameterPrecision(dtFloat64,dtFloat64,dtFloat64,dtFloat64,dtFloat64)
+let p32 = parameterPrecision()
+for kind in ["sgd","adamw"]:
+  let config = if kind == "sgd": typedSgdConfig(0.03125,0.5,0.0625)
+               else: typedAdamWConfig(0.03125,0.75,0.875,0.0009765625,0.0625)
+  let p = newTypedParameter("layer.W",fullOf[float64]([1],1.234567890123456),p64)
+  let o = newTypedOptimizer(config,[p,p])
+  doAssert o.parameters.len == 1
+  for i in 0..<oracle[kind].len:
+    let row = oracle[kind][i]
+    p.accumulateGrad(fullOf[float64]([1],row["grad"].getFloat*8))
+    p.accumulateGrad(fullOf[float64]([1],row["grad"].getFloat*8))
+    resetBufferAllocCount()
+    doAssert o.step(lossScale=8,divisor=2).status == typedApplied
+    doAssert bufferAllocCount() == 0
+    close(p.masterAs(float64)[0],row["weight"].getFloat)
+    close(o.momentAs(p,false,float64)[0],row["m"].getFloat)
+    if kind == "adamw": close(o.momentAs(p,true,float64)[0],row["v"].getFloat)
+    doAssert o.stepCount(p) == uint64(i+1) and not p.hasGradient
+    let snapshot = o.typedSnapshot()
+    doAssert restoreTypedOptimizer(parseJson($snapshot)).typedSnapshot() == snapshot
+  doAssert o.step().status == typedNoGradient
+  let before = o.typedSnapshot()
+  p.accumulateGrad(fullOf[float32]([1],0.125'f32))
+  let r = restoreTypedOptimizer(parseJson($o.typedSnapshot()))
+  doAssert r.step().status == typedApplied and o.step().status == typedApplied
+  doAssert r.typedSnapshot() == o.typedSnapshot()
+  doAssert before != o.typedSnapshot()
+
+# Every storage/master/gradient/state/compute assignment. Dyadic update
+# and momentum exercise independently typed storage with exact expectations.
+var combinations=0
+for storage in [dtFloat16,dtBFloat16,dtFloat32,dtFloat64]:
+  for master in [dtFloat32,dtFloat64]:
+    for gradient in [dtFloat32,dtFloat64]:
+      for state in [dtFloat32,dtFloat64]:
+        for compute in [dtFloat32,dtFloat64]:
+          let spec = parameterPrecision(storage,master,gradient,state,compute)
+          let p = if master == dtFloat32: newTypedParameter("p",fullOf[float32]([1],4'f32),spec)
+                  else: newTypedParameter("p",fullOf[float64]([1],4.0),spec)
+          let o = newTypedOptimizer(typedSgdConfig(0.5,0.5),[p])
+          p.accumulateGrad(fullOf[float64]([1],2.0))
+          doAssert o.step().status == typedApplied
+          p.accumulateGrad(fullOf[float32]([1],2'f32))
+          doAssert o.step().status == typedApplied
+          close(if master==dtFloat32: float64(p.masterAs(float32)[0]) else: p.masterAs(float64)[0],1.5)
+          case storage
+          of dtFloat16: close(toFloat64(p.valueAs(Float16)[0]),1.5)
+          of dtBFloat16: close(toFloat64(p.valueAs(BFloat16)[0]),1.5)
+          of dtFloat32: close(float64(p.valueAs(float32)[0]),1.5)
+          of dtFloat64: close(p.valueAs(float64)[0],1.5)
+          else: doAssert false
+          close(if state==dtFloat32: float64(o.momentAs(p,false,float32)[0]) else:o.momentAs(p,false,float64)[0],3.0)
+          doAssert restoreTypedOptimizer(parseJson($o.typedSnapshot())).typedSnapshot()==o.typedSnapshot()
+          let adam = newTypedOptimizer(typedAdamWConfig(0.5,0.0,0.0,1.0,0.0),[p])
+          p.accumulateGrad(fullOf[float64]([1],1.0))
+          doAssert adam.step().status == typedApplied
+          close(if master==dtFloat32: float64(p.masterAs(float32)[0]) else: p.masterAs(float64)[0],1.25)
+          close(if state==dtFloat32: float64(adam.momentAs(p,true,float32)[0]) else:adam.momentAs(p,true,float64)[0],1.0)
+          doAssert restoreTypedOptimizer(parseJson($adam.typedSnapshot())).typedSnapshot()==adam.typedSnapshot()
+          inc combinations
+
+block mixedAdam:
+  # FP64 arithmetic with explicitly rounded binary32 moments, half values.
+  let p = newTypedParameter("mixed",fullOf[float64]([1],1.234567890123456),
+    parameterPrecision(dtFloat16,dtFloat64,dtFloat64,dtFloat32,dtFloat64))
+  let o = newTypedOptimizer(typedAdamWConfig(0.03125,0.75,0.875,0.0009765625,0.0625),[p])
+  for row in oracle["adamw"]:
+    p.accumulateGrad(fullOf[float64]([1],row["grad"].getFloat))
+    doAssert o.step().status == typedApplied
+    close(p.masterAs(float64)[0],row["weight"].getFloat,2e-8)
+    close(float64(o.momentAs(p,false,float32)[0]),row["m"].getFloat,1e-8)
+    close(float64(o.momentAs(p,true,float32)[0]),row["v"].getFloat,1e-8)
+
+block precisionRetention:
+  let initial = 1.0+pow(2.0,-40.0)
+  let p = newTypedParameter("wide",fullOf[float64]([1],initial),p64)
+  let o = newTypedOptimizer(typedSgdConfig(0.5),[p])
+  p.accumulateGrad(fullOf[float64]([1],pow(2.0,-40.0)))
+  doAssert o.step().status == typedApplied
+  doAssert p.masterAs(float64)[0] == 1.0+pow(2.0,-41.0)
+  reject: discard p.masterAs(float32)
+
+block atomic:
+  let a = newTypedParameter("a",onesOf[float32]([1]),p32)
+  let half = parameterPrecision(dtFloat16,dtFloat64,dtFloat64,dtFloat32,dtFloat64)
+  let b = newTypedParameter("b",fullOf[float64]([1],65504.0),half)
+  let f = newTypedParameter("frozen",onesOf[float64]([1]),p64,false)
+  let o = newTypedOptimizer(typedSgdConfig(1.0,0.5),[a,a,b,f])
+  reject: f.accumulateGrad(onesOf[float64]([1]))
+  reject: discard newTypedOptimizer(typedSgdConfig(),[a,newTypedParameter("a",onesOf[float32]([1]),p32)])
+  a.accumulateGrad(onesOf[float32]([1]))
+  b.accumulateGrad(fullOf[float64]([1],-1000.0)) # late compact overflow
+  let snapshot = o.typedSnapshot()
+  doAssert o.step().status == typedSkippedNonFinite
+  doAssert o.typedSnapshot() == snapshot
+  b.zeroGrad()
+  b.accumulateGrad(fullOf[float64]([1],NaN))
+  let nanSnapshot = o.typedSnapshot()
+  doAssert o.step().failedKey == "b" and o.typedSnapshot() == nanSnapshot
+  doAssert restoreTypedOptimizer(parseJson($nanSnapshot)).typedSnapshot() == nanSnapshot
+  b.zeroGrad()
+  b.accumulateGrad(fullOf[float64]([1],1e100)) # moment FP32 overflow
+  let momentSnapshot = o.typedSnapshot()
+  doAssert o.step().status == typedSkippedNonFinite and o.typedSnapshot() == momentSnapshot
+  b.zeroGrad()
+  doAssert o.step().updated == 1
+  doAssert o.stepCount(a)==1 and o.stepCount(b)==0 and o.stepCount(f)==0
+  doAssert f.masterAs(float64)[0]==1
+  let malformed = o.typedSnapshot()
+  malformed["owners"][0]["weights"] = %*["not hex!"]
+  reject: discard restoreTypedOptimizer(malformed)
+
+block traced:
+  let p = newTypedParameter("tracked",fullOf[float64]([1],2.0),
+    parameterPrecision(dtBFloat16,dtFloat64,dtFloat64,dtFloat64,dtFloat64))
+  let o = newTypedOptimizer(typedSgdConfig(0.25),[p])
+  let a = p.trackedValue(float64)
+  let stale = p.trackedValue(float64)
+  backward(sumT(a.tensor*a.tensor))
+  backward(sumT(stale.tensor*stale.tensor))
+  p.accumulateTracked(a)
+  reject: p.accumulateTracked(a)
+  doAssert o.step().status == typedApplied
+  doAssert p.masterAs(float64)[0] == 1
+  reject: p.accumulateTracked(stale)
+
+block viewAndZeroAfter:
+  let initial = fullOf[float64]([2,2],2.0)
+  initial[0,1] = 4
+  let p = newTypedParameter("view",initial.transpose,p64)
+  doAssert p.masterAs(float64)[1,0] == 4
+  let g = fullOf[float64]([2,2],1.0)
+  g[0,1] = 2
+  p.accumulateGrad(g.transpose)
+  let o = newTypedOptimizer(typedSgdConfig(0.5),[p])
+  doAssert o.step(zeroAfter=false).status==typedApplied and p.hasGradient
+  doAssert p.masterAs(float64)[1,0] == 3
+  p.zeroGrad()
+  doAssert o.step().status == typedNoGradient
+  var snapshot = p.masterAs(float64)
+  snapshot[1,0] = 999
+  doAssert p.masterAs(float64)[1,0] == 3
+
+block memory:
+  let ctx = newExecutionContext(memoryLimit=4*1024*1024)
+  proc run() =
+    withContext(ctx):
+      let init = onesOf[float32]([1024])
+      resetBufferAllocCount()
+      let p = newTypedParameter("same",init,p32)
+      doAssert bufferAllocCount()==2 # same dtype shares storage and master
+      let f = newTypedParameter("frozen",init,p32,false)
+      let o = newTypedOptimizer(typedAdamWConfig(),[p,f])
+      p.accumulateGrad(init)
+      resetBufferAllocCount()
+      doAssert o.step().status==typedApplied and bufferAllocCount()==0
+  try:
+    run()
+    doAssert memoryUsed(ctx)==0
+  finally: shutdown(ctx)
+
+echo "PASS typed optimizer: ", combinations, " precision combinations; ", comparisons,
+  " oracle/dyadic comparisons; max_abs=",peak,
+  "; atomic overflow, ties, freezing, autograd, exact resume, zero step allocations"
