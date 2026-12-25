@@ -12,6 +12,8 @@ on:
       - 'tests/fixtures/typed_mlp.json'
       - 'tests/fixtures/autograd64.json'
       - 'src/nimml/ops/autograd64.nim'
+      - 'src/nimml/ops/typed_reduce.nim'
+      - 'src/nimml/backend/precision/**'
       - 'tools/neural_precision.py'
       - 'tools/test_neural_precision.py'
       - 'tools/run_neural_reference.sh'

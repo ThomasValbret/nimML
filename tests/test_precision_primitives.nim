@@ -584,3 +584,98 @@ for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]
   compareCompact[float32,Float16](backend)
   compareCompact[float32,BFloat16](backend)
   compareCompact[float32,float32](backend)
+
+# Large complete-K tiles exercise parallel output ownership, including
+# non-contiguous layouts, add mode and nonfinite replay in more than one task.
+proc strictTileQualification[F: SomeFloat](backend: BackendKind; _:typedesc[F]) =
+  const m=65
+  const k=257
+  const n=67
+  let a=emptyOf[F]([m,k])
+  let b=emptyOf[F]([k,n])
+  let at=emptyOf[F]([k,m])
+  let bt=emptyOf[F]([n,k])
+  for i in 0..<m:
+    for p in 0..<k:
+      let x=F(float64((i*41+p*7) mod 73-36)/7.0 * pow(2.0,float64(p mod 15-7)))
+      a.basePtr[i*k+p]=x
+      at.basePtr[p*m+i]=x
+  for p in 0..<k:
+    for j in 0..<n:
+      let x=if j==5 and p==3: F(Inf)
+            elif j==n-2 and p==7: F(NaN)
+            else: F(float64((p*29+j*17) mod 97-48)/9.0 * pow(2.0,float64(p mod 19-9)))
+      b.basePtr[p*n+j]=x
+      bt.basePtr[j*k+p]=x
+  let reversed=unsafeTensorOf(b.unsafeStorage,[k,n],[n,-1],n-1)
+  let scalar=newExecutionContext(threads=1,backend=backendScalar,deterministic=true)
+  let single=newExecutionContext(threads=1,backend=backend,deterministic=true)
+  let parallel=newExecutionContext(threads=4,backend=backend,deterministic=true)
+  var totalTasks=0
+  try:
+    for pair in [(a,b),(at.transpose,bt.transpose),(a,reversed)]:
+      for add in [false,true]:
+        let reference=emptyOf[F]([m,n])
+        let actual=emptyOf[F]([m,n])
+        for i in 0..<reference.numel:
+          reference.basePtr[i]=if i mod 11==0:F(-0.0) else:F(float64(i mod 23-11)/13)
+        withContext(scalar):
+          matmulIntoAs(reference,pair[0],pair[1],F,F,add)
+        for ctx in [single,parallel]:
+          for i in 0..<actual.numel:
+            actual.basePtr[i]=if i mod 11==0:F(-0.0) else:F(float64(i mod 23-11)/13)
+          withContext(ctx):
+            resetTensorAllocationCount()
+            matmulIntoAs(actual,pair[0],pair[1],F,F,add)
+            doAssert tensorAllocationCount()==0
+            let stats=lastTypedContractionStats()
+            doAssert stats.nativeCells+stats.scalarCells==m*n
+            when not defined(nimmlForceScalar) and (defined(gcc) or defined(clang)):
+              if ctx.isa!=isaScalar:
+                doAssert stats.nativeCells>0 and stats.replayedCells>0
+                doAssert stats.tileTasks==(if ctx.threads==1:1 else:4)
+              else: doAssert stats.nativeCells==0
+            else: doAssert stats.nativeCells==0
+            totalTasks+=stats.tileTasks
+          for i in 0..<actual.numel:
+            when F is float64: identical(reference.basePtr[i],actual.basePtr[i])
+            else: identical32(reference.basePtr[i],actual.basePtr[i])
+    echo "PASS strict complete-K tiles ",dtypeName(dtypeOf(F))," ",parallel.isa," tasks=", totalTasks
+  finally:
+    shutdown(scalar); shutdown(single); shutdown(parallel)
+
+for backend in [backendAuto,backendAvx2,backendAvx512,backendNeon]:
+  strictTileQualification(backend,float32)
+  strictTileQualification(backend,float64)
+
+# Explicit inner-axis partitioning (one broadcast row), plus partial
+# register tiles of two/three rows. All output cells remain independent.
+proc strictInnerAndPartial[F:SomeFloat](_:typedesc[F]) =
+  let scalar=newExecutionContext(threads=1,backend=backendScalar,deterministic=true)
+  let native=newExecutionContext(threads=4,backend=backendAuto,deterministic=true)
+  try:
+    for (m,k,n) in [(6,257,19),(7,257,19),(1,513,2049)]:
+      let a=emptyOf[F]([m,k])
+      let row=emptyOf[F]([1,n])
+      for i in 0..<a.numel: a.basePtr[i]=F(float64(i mod 19-9)/7.0)
+      for j in 0..<n: row.basePtr[j]=F(float64(j mod 23-11)/13.0)
+      let b=row.broadcastTo([k,n])
+      let x=emptyOf[F]([m,n])
+      let y=emptyOf[F]([m,n])
+      withContext(scalar): matmulIntoAs(x,a,b,F,F)
+      withContext(native):
+        matmulIntoAs(y,a,b,F,F)
+        let stat=lastTypedContractionStats()
+        when not defined(nimmlForceScalar) and (defined(gcc) or defined(clang)):
+          if native.isa!=isaScalar:
+            doAssert stat.tileTasks==(if m==1:4 else:1)
+            doAssert stat.nativeCells>0
+        doAssert stat.nativeCells+stat.scalarCells==m*n
+      for i in 0..<x.numel:
+        when F is float64: identical(x.basePtr[i],y.basePtr[i])
+        else: identical32(x.basePtr[i],y.basePtr[i])
+  finally:
+    shutdown(scalar); shutdown(native)
+strictInnerAndPartial(float32)
+strictInnerAndPartial(float64)
+echo "PASS strict tile inner-axis partition and partial register tiles"

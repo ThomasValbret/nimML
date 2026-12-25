@@ -1,9 +1,10 @@
-## Ordered precision-aware forward reductions/contractions. No full-size copies
-## or pool submissions: contiguous pointer loop; O(rank) strided cursor.
+## Ordered precision-aware forward reductions/contractions. No full-size copies;
+## contiguous pointer loop, O(rank) strided cursor, disjoint complete-K tiles.
 ## CPU contraction microkernels preserve the scalar ordered contract.
 import std/math
 import ../core/[dtype, tensor]
 import ../backend/cpu_features
+import ../parallel/pool
 import ../backend/precision/[ordered_contract, compact_contract]
 
 type
@@ -16,6 +17,7 @@ type
     isa*: CpuIsa
     nativeCells*, scalarCells*, replayedCells*: int
     nativeF16Conversion*: bool
+    tileTasks*: int ## logical independent tile ranges; 1 = serial
   Compensated[F] = object
     total, correction: F
 
@@ -230,6 +232,93 @@ proc contractCell[A,B,C,F](ap: ptr UncheckedArray[A]; bp: ptr UncheckedArray[B];
       scaled.addTerm(termAt(p)/scale)
     result = scaled.value * scale
 
+const maxStrictTasks = 32
+const strictTileWork = 16384.0 # avoid dispatch/closure overhead for tiny contractions
+const strictParallelWork = 1048576.0 # complete-cell work, never split K
+const strictWorkPerTask = 262144.0
+
+proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
+    ao,bo,m,k,n,ar,ac,br,bc: int; add: bool;
+    dispatch: StrictTileDispatch): TypedContractionStats =
+  ## Raw validated pointers only in the worker closure, no owner mutation
+  ## or tensor allocation. One worker owns a complete output cell and all
+  ## its K terms; exceptional cells replay against the unchanged initial C.
+  let lanes = dispatch.lanes
+  let alongN = n >= lanes and (bc == 1 or ar != 1 or m < lanes)
+  let outer = if alongN: m else: n
+  let inner = if alongN: n else: m
+  let outerBlocks = (outer-1) div 4+1
+  let innerBlocks = (inner-1) div lanes+1
+  let work = float64(m)*float64(n)*float64(k)
+  let cap = if work >= strictParallelWork:
+              min(parallelCapacity(),int(min(float64(maxStrictTasks),work/strictWorkPerTask)))
+            else: 1
+  let outerTasks = min(outerBlocks,cap)
+  let innerTasks = min(innerBlocks,max(1,cap div outerTasks))
+  let tasks = outerTasks*innerTasks
+  let addFlag = cint(ord(add))
+  let kernel = dispatch.kernel
+  var counts: array[maxStrictTasks,TypedContractionStats]
+  let results = cast[ptr UncheckedArray[TypedContractionStats]](addr counts[0])
+  proc boundary(i,n,t: int): int {.inline.} =
+    i*(n div t)+min(i,n mod t)
+  proc run(lo,hi: int) {.gcsafe.} =
+    for task in lo..<hi:
+      let ot = task div innerTasks
+      let it = task mod innerTasks
+      let o0 = boundary(ot,outerBlocks,outerTasks)
+      let oEnd = boundary(ot+1,outerBlocks,outerTasks)
+      let i0 = boundary(it,innerBlocks,innerTasks)
+      let iEnd = boundary(it+1,innerBlocks,innerTasks)
+      var stat: TypedContractionStats
+      template scalar(i,j: int) =
+        block:
+          let ci = i*n+j
+          cp[ci] = contractCell[F,F,F,F](ap,bp,ao+i*ar,bo+j*bc,ac,br,k,
+            (if add: cp[ci] else:F(0)),F)
+          inc stat.scalarCells
+      for ob in o0..<oEnd:
+        let o = ob*4
+        let rows = min(4,outer-o)
+        for ib in i0..<iEnd:
+          let j = ib*lanes
+          let count = min(lanes,inner-j)
+          if count < lanes:
+            for r in 0..<rows:
+              for l in 0..<count:
+                if alongN: scalar(o+r,j+l)
+                else: scalar(j+l,o+r)
+          else:
+            let mask = if alongN:
+              kernel(offsetPtr(cp,o*n+j),offsetPtr(ap,ao+o*ar),
+                offsetPtr(bp,bo+j*bc),k.int64,ar.int64,ac.int64,
+                br.int64,bc.int64,n.int64,1'i64,rows.cint,addFlag)
+              else:
+                kernel(offsetPtr(cp,j*n+o),offsetPtr(bp,bo+o*bc),
+                  offsetPtr(ap,ao+j*ar),k.int64,bc.int64,br.int64,
+                  ac.int64,ar.int64,1'i64,n.int64,rows.cint,addFlag)
+            let cells = rows*lanes
+            let full = if cells==64: high(uint64) else: (1'u64 shl cells)-1
+            if mask == full:
+              stat.nativeCells += cells
+            else:
+              for r in 0..<rows:
+                for l in 0..<lanes:
+                  if (mask and (1'u64 shl (r*lanes+l))) != 0:
+                    inc stat.nativeCells
+                  else:
+                    inc stat.replayedCells
+                    if alongN: scalar(o+r,j+l)
+                    else: scalar(j+l,o+r)
+      results[task] = stat
+  if tasks == 1: run(0,1)
+  else: parallelForChunks(tasks,run)
+  result = TypedContractionStats(isa:dispatch.isa,tileTasks:tasks)
+  for t in 0..<tasks:
+    result.nativeCells += counts[t].nativeCells
+    result.scalarCells += counts[t].scalarCells
+    result.replayedCells += counts[t].replayedCells
+
 proc contractionShape[A,B](a: TensorOf[A]; b: TensorOf[B]; vector: static bool): seq[int] =
   checkTensor(a)
   checkTensor(b)
@@ -280,6 +369,16 @@ proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
       let initial = if add: F(cp[ci]) else: F(0)
       cp[ci] = R(contractCell[A,B,C,F](ap,bp,a.offset+i*ar,b.offset+j*bc,ac,br,k,initial,C))
 
+  # Homogeneous FP32/64 gets a register-tiled strict path. Keep compact and
+  # widened products on their already-qualified kernels. Scalar and small
+  # shapes retain the reference path and never create a pool submission.
+  when A is F and B is F and C is F and R is F:
+    if k >= 8 and float64(m)*float64(n)*float64(k)>=strictTileWork:
+      let dispatch = strictTileDispatch(F is float64)
+      if dispatch.kernel != nil and (m >= dispatch.lanes or n >= dispatch.lanes):
+        lastContraction = strictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,
+                                     ar,ac,br,bc,add,dispatch)
+        return
   # Compact (or F32) storage, FP32 products and compensated accumulation.
   when C is float32 and F is float32 and R is float32 and
       (A is Float16 or A is BFloat16 or A is float32) and
