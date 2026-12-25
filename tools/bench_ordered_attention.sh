@@ -20,5 +20,10 @@ case "${1:-forward}" in
     python3 tools/ordered_attention_bench_report.py "$out/backward.csv" "$out/backward-summary.json" --backward
     nimml_proof_copy 3 "$out/backward.csv" ordered-attention-backward-cpu.csv
     nimml_proof_copy 3 "$out/backward-summary.json" ordered-attention-backward-summary.json ;;
+  lot56)
+    "$out/bench" --lot56 | tee "$out/lot56.csv"
+    python3 tools/ordered_attention_bench_report.py "$out/lot56.csv" "$out/lot56-summary.json" --lot56
+    nimml_proof_copy 3 "$out/lot56.csv" lot56-cpu.csv
+    nimml_proof_copy 3 "$out/lot56-summary.json" lot56-cpu-summary.json ;;
   *) echo "Invalid benchmark mode" >&2; exit 2 ;;
 esac

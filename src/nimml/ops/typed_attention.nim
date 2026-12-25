@@ -6,6 +6,7 @@ import ../core/[tensor, autograd]
 import ../parallel/pool
 import ../backend/precision/ordered_attention
 import ../backend/dispatch
+import ../runtime/[execution_context,thread_state]
 import ./typed_normalization
 
 # The reference and SIMD paths implement separately rounded operations.
@@ -353,7 +354,14 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   let cvp=if comp:vc.basePtr else:nil
   let deltas=emptyOf[F]([rows])
   let dp=deltas.basePtr
-  var resolved=if s.kernel!=takScalar:orderedAttentionDispatch(F is float64)
+  # Context auto permits per-operation tuning. A manually forced TLS ISA
+  # or explicit backend remains authoritative; forward stays unchanged.
+  let override=threadIsaOverride()
+  let adaptive=if runtimeThreadState.context!=nil:
+      currentExecutionContext().backend==backendAuto and override.isa==currentExecutionContext().isa
+    else:not override.enabled
+  let span=if s.window>0:min(s.window,s.keys) else:s.keys
+  var resolved=if s.kernel!=takScalar:orderedAttentionBackwardDispatch(F,s.dk,s.dv,span,comp,adaptive and s.kernel==takAuto)
                else:OrderedAttentionDispatch(isa:isaScalar)
   if s.kernel==takScoreOnly:resolved.gradients=nil
   if s.kernel==takValuesOnly:resolved.scores=nil

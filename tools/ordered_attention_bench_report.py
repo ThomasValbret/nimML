@@ -7,6 +7,7 @@ import json
 import math
 import statistics
 import sys
+import time
 from pathlib import Path
 from collections import defaultdict
 
@@ -109,6 +110,88 @@ def summarize_backward(path):
                   "min/max",round(min(ratios),3),round(max(ratios),3),"wins",sum(x>1 for x in ratios),"/",len(ratios))
     return {"schema":1,"scope":"causal full-sequence backward, forward/cache construction excluded, four alternating policies; scalar native is the new tiled reference, not a separately timed old release","groups":result}
 
+def optional_torch_backward(rows):
+    # No installation/network access from a benchmark. Same host, inputs,
+    # dtype, thread count and cached forward, but the implementations may
+    # retain different intermediates. This is backward only, not a complete
+    # training-step or peak-memory comparison.
+    try:
+        import torch
+        import torch.nn.functional as F
+    except ImportError as exc:
+        return {"status":"unavailable","reason":str(exc)}
+    if not hasattr(torch.nn,"attention") or not hasattr(torch.nn.attention,"sdpa_kernel"):
+        return {"status":"unavailable","reason":"PyTorch SDPA math backend selector unavailable","torch":torch.__version__}
+    results=[]
+    for r in rows:
+        if r["phase"]!="attention" or r["backend"]!="backendAuto":continue
+        dtype=r["dtype"];threads=int(r["threads"]);n=int(r["rows"]);d=int(r["inner"]);g=int(r["kv_heads"]);h=4
+        dt=torch.float64 if dtype=="f64" else torch.float32
+        torch.set_num_threads(threads)
+        def pattern(shape,seed):
+            return (((torch.arange(math.prod(shape),dtype=torch.int64)*17+seed*13)%97)-48).to(dt).reshape(shape)/512
+        q,k,v=[x.requires_grad_() for x in (pattern((1,h,n,d),3),pattern((1,g,n,d),1),pattern((1,g,n,d),2))]
+        dy=pattern((1,h,n,d),4)
+        # Native SDPA math/GQA retains its own saved intermediates. No
+        # manual head replication or prepare work in the timed region.
+        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+            y=F.scaled_dot_product_attention(q,k,v,is_causal=True,enable_gqa=(g!=h),dropout_p=0.0)
+            def run():
+                return torch.autograd.grad(y,(q,k,v),dy,retain_graph=True)
+            out=run()
+            assert all(torch.isfinite(x).all() for x in out)
+            samples=[]
+            for _ in range(5):
+                start=time.perf_counter_ns()
+                run()
+                samples.append((time.perf_counter_ns()-start)/1e6)
+        tm=statistics.median(samples)
+        results.append(dict(dtype=dtype,threads=threads,context=n,head_width=d,kv_heads=g,
+            nim_isa=r["isa"],nim_median_ms=r["median_ms"],torch_ms=samples,torch_median_ms=tm,
+            torch_over_nim=tm/r["median_ms"]))
+    return {"status":"measured","torch":torch.__version__,"backend":"SDPA math CPU",
+            "scope":"backward-only, saved forward; different cache strategies, no total training/memory comparison","groups":results}
+
+def summarize_lot56(path):
+    keys=("phase","dtype","threads","rows","inner","cols","kv_heads","backend","policy")
+    groups=defaultdict(dict)
+    with Path(path).open(newline="") as f:
+        for r in csv.DictReader(f):
+            key=tuple(r[k] for k in keys)
+            rep=int(r["rep"]); ms=float(r["ms"])
+            assert 0<=rep<5 and math.isfinite(ms) and ms>0 and rep not in groups[key]
+            if r["phase"]=="contraction":
+                assert int(r["native_cells"])+int(r["scalar_cells"])==int(r["rows"])*int(r["cols"])
+                assert float(r["scratch_payload_bytes"])==0
+            else:
+                n=int(r["rows"])
+                assert int(r["native_cells"])+int(r["scalar_cells"])==4*n*(n+1)//2
+            groups[key][rep]=r
+    backends={k[-2] for k in groups}
+    expected=set()
+    for dtype in ("f32","f64"):
+        for t in (1,2,4,8):
+            for be in backends:
+                expected.update(("attention",dtype,str(t),"128",str(d),str(d),str(g),be,"compensated")
+                    for d in (64,128) for g in (1,2,4))
+                expected.update(("contraction",dtype,str(t),str(m),str(k),str(n),"0",be,p)
+                    for m,k,n in ((33,65,129),(128,128,128),(128,256,256)) for p in ("rounded","accurate"))
+    assert "backendAuto" in backends and set(groups)==expected
+    result=[]
+    for key,reps in sorted(groups.items()):
+        assert set(reps)==set(range(5))
+        samples=[float(reps[i]["ms"]) for i in range(5)]
+        r=reps[0]
+        assert all(x["isa"]==r["isa"] and x["scratch_payload_bytes"]==r["scratch_payload_bytes"] for x in reps.values())
+        result.append(dict(zip(keys,key))|dict(isa=r["isa"],samples_ms=samples,
+            median_ms=statistics.median(samples),native_cells=int(r["native_cells"]),
+            scalar_cells=int(r["scalar_cells"]),chunks=int(r["chunks"]),
+            scratch_payload_bytes=float(r["scratch_payload_bytes"])))
+    print("Lot 56 interleaved ISA/product-policy benchmark:",len(result),"groups,",5*len(result),"samples")
+    return {"schema":1,"scope":"warm cached backward and complete-cell contractions; alternating backends/policies, no speed gate",
+            "groups":result,"torch_backward":optional_torch_backward(result)}
+
 if __name__=="__main__":
-    report=summarize_backward if len(sys.argv)>3 and sys.argv[3]=="--backward" else summarize
+    report=(summarize_backward if sys.argv[3:]==["--backward"] else
+            summarize_lot56 if sys.argv[3:]==["--lot56"] else summarize)
     Path(sys.argv[2]).write_text(json.dumps(report(sys.argv[1]),indent=2)+"\n")

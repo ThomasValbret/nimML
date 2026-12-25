@@ -5,7 +5,7 @@ import nimml/optim/typed_optimizer
 import nimml/runtime/execution_context
 import nimml/backend/dispatch
 import nimml/backend/precision/ordered_attention
-import nimml/ops/typed_attention
+import nimml/ops/[typed_attention,typed_reduce]
 
 let cases=parseFile("tests/fixtures/typed_transformer.json")
 var obs=newJArray()
@@ -54,7 +54,7 @@ proc strided[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
       for z in 0..<d:backing.basePtr[(i*d+z)*(t+1)+j+1]=x.basePtr[(i*t+j)*d+z]
   unsafeTensorOf(backing.unsafeStorage,x.shape,[d*(t+1),1,t+1],1)
 
-proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated):
+proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded):
     tuple[model:TypedLanguageModel[F],stack:TypedTransformer[F]] =
   var owners=initTable[string,TypedParameter]()
   let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
@@ -73,7 +73,7 @@ proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated):
   let cfg=typedTransformerConfig(p["d"].getInt(),p["heads"].getInt(),p["hidden"].getInt(),
     kvHeads=p["kvHeads"].getInt(),causal=p["causal"].getBool(),window=p["window"].getInt(),
     epsilon=p["epsilon"].getFloat(),ropeBase=p["ropeBase"].getFloat(),
-    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation)
+    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products)
   result.model=newTypedLanguageModel(cfg,16,owner(c["embedding"]),blocks,nor(c["finalNorm"]),
     aff(c["head"]),F,tieEmbeddings=c["tied"].getBool())
   result.stack=newTypedTransformer(cfg,blocks,F)
@@ -116,8 +116,40 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
           doAssert eb<=tol*max(1.0,abs(e))
           inc gradCounts[idx];gradAbs[idx]+=ea;gradNativeAbs[idx]+=eb
           gradMax[idx]=max(gradMax[idx],ea);gradNativeMax[idx]=max(gradNativeMax[idx],eb)
+    let accurate=build(c,F,products=tgpAccurate).model
+    let preciseLoss=accurate.accumulateLanguageLoss(ids,labels)
+    doAssert preciseLoss.accepted
+    doAssert asJson(preciseLoss.logits)==asJson(pred)
+    var accurateGrads=newJObject()
+    for p in accurate.parameters:
+      if p.isTrainable:
+        let g=p.gradientAs(F)
+        check(g,r["grads"][p.stableKey],name & " accurate VJP " & p.stableKey)
+        accurateGrads[p.stableKey]=asJson(g)
+    let preciseOpt=newTypedOptimizer(typedAdamWConfig(),accurate.parameters)
+    let preciseState=accurate.typedLanguageCheckpoint(preciseOpt)
+    doAssert restoreTypedLanguageCheckpoint(preciseState,F).model.config.gradientProducts==tgpAccurate
+    var badProducts=parseJson($preciseState)
+    badProducts["config"]["gradientProducts"] = %9
+    reject: discard restoreTypedLanguageCheckpoint(badProducts,F)
+    var oldProducts=parseJson($preciseState)
+    oldProducts["config"].delete("gradientProducts")
+    doAssert restoreTypedLanguageCheckpoint(oldProducts,F).model.config.gradientProducts==tgpRounded
+    var ablations=newJObject()
+    for policy in [tgpAffineOnly,tgpNormOnly]:
+      let isolated=build(c,F,products=policy).model
+      let isolatedLoss=isolated.accumulateLanguageLoss(ids,labels)
+      doAssert isolatedLoss.accepted and asJson(isolatedLoss.logits)==asJson(pred)
+      var isolatedGrads=newJObject()
+      for p in isolated.parameters:
+        if p.isTrainable:
+          let g=p.gradientAs(F)
+          check(g,r["grads"][p.stableKey],name & " " & $policy & " " & p.stableKey)
+          isolatedGrads[p.stableKey]=asJson(g)
+      ablations[$policy]=isolatedGrads
     obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
-      "output":asJson(pred),"loss":float64(loss.sumLoss),"grads":grads,"nativeGradients":nativeGrads})
+      "output":asJson(pred),"loss":float64(loss.sumLoss),"grads":grads,"nativeGradients":nativeGrads,"accurateGradients":accurateGrads,"affineAccurateGradients":ablations["tgpAffineOnly"],
+      "normAccurateGradients":ablations["tgpNormOnly"]})
     doAssert m.accumulateLanguageLoss(ids,labels,lossScale=2.0).accepted
     doAssert m.accumulateLanguageLoss(ids,labels).accepted
     for p in m.parameters:
@@ -303,3 +335,74 @@ for i in 0..1:
     " native max=",gradNativeMax[i]," compensated max=",gradMax[i]
 for i in 0..1:echo "FP",(if i==0:32 else:64)," values: ",counts[i],", max abs error: ",maxima[i]
 if paramCount()>0:writeFile(paramStr(1),$obs & "\n")
+
+proc productWitness[F:SomeFloat](_:typedesc[F]) =
+  let m=33;let n=35;let k=17
+  let a=zerosOf[F]([m,k]);let b=zerosOf[F]([k,n])
+  let e=F(pow(2.0,(when F is float32: -13.0 else: -27.0)))
+  for i in 0..<m:
+    a.basePtr[i*k]=F(1)+e
+    a.basePtr[i*k+1]=F(-1)
+  for j in 0..<n:
+    b.basePtr[j]=F(1)-e
+    b.basePtr[n+j]=F(1)
+  let expected= -e*e
+  let old=matmulAs(a,b,F,F,F)
+  for i in 0..<old.numel:doAssert old.basePtr[i]==F(0)
+  # A second, signed dyadic input with independently representable exact
+  # products/sums; includes nonunit feature strides and odd output tails.
+  let aa=emptyOf[F]([k,m+1]);let bb=emptyOf[F]([n,k+1])
+  for i in 0..<aa.numel:aa.basePtr[i]=F((i*37+11) mod 103-51)/F(64)
+  for i in 0..<bb.numel:bb.basePtr[i]=F((i*43+3) mod 113-56)/F(128)
+  let av=unsafeTranspose(unsafeSlice(aa,1,1,m+1))
+  let bv=unsafeTranspose(unsafeSlice(bb,1,1,k+1))
+  var refDyadic:seq[F]
+  for i in 0..<m:
+    for j in 0..<n:
+      var exact=0'i64
+      for p in 0..<k:
+        exact+=int64(av.basePtr[i*av.strides[0]+p*av.strides[1]]*F(64))*
+               int64(bv.basePtr[p*bv.strides[0]+j*bv.strides[1]]*F(128))
+      refDyadic.add(F(exact)/F(8192))
+  for be in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    for threads in [1,4]:
+      let ctx=newExecutionContext(threads=threads,backend=be)
+      withContext(ctx):
+        let outp=matmulProductAccurate(a,b)
+        let st=lastTypedContractionStats()
+        doAssert st.nativeCells+st.scalarCells==m*n
+        when not defined(nimmlForceScalar):
+          if ctx.isa!=isaScalar and (defined(gcc) or defined(clang)):
+            doAssert st.nativeCells>0
+        for i in 0..<outp.numel:doAssert outp.basePtr[i]==expected
+        let xt=matmulProductAccurate(unsafeTranspose(b),unsafeTranspose(a))
+        for i in 0..<xt.numel:doAssert xt.basePtr[i]==expected
+        let actual=matmulProductAccurate(av,bv)
+        for i in 0..<actual.numel:doAssert actual.basePtr[i]==refDyadic[i]
+      ctx.shutdown()
+  echo "product residual witness ", (when F is float32: "f32" else:"f64"), " = ",expected
+
+productWitness(float32)
+productWitness(float64)
+
+proc productParallel[F:SomeFloat](_:typedesc[F]) =
+  let m=129;let k=65;let n=129
+  let a=emptyOf[F]([m,k]);let b=emptyOf[F]([k,n])
+  let step=F(pow(2.0,(when F is float32: -22.0 else: -51.0)))
+  for i in 0..<a.numel:a.basePtr[i]=F((i*17+5) mod 31-15)/F(16)+step*F(i mod 3)
+  for i in 0..<b.numel:b.basePtr[i]=F((i*23+3) mod 29-14)/F(16)-step*F(i mod 5)
+  let ctx1=newExecutionContext(threads=1,backend=backendScalar)
+  var refg:TensorOf[F]
+  withContext(ctx1):refg=matmulProductAccurate(a,b)
+  ctx1.shutdown()
+  for be in [backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    let ctx=newExecutionContext(threads=4,backend=be,memoryLimit=8*1024*1024)
+    withContext(ctx):
+      let g=matmulProductAccurate(a,b)
+      let st=lastTypedContractionStats()
+      if st.nativeCells>0:doAssert st.tileTasks>1
+      for i in 0..<g.numel:doAssert g.basePtr[i]==refg.basePtr[i]
+    ctx.shutdown()
+  echo "accurate contraction complete-cell parallel parity ", (when F is float64:"f64" else:"f32")
+productParallel(float32)
+productParallel(float64)

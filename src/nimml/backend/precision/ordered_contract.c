@@ -144,3 +144,66 @@ typedef uint32_t su4 __attribute__((vector_size(16)));
 STRICT_KERNEL(,nml_strict_neon_f32,float,sf4,su4,4)
 STRICT_KERNEL(,nml_strict_neon_f64,double,d2,u2,2)
 #endif
+
+/* Product-accurate VJP contractions. FP32 inputs widen BEFORE multiply;
+ * FP64 uses an explicit fused residual fma(a,b,-rounded_product). The
+ * latter is intentional (not contraction of the ordered summation).
+ * Each lane is one independent complete dot. Results round once to T.
+ * Failed lanes are never stored; the caller replays the scalar policy.
+ */
+#define ACC_PRODUCT_f32(V,va,vb,prod,corr) do { \
+    prod=__builtin_convertvector(va,V)*__builtin_convertvector(vb,V); \
+} while(0)
+#define ACC_PRODUCT_f64(V,va,vb,prod,corr) do { \
+    prod=va*vb; \
+} while(0)
+#define RESIDUAL_f32(V,va,vb,prod,corr,FMA) (void)0
+#define RESIDUAL_f64(V,va,vb,prod,corr,FMA) corr+=FMA(va,vb,-prod)
+#define ACC_TILE(T,V,U,F,L,R,MODE,FMA) do { \
+    V sum[R]={{0}},corr[R]={{0}}; \
+    for(int64_t p=0;p<k;p++){ \
+        F vb; const T *lp=lanes+p*ks; \
+        if(ls==1) memcpy(&vb,lp,sizeof(vb)); \
+        else for(int l=0;l<L;l++) vb[l]=lp[l*ls]; \
+        for(int r=0;r<R;r++){ \
+            F va; T x=broadcast[r*rs+p*bs]; \
+            for(int l=0;l<L;l++) va[l]=x; \
+            V prod; CAT2(ACC_PRODUCT_,MODE)(V,va,vb,prod,corr[r]); \
+            STEP(V,U,sum[r],corr[r],prod); \
+            CAT2(RESIDUAL_,MODE)(V,va,vb,prod,corr[r],FMA); \
+        } \
+    } \
+    uint64_t mask=0; \
+    for(int r=0;r<R;r++){ \
+        V value=sum[r]+corr[r]; \
+        for(int l=0;l<L;l++){ T rounded=(T)value[l]; \
+            if(isfinite(rounded)){out[r*os+l*ol]=rounded;mask|=UINT64_C(1)<<(r*L+l);} \
+        } \
+    } return mask; \
+} while(0)
+#define ACC_KERNEL(ATTR,NAME,T,V,U,F,L,MODE,FMA) \
+ATTR uint64_t NAME(T *out,const T *broadcast,const T *lanes, \
+ int64_t k,int64_t rs,int64_t bs,int64_t ks,int64_t ls,int64_t os,int64_t ol,int rows,int add){ \
+    if(add)return 0; \
+    switch(rows){ \
+    case 2: ACC_TILE(T,V,U,F,L,2,MODE,FMA); \
+    case 1: ACC_TILE(T,V,U,F,L,1,MODE,FMA); \
+    default:return 0; \
+    } \
+}
+#if defined(__x86_64__)
+#include <immintrin.h>
+#define ACC_A2 __attribute__((target("avx2,fma")))
+#define ACC_A5 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
+#define FMA4(a,b,c) ((d4)_mm256_fmadd_pd((__m256d)(a),(__m256d)(b),(__m256d)(c)))
+#define FMA8(a,b,c) ((d8)_mm512_fmadd_pd((__m512d)(a),(__m512d)(b),(__m512d)(c)))
+ACC_KERNEL(ACC_A2,nml_accurate_avx2_f32,float,d4,u4,f4,4,f32,FMA4)
+ACC_KERNEL(ACC_A2,nml_accurate_avx2_f64,double,d4,u4,d4,4,f64,FMA4)
+ACC_KERNEL(ACC_A5,nml_accurate_avx512_f32,float,d8,u8,f8,8,f32,FMA8)
+ACC_KERNEL(ACC_A5,nml_accurate_avx512_f64,double,d8,u8,d8,8,f64,FMA8)
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define FMA2(a,b,c) ((d2)vfmaq_f64((float64x2_t)(c),(float64x2_t)(a),(float64x2_t)(b)))
+ACC_KERNEL(,nml_accurate_neon_f32,float,d2,u2,f2,2,f32,FMA2)
+ACC_KERNEL(,nml_accurate_neon_f64,double,d2,u2,d2,2,f64,FMA2)
+#endif

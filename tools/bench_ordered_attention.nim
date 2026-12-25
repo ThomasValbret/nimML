@@ -4,7 +4,7 @@
 ## Timed regions exclude compilation, setup and validation.
 import std/[monotimes,times,math,os]
 import nimml/core/tensor
-import nimml/ops/typed_attention
+import nimml/ops/[typed_attention,typed_reduce]
 import nimml/runtime/execution_context
 import nimml/backend/dispatch
 import nimml/backend/precision/ordered_attention
@@ -138,7 +138,74 @@ proc backwardBench[F:SomeFloat](_:typedesc[F]) =
     for width in [64,128]:
       backwardPair(width,2,128,1,backend,"backward_isa",F)
 
-if paramCount()==1 and paramStr(1)=="--backward":
+proc pairedBackends():seq[BackendKind] =
+  result = @[backendAuto]
+  if resolveBackend(backendAvx2)==isaAvx2Fma:result.add(backendAvx2)
+  if resolveBackend(backendAvx512)==isaAvx512Fma:result.add(backendAvx512)
+  if resolveBackend(backendNeon)==isaNeon:result.add(backendNeon)
+
+proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
+  const dtype=(when F is float64:"f64" else:"f32")
+  let backends=pairedBackends()
+  for threads in [1,2,4,8]:
+    var contexts:seq[ExecutionContext]
+    for be in backends:contexts.add(newExecutionContext(threads=threads,backend=be,memoryLimit=128*1024*1024))
+    # Interleave actual backends, not only scalar/SIMD policies within one
+    # backend. The captured forward and inputs are shared by every run.
+    for width in [64,128]:
+      for groups in [1,2,4]:
+        let n=128
+        let q=patterned([1,4,n,width],3,F);let k=patterned([1,groups,n,width],1,F)
+        let v=patterned([1,groups,n,width],2,F);let dy=patterned([1,4,n,width],4,F)
+        let cache=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true)).cache
+        var refg:TypedAttentionGradients[F]
+        for i,ctx in contexts:
+          withContext(ctx):
+            let g=typedAttentionBackward(cache,dy)
+            if i==0:refg=g
+            else:
+              assertSame(g.dq,refg.dq);assertSame(g.dk,refg.dk);assertSame(g.dv,refg.dv)
+        for rep in 0..<5:
+          for j in 0..<contexts.len:
+            let i=if rep mod 2==0:j else:contexts.high-j
+            let ctx=contexts[i]
+            withContext(ctx):
+              let start=getMonoTime()
+              discard typedAttentionBackward(cache,dy)
+              let ms=elapsed(start);let st=lastTypedAttentionBackwardStats()
+              echo "attention,",dtype,",",threads,",",n,",",width,",",width,",",groups,",",
+                backends[i],",compensated,",st.isa,",",rep,",",ms,",",st.scoreVectorKeys,",",
+                st.scoreScalarKeys,",",st.workerChunks,",",st.correctionBytes+st.deltaBytes
+    for (m,k,n) in [(33,65,129),(128,128,128),(128,256,256)]:
+      let a=patterned([m,k],3,F);let b=patterned([k,n],4,F)
+      var refs:array[2,TensorOf[F]]
+      # Same inputs, warm both policies and verify actual ISA results.
+      for i,ctx in contexts:
+        withContext(ctx):
+          for p in 0..1:
+            let g=if p==0:matmulAs(a,b,F,F,F) else:matmulProductAccurate(a,b)
+            if i==0:refs[p]=g
+            else:assertSame(g,refs[p])
+      for rep in 0..<5:
+        for j in 0..<contexts.len*2:
+          let idx=if rep mod 2==0:j else:contexts.len*2-1-j
+          let i=idx div 2;let p=idx mod 2
+          withContext(contexts[i]):
+            let start=getMonoTime()
+            if p==0:discard matmulAs(a,b,F,F,F)
+            else:discard matmulProductAccurate(a,b)
+            let ms=elapsed(start);let st=lastTypedContractionStats()
+            doAssert st.nativeCells+st.scalarCells==m*n
+            echo "contraction,",dtype,",",threads,",",m,",",k,",",n,",0,",
+              backends[i],",",(if p==0:"rounded" else:"accurate"),",",st.isa,",",rep,",",ms,",",
+              st.nativeCells,",",st.scalarCells,",",st.tileTasks,",0"
+    for ctx in contexts:ctx.shutdown()
+
+if paramCount()==1 and paramStr(1)=="--lot56":
+  echo "phase,dtype,threads,rows,inner,cols,kv_heads,backend,policy,isa,rep,ms,native_cells,scalar_cells,chunks,scratch_payload_bytes"
+  lot56Bench(float32)
+  lot56Bench(float64)
+elif paramCount()==1 and paramStr(1)=="--backward":
   echo "phase,dtype,threads,context,head_width,heads,kv_heads,backend,policy,accumulation,isa,rep,ms,score_vector_keys,score_scalar_keys,score_replay_keys,dp_vector_keys,dp_scalar_keys,dp_replay_keys,update_vector_tiles,update_scalar_tiles,worker_chunks,correction_bytes,delta_bytes"
   backwardBench(float32)
   backwardBench(float64)
