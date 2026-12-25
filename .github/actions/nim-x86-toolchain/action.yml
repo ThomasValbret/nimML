@@ -1,0 +1,25 @@
+name: Prepare verified Nim 2.4.0 x86 toolchain
+description: Restore or fetch a pinned compiler release archive and validate it with a native smoke test.
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@v4
+      id: nim-archive
+      with:
+        path: build/ci-toolchain/nim.tar.xz
+        key: nimml-linux-x64-nim240-archive-v1-${{ hashFiles('tools/ci/setup_nim_x86.sh') }}
+    - name: Fetch and verify official compiler archive
+      shell: bash
+      run: bash tools/ci/setup_nim_x86.sh fetch build/ci-toolchain/nim.tar.xz
+    - name: Verify native compiler and standard library
+      shell: bash
+      run: |
+        dest="$RUNNER_TEMP/nimml-nim-2.4.0"
+        bash tools/ci/setup_nim_x86.sh install build/ci-toolchain/nim.tar.xz "$dest" smoke
+        echo "$dest/bin" >> "$GITHUB_PATH"
+    - uses: actions/cache/save@v4
+      if: steps.nim-archive.outputs.cache-hit != 'true'
+      continue-on-error: true
+      with:
+        path: build/ci-toolchain/nim.tar.xz
+        key: nimml-linux-x64-nim240-archive-v1-${{ hashFiles('tools/ci/setup_nim_x86.sh') }}

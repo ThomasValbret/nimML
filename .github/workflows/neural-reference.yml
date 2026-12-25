@@ -5,6 +5,11 @@ on:
       - 'tools/neural_reference.py'
       - 'tools/autograd64_oracle.py'
       - 'tools/typed_mlp_oracle.py'
+      - 'tools/typed_attention_oracle.py'
+      - 'tools/run_typed_attention.sh'
+      - 'tests/test_typed_attention.nim'
+      - 'tests/fixtures/typed_attention.json'
+      - 'src/nimml/ops/typed_attention.nim'
       - 'tools/typed_norm_logits_oracle.py'
       - 'tools/run_typed_norm_logits.sh'
       - 'tests/test_typed_norm_logits.nim'
@@ -33,6 +38,8 @@ on:
       - 'tools/compiler_cache.sh'
       - 'tools/omnitest_proof.sh'
       - '.github/workflows/neural-reference.yml'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -42,6 +49,7 @@ jobs:
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -58,9 +66,6 @@ jobs:
           python tools/neural_reference.py --verify-torch --torch-fp32 --observations build/precision/torch-fp32.csv
           python tools/autograd64_oracle.py --verify-torch
           python -c 'import torch, numpy; print("torch="+torch.__version__+" numpy="+numpy.__version__)' > build/precision/versions.txt
-      - uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: '2.4.0'
       - name: Record actual NimML FP32 observations on the same host
         env:
           OMNITEST_PROOF_DIR: ${{ github.workspace }}/build/precision/nim-proof
@@ -85,6 +90,11 @@ jobs:
           bash tools/run_typed_norm_logits.sh release
           python tools/typed_norm_logits_oracle.py --nim build/typed-norm-logits/release/observations.json \
             --output build/typed-norm-logits/release/torch-comparison.json
+      - name: Check typed attention forward and gradients against actual CPU PyTorch SDPA
+        run: |
+          bash tools/run_typed_attention.sh release
+          python tools/typed_attention_oracle.py --nim build/typed-attention/release/observations.json \
+            --output build/typed-attention/release/torch-comparison.json
       - name: Paired CPU timings on the same runner (no compilation in timings)
         run: |
           bash tools/run_typed_mlp.sh bench
@@ -105,6 +115,8 @@ jobs:
             build/typed-mlp/release/torch-comparison.json
             build/typed-norm-logits/release/observations.json
             build/typed-norm-logits/release/torch-comparison.json
+            build/typed-attention/release/observations.json
+            build/typed-attention/release/torch-comparison.json
             build/typed-mlp/bench/samples.csv
             build/typed-mlp/bench/torch-timing.json
           if-no-files-found: warn

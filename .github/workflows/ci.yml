@@ -24,7 +24,9 @@ jobs:
         with:
           fetch-depth: 0
       - name: Test planner and validate current catalogue
-        run: python3 tools/ci/test_plan.py
+        run: |
+          python3 tools/ci/test_plan.py
+          python3 tools/ci/test_nim_toolchain.py
       - name: Plan exact test shards
         id: plan
         env:
@@ -37,8 +39,26 @@ jobs:
             python3 tools/ci/plan.py plan --full --output "$GITHUB_OUTPUT"
           fi
 
-  units:
+  # One verified compressed compiler distribution for every x86 shard.
+  # Reuse the same archive cache as the PyTorch reference workflow.
+  x86-toolchain:
     needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x86-nim-toolchain
+          overwrite: true
+          path: build/ci-toolchain/nim.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  units:
+    needs: [plan, x86-toolchain]
     name: "${{ matrix.profile }} shard ${{ matrix.shard }}"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -53,9 +73,15 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ci-ccache
     steps:
       - uses: actions/checkout@v4
-      - uses: jiro4989/setup-nim-action@v2
+      - uses: actions/download-artifact@v4
         with:
-          nim-version: '2.4.0'
+          name: x86-nim-toolchain
+          path: build/ci-toolchain
+      - name: Install verified x86 compiler
+        run: |
+          dest="$RUNNER_TEMP/nimml-nim-2.4.0"
+          bash tools/ci/setup_nim_x86.sh install build/ci-toolchain/nim.tar.xz "$dest"
+          echo "$dest/bin" >> "$GITHUB_PATH"
       - run: nim --version
       - uses: ./.github/actions/ci-unit
         with:
@@ -144,7 +170,7 @@ jobs:
   # conservative aggregate of the entire selected matrix, not a bypass of a
   # failed or skipped shard. The new single gate can be required later by an admin.
   gate:
-    needs: [plan, units, arm-toolchain, arm-units]
+    needs: [plan, x86-toolchain, units, arm-toolchain, arm-units]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -155,6 +181,7 @@ jobs:
     name: ${{ matrix.check }}
     env:
       PLAN_RESULT: ${{ needs.plan.result }}
+      X86_SETUP_RESULT: ${{ needs.x86-toolchain.result }}
       UNIT_RESULT: ${{ needs.units.result }}
       ARM_SETUP_RESULT: ${{ needs.arm-toolchain.result }}
       ARM_UNIT_RESULT: ${{ needs.arm-units.result }}
@@ -164,6 +191,7 @@ jobs:
         run: |
           echo "scope=$MODE plan=$PLAN_RESULT units=$UNIT_RESULT"
           test "$PLAN_RESULT" = success
+          test "$X86_SETUP_RESULT" = success
           test "$UNIT_RESULT" = success
           test "$ARM_SETUP_RESULT" = success
           test "$ARM_UNIT_RESULT" = success
