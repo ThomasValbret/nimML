@@ -67,6 +67,8 @@ PRECISION_LEAVES = frozenset({
     "src/nimml/nn/typed_mlp.nim",
     "src/nimml/backend/precision/ordered_contract.nim",
     "src/nimml/backend/precision/ordered_contract.c",
+    "src/nimml/backend/precision/strict_optimizer.nim",
+    "src/nimml/backend/precision/strict_optimizer.c",
     "tools/bench_precision_matmul.nim",
 })
 PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile", "test_autograd64", "test_typed_optimizer", "test_typed_mlp"})
@@ -137,7 +139,7 @@ def precision_leaves_isolated():
                        r"resolvePrecision|precisionCapability|matmulPrecision|"
                        r"sumPrecision|dotPrecision|sumPrecisionAs|dotPrecisionAs|momentsPrecisionAs|logSumExpPrecisionAs|"
                        r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs|matmulAs|matvecAs|matmulIntoAs|matvecIntoAs|"
-                       r"autograd64|typedmlp|newtypedmlp|typeddense|accumulatemse|trainmsestep|withtypedreads|readparametermatmul|commitreadgradients|typedoptimizer|typedparameter|parameterprecision|typedsgdconfig|typedadamwconfig|trackedvalue|accumulatetracked|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
+                       r"autograd64|typedmlp|newtypedmlp|typeddense|accumulatemse|trainmsestep|withtypedreads|readparametermatmul|commitreadgradients|typedoptimizer|typedparameter|parameterprecision|typedsgdconfig|typedadamwconfig|trackedvalue|accumulatetracked|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|strictoptimizer|strictOptDispatch|strictTileDispatch|lastTypedStepStats|typedStepStats|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
     sources = list((ROOT / "src/nimml").rglob("*.nim"))
     if not sources:
         return False

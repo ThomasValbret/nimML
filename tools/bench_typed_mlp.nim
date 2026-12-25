@@ -29,7 +29,7 @@ proc bench[F: SomeFloat](batch,ni,nh,no,threads:int; backend:BackendKind;
       let x=filled([batch,ni],5,F)
       let y=filled([batch,no],6,F)
       let live=memoryUsed(ctx)
-      for i in 0..4:
+      for i in 0..6:
         let phase=if i==0:"first" elif i==1:"warmup" else:"warm"
         resetTensorAllocationCount()
         let start=getMonoTime()
@@ -40,6 +40,10 @@ proc bench[F: SomeFloat](batch,ni,nh,no,threads:int; backend:BackendKind;
         let predictAllocs=tensorAllocationCount()
         let isa=cpuIsaName(lastTypedContractionStats().isa)
         let nativeCells=lastTypedContractionStats().nativeCells
+        when compiles(lastTypedContractionStats().tileTasks):
+          let tileTasks=lastTypedContractionStats().tileTasks
+        else:
+          let tileTasks=0
         doAssert predictAllocs==2 # only two activations
         resetTensorAllocationCount()
         let begin=getMonoTime()
@@ -53,17 +57,28 @@ proc bench[F: SomeFloat](batch,ni,nh,no,threads:int; backend:BackendKind;
         doAssert opt.step(divisor=float64(batch*no)).status==typedApplied
         let stepNs=(getMonoTime()-before).inNanoseconds
         let stepAllocs=tensorAllocationCount()
+        when declared(lastTypedStepStats):
+          let optStats=lastTypedStepStats()
+          let optIsa=cpuIsaName(optStats.isa)
+          let optNative=optStats.nativeCoefficients
+          let optScalar=optStats.scalarCoefficients
+        else:
+          # Allows the same harness to run against the exact lot 51A source.
+          let optIsa="scalar"
+          let optNative=0
+          let optScalar=ni*nh+nh+nh*no+no
         doAssert stepAllocs==0
         echo dtypeName(d),",",mode,",",backend,",",isa,",",nativeCells,",",threads,",",
           batch,",",ni,",",nh,",",no,",",phase,",",i,",",predictNs,",",batchNs,",",stepNs,
-          ",",predictAllocs,",",trainAllocs,",",stepAllocs,",",live,",",memoryPeakUsed(ctx)
+          ",",predictAllocs,",",trainAllocs,",",stepAllocs,",",live,",",memoryPeakUsed(ctx),",",tileTasks,",",
+          optIsa,",",optNative,",",optScalar
   try:
     run()
     doAssert memoryUsed(ctx)==0
   finally: shutdown(ctx)
 
-echo "dtype,mode,backend,last_forward_isa,last_forward_native_cells,threads,batch,in,hidden,out,phase,repeat,predict_ns,forward_backward_ns,step_ns,predict_allocs,train_allocs,step_allocs,persistent_reserved_bytes,context_peak_reserved_bytes"
-for (batch,ni,nh,no) in [(4,16,16,8),(16,64,64,32),(32,128,128,64)]:
+echo "dtype,mode,backend,last_forward_isa,last_forward_native_cells,threads,batch,in,hidden,out,phase,repeat,predict_ns,forward_backward_ns,step_ns,predict_allocs,train_allocs,step_allocs,persistent_reserved_bytes,context_peak_reserved_bytes,last_forward_tile_tasks,optimizer_isa,optimizer_kernel_coefficients,optimizer_reference_coefficients"
+for (batch,ni,nh,no) in [(4,16,16,8),(16,64,64,32),(32,128,128,64),(64,256,256,128)]:
   for backend in [backendScalar,backendAuto]:
     for threads in [1,4]:
       for mode in [tdmManual,tdmAutograd]:

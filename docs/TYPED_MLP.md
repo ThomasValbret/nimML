@@ -156,3 +156,7 @@ reserved memory is roughly 647 KiB FP32 and 1291 KiB FP64 in manual mode
 (raw 662056 and 1322024 bytes; not process RSS). Shared-host noise and
 small sample count prohibit a general speed ranking; the paired CPU
 workflow will provide actual PyTorch observations.
+
+## Optimisations CPU suivantes
+
+Les mesures ci-dessus constituent le reçu historique du lot 51A. Voir [lot 51-CPU](TYPED_CPU_OPTIMIZATION.md) pour le comparatif exact avant/après des optimisations de l’optimiseur et des contractions.
