@@ -79,8 +79,8 @@ proc matmulPrecisionInto*[A,B,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B
   requireFloating(B)
   let plan = resolvePrecision(policy,precisionMatmul,dtypeOf(A),dtypeOf(B),layerSpec=layerSpec)
   requireOutput(R,plan)
-  if plan.route != precisionTypedScalar:
-    raise newException(PrecisionError,"destination mode requires the typed scalar route")
+  if plan.route notin {precisionTypedScalar,precisionTypedCpu}:
+    raise newException(PrecisionError,"destination mode requires a typed compensated route")
   template run(C,F: typedesc): untyped = matmulIntoAs(dst,a,b,C,F,add)
   typedDispatch(plan,run)
 
