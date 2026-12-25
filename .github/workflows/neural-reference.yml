@@ -10,6 +10,14 @@ on:
       - 'tests/test_typed_attention.nim'
       - 'tests/fixtures/typed_attention.json'
       - 'src/nimml/ops/typed_attention.nim'
+      - 'tools/typed_transformer_oracle.py'
+      - 'tools/run_typed_transformer.sh'
+      - 'tools/bench_typed_transformer.sh'
+      - 'tools/bench_typed_transformer.nim'
+      - 'tools/typed_transformer_torch_bench.py'
+      - 'tests/test_typed_transformer.nim'
+      - 'tests/fixtures/typed_transformer.json'
+      - 'src/nimml/nn/typed_transformer.nim'
       - 'tools/typed_norm_logits_oracle.py'
       - 'tools/run_typed_norm_logits.sh'
       - 'tests/test_typed_norm_logits.nim'
@@ -95,11 +103,21 @@ jobs:
           bash tools/run_typed_attention.sh release
           python tools/typed_attention_oracle.py --nim build/typed-attention/release/observations.json \
             --output build/typed-attention/release/torch-comparison.json
+      - name: Check typed Transformer logits, loss and all gradients against CPU PyTorch
+        run: |
+          bash tools/run_typed_transformer.sh release
+          python tools/typed_transformer_oracle.py --nim build/typed-transformer/release/observations.json \
+            --output build/typed-transformer/release/torch-comparison.json
       - name: Paired CPU timings on the same runner (no compilation in timings)
         run: |
           bash tools/run_typed_mlp.sh bench
           python tools/typed_mlp_torch_bench.py --nim build/typed-mlp/bench/samples.csv \
             --output build/typed-mlp/bench/torch-timing.json
+      - name: Paired resident KV CPU decode timing
+        run: |
+          bash tools/bench_typed_transformer.sh
+          python tools/typed_transformer_torch_bench.py --nim build/typed-transformer/bench/samples.csv \
+            --output build/typed-transformer/bench/torch-timing.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -117,6 +135,10 @@ jobs:
             build/typed-norm-logits/release/torch-comparison.json
             build/typed-attention/release/observations.json
             build/typed-attention/release/torch-comparison.json
+            build/typed-transformer/release/observations.json
+            build/typed-transformer/release/torch-comparison.json
+            build/typed-transformer/bench/samples.csv
+            build/typed-transformer/bench/torch-timing.json
             build/typed-mlp/bench/samples.csv
             build/typed-mlp/bench/torch-timing.json
           if-no-files-found: warn

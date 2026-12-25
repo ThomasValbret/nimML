@@ -1,7 +1,7 @@
 ## Independent floating storage, master, gradient, arithmetic and moment types.
 ## The legacy Parameter/Optimizer path is intentionally unchanged.
 import std/[math, tables, json, strutils]
-import ../core/[tensor, dtype]
+import ../core/[tensor, dtype, token_ids]
 import ../ops/typed_reduce
 import ../backend/dispatch
 import ../backend/precision/strict_optimizer
@@ -179,6 +179,8 @@ proc parameterTypes*(p: TypedParameter): ParameterPrecision = p.precision
 proc parameterShape*(p: TypedParameter): seq[int] = @(p.dims)
 proc isTrainable*(p: TypedParameter): bool = p.trainable
 proc hasGradient*(p: TypedParameter): bool = p.pending
+proc parameterGeneration*(p: TypedParameter): uint64 = p.generation
+  ## Monotonic revision of this owner; changes on accepted optimizer updates.
 proc masterAs*[F](p: TypedParameter; _: typedesc[F]): TensorOf[F] =
   copyAs(p.master,p.dims,p.count,F,true)
 proc valueAs*[F](p: TypedParameter; _: typedesc[F]): TensorOf[F] =
@@ -275,6 +277,20 @@ proc readParameterMatmul*[F: SomeFloat](r: TypedRead[F]; x: TensorOf[F];
     matmulAs(x,unsafeTranspose(w),F,F,F)
   else:
     matmulAs(x,w,F,F,F)
+
+proc readParameterRows*[F: SomeFloat](r: TypedRead[F];
+    ids: openArray[TokenId]): TensorOf[F] =
+  ## Scoped embedding gather: validate the entire index set before allocation,
+  ## only copy requested rows; the canonical vocabulary matrix never escapes.
+  let p = checkedRead(r)
+  if p.dims.len != 2 or p.dims[0] <= 0 or p.dims[1] <= 0 or ids.len == 0:
+    fail("typed gather requires nonempty matrix and ids")
+  let width = p.dims[1]
+  for id in ids: discard checkedTokenId(id,p.dims[0])
+  let w = (when F is float64: p.value.f64 else: p.value.f32)
+  result = emptyOf[F]([ids.len,width])
+  for i,id in ids:
+    copyMem(addr result.basePtr[i*width],addr w.basePtr[int(id)*width],width*sizeof(F))
 
 proc addParameterBias*[F: SomeFloat](r: TypedRead[F]; dst: TensorOf[F]) =
   ## Writes only caller-owned output, never a canonical buffer.

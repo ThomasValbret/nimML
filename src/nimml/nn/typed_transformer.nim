@@ -1,0 +1,649 @@
+## Opt-in pre-norm Transformer/decoder LM, strict FP32 or FP64.
+## Synchronous scoped parameter reads; deterministic manual VJP and paged inference.
+## The legacy Layer/LanguageModelLayer/GenerationSession APIs are unchanged.
+import std/[math, tables, json, algorithm]
+import ../core/[tensor, dtype, token_ids, autograd]
+import ../ops/[typed_reduce, typed_normalization, typed_attention, typed_logits]
+import ../optim/typed_optimizer
+import ../data/rng
+
+type
+  TypedFfnActivation* = enum tfaRelu, tfaGelu
+  TypedTransformerConfig* = object
+    d*, heads*, kvHeads*, hidden*: int
+    causal*: bool
+    window*: int
+    epsilon*, ropeBase*: float64  ## ropeBase=0 disables RoPE
+    activation*: TypedFfnActivation
+  TypedAffineSpec* = object
+    weight*, bias*: TypedParameter ## bias optional
+  TypedNormSpec* = object
+    gamma*, beta*: TypedParameter
+  TypedTransformerBlockSpec* = object
+    norm1*, norm2*: TypedNormSpec
+    q*, k*, v*, outProj*, ffIn*, ffOut*: TypedAffineSpec
+  Affine = object
+    w,b: int
+    transpose: bool
+  Norm = object
+    gamma,beta:int
+  BlockSpec = object
+    n1,n2:Norm
+    q,k,v,o,up,down:Affine
+  TypedTransformer*[F] = ref object
+    cfg:TypedTransformerConfig
+    owners:seq[TypedParameter]
+    blocks:seq[BlockSpec]
+  TypedLanguageModel*[F] = ref object
+    body:TypedTransformer[F]
+    embedding:int
+    finalNorm:Norm
+    head:Affine
+    vocab, maxTokens:int
+  BlockTape[F] = object
+    n1,n2:TypedNormCache[F]
+    attention:TypedAttentionCache[F]
+    a,merged,h,pre,act:TensorOf[F]
+  TypedTransformerGradResult*[F] = object
+    accepted*:bool
+    output*,inputGradient*:TensorOf[F]
+  TypedLanguageBatch*[F] = object
+    accepted*:bool
+    sumLoss*:F
+    tokens*:int
+    logits*:TensorOf[F]
+  TypedLanguageTrainResult*[F] = object
+    batch*:TypedLanguageBatch[F]
+    update*:TypedStepResult
+  TypedLanguageSampling* = object
+    temperature*:float64 ## zero = greedy; ties select lowest id
+    topK*:int           ## 0 = all
+    topP*:float64       ## (0,1], shortest probability prefix
+  TypedGenerationStats* = object
+    tokens*,capacity*,pages*,allocatedBytes*,reservedBytes*:int
+    finished*:bool
+  TypedGenerationSession*[F] = ref object
+    model:TypedLanguageModel[F]
+    caches:seq[TypedKvCache[F]]
+    revisions:seq[uint64]
+    history:seq[TokenId]
+    capacity,pageSize,budget,eos:int
+    sampling:TypedLanguageSampling
+    random:Rng
+    last:TensorOf[F]
+    finished:bool
+
+proc invalid(msg:string) {.noreturn.} = raise newException(ValueError,msg)
+proc numeric(msg:string) {.noreturn.} = raise newException(TypedNumericalError,msg)
+func finite[F:SomeFloat](x:F):bool {.inline.} =
+  classify(x) notin {fcNan,fcInf,fcNegInf}
+
+proc typedTransformerConfig*(d,heads,hidden:int; kvHeads=0; causal=true;
+    window=0; epsilon=1e-5; ropeBase=10000.0;
+    activation=tfaGelu):TypedTransformerConfig =
+  TypedTransformerConfig(d:d,heads:heads,kvHeads:(if kvHeads==0:heads else:kvHeads),
+    hidden:hidden,causal:causal,window:window,epsilon:epsilon,ropeBase:ropeBase,
+    activation:activation)
+
+proc checkedConfig[F:SomeFloat](c:TypedTransformerConfig; _:typedesc[F]) =
+  when not (F is float32 or F is float64):
+    {.error:"typed Transformer requires FP32 or FP64".}
+  if c.d<=0 or c.heads<=0 or c.kvHeads<=0 or c.hidden<=0 or
+      c.d mod c.heads!=0 or c.heads mod c.kvHeads!=0 or c.window<0 or
+      (not c.causal and c.window!=0):
+    invalid("invalid typed Transformer geometry/mask")
+  if not finite(F(c.epsilon)) or F(c.epsilon)<=F(0) or
+      not finite(F(c.ropeBase)) or c.ropeBase<0 or
+      (c.ropeBase!=0 and (F(c.ropeBase)<=F(1) or (c.d div c.heads) mod 2!=0)):
+    invalid("invalid typed Transformer normalization/RoPE")
+
+proc typedAffine*(weight:TypedParameter; bias:TypedParameter=nil):TypedAffineSpec =
+  TypedAffineSpec(weight:weight,bias:bias)
+proc typedNorm*(gamma,beta:TypedParameter):TypedNormSpec =
+  TypedNormSpec(gamma:gamma,beta:beta)
+
+proc register[F:SomeFloat](m:TypedTransformer[F]; p:TypedParameter;
+    shape:openArray[int]):int =
+  if not strictParameter(p,F) or p.parameterShape != @shape:
+    invalid("typed Transformer parameter dtype or shape mismatch")
+  for i,owner in m.owners:
+    if owner.stableKey==p.stableKey:
+      if owner!=p: invalid("distinct typed owners share key")
+      return i
+  result=m.owners.len
+  m.owners.add(p)
+
+proc bindAffine[F:SomeFloat](m:TypedTransformer[F]; s:TypedAffineSpec;
+    ni,no:int; transposed=false):Affine =
+  result.w=register(m,s.weight,(if transposed: @[no,ni] else: @[ni,no]))
+  result.b=if s.bias==nil: -1 else: register(m,s.bias,[no])
+  result.transpose=transposed
+
+proc bindNorm[F:SomeFloat](m:TypedTransformer[F]; s:TypedNormSpec):Norm =
+  Norm(gamma:register(m,s.gamma,[m.cfg.d]),beta:register(m,s.beta,[m.cfg.d]))
+
+proc newTypedTransformer*[F:SomeFloat](cfg:TypedTransformerConfig;
+    blocks:openArray[TypedTransformerBlockSpec]; _:typedesc[F]):TypedTransformer[F] =
+  checkedConfig(cfg,F)
+  if blocks.len==0: invalid("empty typed Transformer")
+  result=TypedTransformer[F](cfg:cfg)
+  let kvWidth=cfg.kvHeads*(cfg.d div cfg.heads)
+  for s in blocks:
+    result.blocks.add(BlockSpec(n1:bindNorm(result,s.norm1),n2:bindNorm(result,s.norm2),
+      q:bindAffine(result,s.q,cfg.d,cfg.d),k:bindAffine(result,s.k,cfg.d,kvWidth),
+      v:bindAffine(result,s.v,cfg.d,kvWidth),o:bindAffine(result,s.outProj,cfg.d,cfg.d),
+      up:bindAffine(result,s.ffIn,cfg.d,cfg.hidden),
+      down:bindAffine(result,s.ffOut,cfg.hidden,cfg.d)))
+
+proc newTypedLanguageModel*[F:SomeFloat](cfg:TypedTransformerConfig; maxTokens:int;
+    embedding:TypedParameter; blocks:openArray[TypedTransformerBlockSpec];
+    finalNorm:TypedNormSpec; head:TypedAffineSpec; _:typedesc[F];
+    tieEmbeddings=false):TypedLanguageModel[F] =
+  if not cfg.causal or maxTokens<=0 or embedding==nil:
+    invalid("typed LM requires causal attention, embedding and positive capacity")
+  let shape=embedding.parameterShape
+  if shape.len!=2 or shape[0]<=0 or shape[0]>MaxTokenVocab:
+    invalid("typed LM embedding shape")
+  let m=newTypedTransformer(cfg,blocks,F)
+  let emb=register(m,embedding,[shape[0],cfg.d])
+  let norm=bindNorm(m,finalNorm)
+  var h=head
+  if tieEmbeddings:
+    if h.weight!=nil and h.weight!=embedding: invalid("tied LM head must use the embedding owner")
+    h.weight=embedding
+  let proj=bindAffine(m,h,cfg.d,shape[0],tieEmbeddings)
+  TypedLanguageModel[F](body:m,embedding:emb,finalNorm:norm,head:proj,
+    vocab:shape[0],maxTokens:maxTokens)
+
+proc parameters*[F](m:TypedTransformer[F]):seq[TypedParameter] =
+  if m==nil: invalid("nil typed Transformer")
+  @(m.owners)
+proc parameters*[F](m:TypedLanguageModel[F]):seq[TypedParameter] =
+  if m==nil: invalid("nil typed LM")
+  m.body.parameters
+proc config*[F](m:TypedTransformer[F]):TypedTransformerConfig = m.cfg
+proc config*[F](m:TypedLanguageModel[F]):TypedTransformerConfig = m.body.cfg
+proc vocabularySize*[F](m:TypedLanguageModel[F]):int = m.vocab
+proc contextCapacity*[F](m:TypedLanguageModel[F]):int = m.maxTokens
+
+proc ensureFinite[F:SomeFloat](t:TensorOf[F]) =
+  checkTensor(t)
+  if t.isContiguous:
+    for i in 0..<t.numel:
+      if not finite(t.basePtr[i]): numeric("nonfinite typed Transformer tensor")
+  else:
+    var cursor=newTensorReadCursor(t)
+    for i in 0..<t.numel:
+      if not finite(nextTensorValue(cursor)): numeric("nonfinite typed Transformer tensor")
+
+proc flatten[F:SomeFloat](x:TensorOf[F]; width:int):TensorOf[F] =
+  checkTensor(x)
+  if x.shape.len!=3 or x.shape[0]<=0 or x.shape[1]<=0 or x.shape[2]!=width:
+    invalid("expected [batch,token,feature]")
+  let t=if x.isContiguous: x.detach else: x.to(F)
+  t.reshape([x.shape[0]*x.shape[1],width])
+
+proc residual[F:SomeFloat](a,b:TensorOf[F]):TensorOf[F] =
+  if a.shape!=b.shape: invalid("typed residual geometry")
+  result=emptyOf[F](a.shape)
+  for i in 0..<result.numel:
+    result.basePtr[i]=a.basePtr[i]+b.basePtr[i]
+  ensureFinite(result)
+
+proc affine[F:SomeFloat](r:seq[TypedRead[F]]; s:Affine;x:TensorOf[F]):TensorOf[F] =
+  result=readParameterMatmul(r[s.w],x,s.transpose)
+  if s.b>=0: addParameterBias(r[s.b],result)
+  ensureFinite(result)
+
+proc normFw[F:SomeFloat](m:TypedTransformer[F]; s:Norm;x:TensorOf[F];
+    capture:bool):TypedNormForward[F] =
+  # Small feature vectors only; no copies of dense weight matrices.
+  typedLayerNormForward(x,m.owners[s.gamma].valueAs(F),m.owners[s.beta].valueAs(F),
+    F(m.cfg.epsilon),capture)
+
+proc headView[F:SomeFloat](x:TensorOf[F]; b,t,h,d:int):TensorOf[F] =
+  # The affine output is token-major; expose [B,H,T,D] without copying.
+  unsafeTensorOf(x.unsafeStorage,[b,h,t,d],[t*h*d,d,h*d,1],x.offset,x.device)
+
+proc mergeHeads[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
+  let b=x.shape[0]; let h=x.shape[1]; let t=x.shape[2]; let d=x.shape[3]
+  result=emptyOf[F]([b*t,h*d])
+  for i in 0..<b:
+    for j in 0..<t:
+      for k in 0..<h:
+        let src=i*x.strides[0]+k*x.strides[1]+j*x.strides[2]
+        let dst=((i*t+j)*h+k)*d
+        if x.strides[3]==1:
+          copyMem(addr result.basePtr[dst],addr x.basePtr[src],d*sizeof(F))
+        else:
+          for z in 0..<d: result.basePtr[dst+z]=x.basePtr[src+z*x.strides[3]]
+
+proc rotate[F:SomeFloat](x:TensorOf[F]; b,t,heads,width,start:int;
+    base:F; reverse=false) =
+  # Interleaved rotary pairs. Angles and both products have the tensor dtype.
+  if base==F(0): return
+  var freq=newSeq[F](width div 2)
+  for p in 0..<freq.len: freq[p]=pow(base,-F(2*p)/F(width))
+  for j in 0..<t:
+    for p in 0..<freq.len:
+      let angle=F(start+j)*freq[p]
+      let c=cos(angle)
+      let s=if reverse: -sin(angle) else: sin(angle)
+      for i in 0..<b:
+        for h in 0..<heads:
+          let k=((i*t+j)*heads+h)*width+2*p
+          let a=x.basePtr[k]; let z=x.basePtr[k+1]
+          x.basePtr[k]=a*c-z*s
+          x.basePtr[k+1]=a*s+z*c
+  ensureFinite(x)
+
+proc activate[F:SomeFloat](x:TensorOf[F]; mode:TypedFfnActivation):TensorOf[F] =
+  result=emptyOf[F](x.shape)
+  for i in 0..<x.numel:
+    let v=x.basePtr[i]
+    case mode
+    of tfaRelu: result.basePtr[i]=max(F(0),v)
+    of tfaGelu:
+      # tanh GELU, saturating branch avoids v^3 overflow.
+      if v>=F(20): result.basePtr[i]=v
+      elif v<=F(-20): result.basePtr[i]=F(0)
+      else:
+        let u=F(0.79788456080286535588)*(v+F(0.044715)*v*v*v)
+        result.basePtr[i]=F(0.5)*v*(F(1)+tanh(u))
+  ensureFinite(result)
+
+proc activationVjp[F:SomeFloat](g,x:TensorOf[F]; mode:TypedFfnActivation):TensorOf[F] =
+  result=emptyOf[F](g.shape)
+  for i in 0..<g.numel:
+    let v=x.basePtr[i]
+    var f:F
+    case mode
+    of tfaRelu: f=if v>F(0):F(1) else:F(0)
+    of tfaGelu:
+      if v>=F(20): f=F(1)
+      elif v<=F(-20): f=F(0)
+      else:
+        let z=tanh(F(0.79788456080286535588)*(v+F(0.044715)*v*v*v))
+        f=F(0.5)*(F(1)+z)+F(0.5)*v*(F(1)-z*z)*F(0.79788456080286535588)*
+          (F(1)+F(3)*F(0.044715)*v*v)
+    result.basePtr[i]=g.basePtr[i]*f
+  ensureFinite(result)
+
+proc blockFw[F:SomeFloat](m:TypedTransformer[F]; s:BlockSpec;r:seq[TypedRead[F]];
+    x:TensorOf[F]; b,t,start:int; capture:bool; cache:TypedKvCache[F]=nil):
+    tuple[y:TensorOf[F],tape:BlockTape[F]] =
+  let c=m.cfg; let dh=c.d div c.heads
+  let n1=normFw(m,s.n1,x,capture)
+  let q=affine(r,s.q,n1.output); let k=affine(r,s.k,n1.output)
+  let v=affine(r,s.v,n1.output)
+  rotate(q,b,t,c.heads,dh,start,F(c.ropeBase))
+  rotate(k,b,t,c.kvHeads,dh,start,F(c.ropeBase))
+  let qh=headView(q,b,t,c.heads,dh)
+  let kh=headView(k,b,t,c.kvHeads,dh)
+  let vh=headView(v,b,t,c.kvHeads,dh)
+  let attCfg=typedAttentionConfig(causal=c.causal,window=c.window)
+  var a:TensorOf[F]
+  var att:TypedAttentionCache[F]
+  if cache!=nil:
+    if capture or not c.causal: invalid("cached typed Transformer is inference-only and causal")
+    cache.appendKv(kh,vh)
+    a=typedAttentionCached(qh,cache,attCfg)
+  else:
+    let fw=typedAttentionForward(qh,kh,vh,attCfg,capture)
+    a=fw.output;att=fw.cache
+  let merged=mergeHeads(a)
+  let z=residual(x,affine(r,s.o,merged))
+  let n2=normFw(m,s.n2,z,capture)
+  let pre=affine(r,s.up,n2.output)
+  let act=activate(pre,c.activation)
+  result.y=residual(z,affine(r,s.down,act))
+  if capture:
+    result.tape=BlockTape[F](n1:n1.cache,n2:n2.cache,attention:att,
+      a:n1.output,merged:merged,h:n2.output,pre:pre,act:act)
+
+proc stage[F:SomeFloat](grads:var seq[TensorOf[F]]; idx:int; g:TensorOf[F]) =
+  if grads[idx]==nil: grads[idx]=g
+  else:
+    if grads[idx].shape!=g.shape: invalid("tied gradient geometry")
+    for i in 0..<g.numel: grads[idx].basePtr[i]+=g.basePtr[i]
+
+proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
+    x,g:TensorOf[F];grads:var seq[TensorOf[F]]):TensorOf[F] =
+  if m.owners[s.w].isTrainable:
+    let dw=if s.transpose: matmulAs(unsafeTranspose(g),x,F,F,F)
+           else: matmulAs(unsafeTranspose(x),g,F,F,F)
+    stage(grads,s.w,dw)
+  if s.b>=0 and m.owners[s.b].isTrainable:
+    let db=emptyOf[F]([g.shape[1]])
+    let gt=unsafeTranspose(g)
+    for i in 0..<db.numel: db.basePtr[i]=sumAs(unsafeSlice(gt,0,i,i+1),F)
+    stage(grads,s.b,db)
+  result=readParameterMatmul(r[s.w],g,not s.transpose)
+  ensureFinite(result)
+
+proc normVjp[F:SomeFloat](m:TypedTransformer[F];s:Norm;cache:TypedNormCache[F];
+    g:TensorOf[F];grads:var seq[TensorOf[F]]):TensorOf[F] =
+  let back=typedNormBackward(cache,g)
+  if m.owners[s.gamma].isTrainable: stage(grads,s.gamma,back.dGamma)
+  if m.owners[s.beta].isTrainable: stage(grads,s.beta,back.dBeta)
+  back.dx
+
+proc blockVjp[F:SomeFloat](m:TypedTransformer[F];s:BlockSpec;r:seq[TypedRead[F]];
+    tape:BlockTape[F];g:TensorOf[F];b,t:int;grads:var seq[TensorOf[F]]):TensorOf[F] =
+  let c=m.cfg;let dh=c.d div c.heads
+  let ga=affineVjp(m,r,s.down,tape.act,g,grads)
+  let gp=activationVjp(ga,tape.pre,c.activation)
+  let gn2=affineVjp(m,r,s.up,tape.h,gp,grads)
+  let gz=residual(g,normVjp(m,s.n2,tape.n2,gn2,grads))
+  let gm=affineVjp(m,r,s.o,tape.merged,gz,grads)
+  let da=typedAttentionBackward(tape.attention,headView(gm,b,t,c.heads,dh))
+  let dq=mergeHeads(da.dq);let dk=mergeHeads(da.dk);let dv=mergeHeads(da.dv)
+  rotate(dq,b,t,c.heads,dh,0,F(c.ropeBase),true)
+  rotate(dk,b,t,c.kvHeads,dh,0,F(c.ropeBase),true)
+  let aq=affineVjp(m,r,s.q,tape.a,dq,grads)
+  let ak=affineVjp(m,r,s.k,tape.a,dk,grads)
+  let av=affineVjp(m,r,s.v,tape.a,dv,grads)
+  result=residual(gz,normVjp(m,s.n1,tape.n1,residual(residual(aq,ak),av),grads))
+
+proc predict*[F:SomeFloat](m:TypedTransformer[F]; x:TensorOf[F]):TensorOf[F] =
+  if m==nil: invalid("nil typed Transformer")
+  let input=flatten(x,m.cfg.d);ensureFinite(input)
+  let b=x.shape[0];let t=x.shape[1]
+  var y:TensorOf[F]
+  withTypedReads(m.owners,F,proc(r:seq[TypedRead[F]]) =
+    var h=input
+    for s in m.blocks: h=blockFw(m,s,r,h,b,t,0,false).y
+    y=h.reshape([b,t,m.cfg.d]))
+  y
+
+proc accumulateTransformerGradient*[F:SomeFloat](m:TypedTransformer[F];x,upstream:TensorOf[F]):
+    TypedTransformerGradResult[F] =
+  ## Raw VJP; transactionally add to pending gradients, including tied owners.
+  if m==nil: invalid("nil typed Transformer")
+  let input=flatten(x,m.cfg.d);let g=flatten(upstream,m.cfg.d)
+  if x.shape!=upstream.shape: invalid("typed Transformer adjoint shape")
+  let b=x.shape[0];let t=x.shape[1]
+  var batch:TypedTransformerGradResult[F]
+  try:
+    ensureFinite(input);ensureFinite(g)
+    withTypedReads(m.owners,F,proc(r:seq[TypedRead[F]]) =
+      var h=input
+      var tapes:seq[BlockTape[F]]
+      var grads=newSeq[TensorOf[F]](m.owners.len)
+      for s in m.blocks:
+        let fw=blockFw(m,s,r,h,b,t,0,true)
+        h=fw.y;tapes.add(fw.tape)
+      var dx=g
+      for i in countdown(m.blocks.high,0):
+        dx=blockVjp(m,m.blocks[i],r,tapes[i],dx,b,t,grads)
+        tapes[i]=BlockTape[F]()
+      batch=TypedTransformerGradResult[F](output:h.reshape(x.shape),
+        inputGradient:dx.reshape(x.shape),accepted:commitReadGradients(r,grads)))
+  except TypedNumericalError: discard
+  batch
+
+proc checkIds[F](m:TypedLanguageModel[F];ids:TokenIds) =
+  if m==nil or ids.shape.len!=2 or ids.shape[0]<=0 or ids.shape[1]<=0 or
+      ids.shape[1]>m.maxTokens or tokenNumel(ids.shape)!=ids.data.len:
+    invalid("typed LM token geometry")
+  for id in ids.data: discard checkedTokenId(id,m.vocab)
+
+proc lmFw[F:SomeFloat](m:TypedLanguageModel[F];r:seq[TypedRead[F]];
+    ids:TokenIds;start:int;capture:bool; caches:seq[TypedKvCache[F]];lastOnly:bool):
+    tuple[logits,finalX:TensorOf[F],norm:TypedNormCache[F],tapes:seq[BlockTape[F]]] =
+  let b=ids.shape[0];let t=ids.shape[1]
+  var h=readParameterRows(r[m.embedding],ids.data)
+  for i,s in m.body.blocks:
+    let fw=blockFw(m.body,s,r,h,b,t,start,capture,(if caches.len==0:nil else:caches[i]))
+    h=fw.y
+    if capture: result.tapes.add(fw.tape)
+  if lastOnly:
+    if b!=1 or capture: invalid("last-only typed LM path requires one inference sequence")
+    h=unsafeSlice(h,0,t-1,t)
+  let n=normFw(m.body,m.finalNorm,h,capture)
+  result.finalX=n.output;result.norm=n.cache
+  result.logits=affine(r,m.head,n.output)
+
+proc predict*[F:SomeFloat](m:TypedLanguageModel[F];ids:TokenIds):TensorOf[F] =
+  checkIds(m,ids)
+  var y:TensorOf[F]
+  withTypedReads(m.body.owners,F,proc(r:seq[TypedRead[F]]) =
+    let fw=lmFw(m,r,ids,0,false,@[],false)
+    y=fw.logits.reshape([ids.shape[0],ids.shape[1],m.vocab]))
+  y
+
+proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:TokenIds;
+    lossScale=1.0):TypedLanguageBatch[F] =
+  ## SUM token CE, no implicit shifting, padding or division. Stage every
+  ## gradient incl. tied embedding/head before committing any owner.
+  checkIds(m,ids);checkIds(m,labels)
+  if ids.shape!=labels.shape or not finite(F(lossScale)) or F(lossScale)<=F(0):
+    invalid("typed LM labels/loss scale")
+  let b=ids.shape[0];let t=ids.shape[1]
+  var labs=newSeq[int](labels.data.len)
+  for i,id in labels.data: labs[i]=int(id)
+  var batch=TypedLanguageBatch[F](tokens:labs.len)
+  try:
+    withTypedReads(m.body.owners,F,proc(r:seq[TypedRead[F]]) =
+      var fw=lmFw(m,r,ids,0,true,@[],false)
+      batch.logits=fw.logits.reshape([b,t,m.vocab])
+      let loss=crossEntropyLogitsRaw(fw.logits,labs)
+      batch.sumLoss=loss.sumLoss
+      let g=loss.gradient
+      for i in 0..<g.numel: g.basePtr[i]*=F(lossScale)
+      ensureFinite(g)
+      var grads=newSeq[TensorOf[F]](m.body.owners.len)
+      let gn=affineVjp(m.body,r,m.head,fw.finalX,g,grads)
+      var dx=normVjp(m.body,m.finalNorm,fw.norm,gn,grads)
+      for i in countdown(m.body.blocks.high,0):
+        dx=blockVjp(m.body,m.body.blocks[i],r,fw.tapes[i],dx,b,t,grads)
+        fw.tapes[i]=BlockTape[F]()
+      if m.body.owners[m.embedding].isTrainable:
+        # Adopt the head-owned gradient if tied, otherwise allocate once.
+        if grads[m.embedding]==nil: grads[m.embedding]=zerosOf[F]([m.vocab,m.body.cfg.d])
+        let dst=grads[m.embedding].basePtr;let d=m.body.cfg.d
+        for i,id in ids.data:
+          for j in 0..<d: dst[int(id)*d+j]+=dx.basePtr[i*d+j]
+      batch.accepted=finite(batch.sumLoss) and commitReadGradients(r,grads))
+  except TypedNumericalError: batch.accepted=false
+  batch
+
+proc checkBinding[F](m:TypedLanguageModel[F]; o:TypedOptimizer; clean:bool) =
+  if m==nil or o==nil: invalid("nil typed LM/optimizer")
+  let owners=o.parameters
+  if owners.len!=m.body.owners.len: invalid("typed LM optimizer owner set mismatch")
+  var mapped=initTable[string,TypedParameter]()
+  for p in owners: mapped[p.stableKey]=p
+  for p in m.body.owners:
+    if not mapped.hasKey(p.stableKey) or mapped[p.stableKey]!=p:
+      invalid("typed LM optimizer owner identity mismatch")
+    if clean and p.hasGradient: invalid("typed LM step requires no pending gradients")
+
+proc trainTypedLanguageStep*[F:SomeFloat](m:TypedLanguageModel[F];o:TypedOptimizer;
+    ids,labels:TokenIds;lossScale=1.0):TypedLanguageTrainResult[F] =
+  checkBinding(m,o,true)
+  result.batch=accumulateLanguageLoss(m,ids,labels,lossScale)
+  if result.batch.accepted:
+    result.update=o.step(lossScale=lossScale,divisor=float64(result.batch.tokens))
+  else: result.update=TypedStepResult(status:typedSkippedNonFinite)
+
+proc typedLanguageSampling*(temperature=0.0;topK=0;topP=1.0):TypedLanguageSampling =
+  if not finite(temperature) or temperature<0 or topK<0 or not finite(topP) or topP<=0 or topP>1:
+    invalid("invalid typed sampling")
+  TypedLanguageSampling(temperature:temperature,topK:topK,topP:topP)
+
+proc revisionSnapshot[F](m:TypedLanguageModel[F]):seq[uint64] =
+  for p in m.body.owners: result.add(p.parameterGeneration)
+
+proc newTypedGenerationSession*[F:SomeFloat](m:TypedLanguageModel[F]; capacity:int;
+    pageSize=16;maxPayloadBytes=0;sampling=typedLanguageSampling();eos= -1;
+    seed=0'u64):TypedGenerationSession[F] =
+  if m==nil or capacity<=0 or capacity>m.maxTokens or pageSize<=0 or maxPayloadBytes<0 or
+      eos < -1 or eos>=m.vocab: invalid("invalid typed generation capacity/config")
+  discard typedLanguageSampling(sampling.temperature,sampling.topK,sampling.topP)
+  if not finite(F(sampling.temperature)) or (sampling.temperature>0 and F(sampling.temperature)==F(0)) or
+      F(sampling.topP)<=F(0): invalid("sampling config not representable in compute dtype")
+  result=TypedGenerationSession[F](model:m,revisions:revisionSnapshot(m),capacity:capacity,
+    pageSize:min(pageSize,capacity),budget:maxPayloadBytes,sampling:sampling,eos:eos,random:newRng(seed))
+  let c=m.body.cfg;let dh=c.d div c.heads
+  var reserved=0
+  for s in m.body.blocks:
+    let cache=newTypedKvCache(1,c.kvHeads,dh,dh,capacity,F,pageSize=result.pageSize)
+    if cache.kvStats.reservedBytes>high(int)-reserved: invalid("typed LM KV reservation overflow")
+    reserved+=cache.kvStats.reservedBytes
+    if maxPayloadBytes>0 and reserved>maxPayloadBytes: invalid("typed LM aggregate KV budget exceeded")
+    result.caches.add(cache)
+
+proc sessionStats*[F](s:TypedGenerationSession[F]):TypedGenerationStats =
+  if s==nil: invalid("nil typed session")
+  result.tokens=s.history.len;result.capacity=s.capacity;result.finished=s.finished
+  for cache in s.caches:
+    let v=cache.kvStats
+    inc result.pages,v.pages
+    inc result.allocatedBytes,v.allocatedBytes
+    inc result.reservedBytes,v.reservedBytes
+
+proc sessionTokens*[F](s:TypedGenerationSession[F]):seq[TokenId] =
+  if s==nil: invalid("nil typed session")
+  @(s.history)
+
+proc sessionLogits*[F:SomeFloat](s:TypedGenerationSession[F]):TensorOf[F] =
+  if s==nil or s.last==nil: invalid("typed session has no logits")
+  if s.revisions!=revisionSnapshot(s.model): invalid("stale typed generation session")
+  s.last.to(F)
+
+proc appendTypedTokens*[F:SomeFloat](s:TypedGenerationSession[F];ids:openArray[int];
+    allLogits=false):TensorOf[F] =
+  ## Chunk prefill/decode, one sequence. Commit tokens, last logits and all KV
+  ## lengths together. Any recoverable error rolls back all previously appended
+  ## layer pages, including when a later layer or logits allocation fails.
+  if s==nil or s.finished or ids.len==0 or ids.len>s.capacity-s.history.len:
+    invalid("typed generation append out of range or finished")
+  let input=tokenIds(ids)
+  checkIds(s.model,input)
+  let old=s.history.len
+  var y,last:TensorOf[F]
+  var committed=false
+  try:
+    withTypedReads(s.model.body.owners,F,proc(r:seq[TypedRead[F]]) =
+      if revisionSnapshot(s.model)!=s.revisions: invalid("stale typed generation session")
+      let fw=lmFw(s.model,r,input,old,false,s.caches,not allLogits)
+      let n=fw.logits.shape[0]
+      y=fw.logits.reshape([1,n,s.model.vocab])
+      last=unsafeSlice(y,1,n-1,n).to(F))
+    s.history.add(input.data)
+    s.last=last
+    committed=true
+  finally:
+    if not committed:
+      for cache in s.caches:
+        if cache.kvStats.tokens>old:cache.truncateKv(old)
+  y
+
+proc sample[F:SomeFloat](logits:TensorOf[F];cfg:TypedLanguageSampling;r:Rng):int =
+  ensureFinite(logits)
+  let p=logits.basePtr;let n=logits.numel
+  if cfg.temperature==0:
+    for i in 1..<n:
+      if p[i]>p[result]: result=i
+    return
+  var ids=newSeq[int](n)
+  for i in 0..<n:ids[i]=i
+  ids.sort(proc(a,b:int):int =
+    let c=cmp(p[b],p[a])
+    if c==0:cmp(a,b) else:c)
+  if cfg.topK>0:ids.setLen(min(n,cfg.topK))
+  var weights=newSeq[F](ids.len)
+  var mass=F(0)
+  for j,id in ids:
+    weights[j]=exp((p[id]-p[ids[0]])/F(cfg.temperature))
+    mass+=weights[j]
+  if not finite(mass) or mass<=F(0):numeric("invalid typed sampling mass")
+  var keep=0;var subtotal=F(0)
+  while keep<weights.len:
+    subtotal+=weights[keep];inc keep
+    if subtotal>=F(cfg.topP)*mass: break
+  # PCG32 yields 53-bit uniform randomness, no cast-down of FP64 logits.
+  let u=(uint64(r.nextU32() shr 5) shl 26) or uint64(r.nextU32() shr 6)
+  let draw=float64(u)*(1.0/9007199254740992.0)*float64(subtotal)
+  var cum=F(0)
+  for j in 0..<keep:
+    cum+=weights[j]
+    if draw<float64(cum):return ids[j]
+  ids[keep-1]
+
+proc generateTypedNext*[F:SomeFloat](s:TypedGenerationSession[F]):TokenId =
+  if s==nil or s.last==nil or s.finished or s.history.len>=s.capacity:
+    invalid("typed session cannot generate")
+  if revisionSnapshot(s.model)!=s.revisions: invalid("stale typed generation session")
+  # Commit RNG only if every cache and output has committed.
+  let random=Rng(st:s.random.st,spareGauss:s.random.spareGauss,hasSpareGauss:s.random.hasSpareGauss)
+  let id=sample(s.last,s.sampling,random)
+  discard appendTypedTokens(s,[id])
+  s.random=random
+  s.finished=id==s.eos
+  TokenId(id)
+
+proc typedLanguageCheckpoint*[F:SomeFloat](m:TypedLanguageModel[F];o:TypedOptimizer):JsonNode =
+  ## Exact owner/optimizer storage in existing typed snapshot, topology by
+  ## stable keys. Does not persist private runtime caches or executable data.
+  checkBinding(m,o,false)
+  let c=m.body.cfg
+  proc key(i:int):JsonNode =
+    if i<0:newJNull() else: %m.body.owners[i].stableKey
+  proc aff(a:Affine):JsonNode = %*{"weight":key(a.w),"bias":key(a.b)}
+  proc nor(n:Norm):JsonNode = %*{"gamma":key(n.gamma),"beta":key(n.beta)}
+  var blocks=newJArray()
+  for s in m.body.blocks:
+    blocks.add(%*{"norm1":nor(s.n1),"norm2":nor(s.n2),"q":aff(s.q),"k":aff(s.k),
+      "v":aff(s.v),"outProj":aff(s.o),"ffIn":aff(s.up),"ffOut":aff(s.down)})
+  result= %*{"schema":"nimml-typed-language/v1","dtype":ord(dtypeOf(F)),
+    "config":{"d":c.d,"heads":c.heads,"kvHeads":c.kvHeads,"hidden":c.hidden,
+      "causal":c.causal,"window":c.window,"epsilon":c.epsilon,"ropeBase":c.ropeBase,
+      "activation":ord(c.activation)},"maxTokens":m.maxTokens,
+    "embedding":key(m.embedding),"blocks":blocks,"finalNorm":nor(m.finalNorm),
+    "head":aff(m.head),"tied":m.head.transpose,"optimizer":typedSnapshot(o)}
+
+proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
+    tuple[model:TypedLanguageModel[F],optimizer:TypedOptimizer] =
+  ## Build fresh owners; no mutation of live state on malformed snapshots.
+  proc field(n:JsonNode;k:string; kinds:set[JsonNodeKind]):JsonNode =
+    if n==nil or n.kind!=JObject or not n.hasKey(k) or n[k].kind notin kinds:
+      invalid("invalid typed LM checkpoint field: " & k)
+    n[k]
+  if field(j,"schema",{JString}).getStr()!="nimml-typed-language/v1" or
+      field(j,"dtype",{JInt}).getInt(-1)!=ord(dtypeOf(F)): invalid("typed LM checkpoint schema/dtype")
+  let c=field(j,"config",{JObject})
+  for k in ["d","heads","kvHeads","hidden","window","activation"]:
+    discard field(c,k,{JInt})
+  for k in ["epsilon","ropeBase"]:discard field(c,k,{JInt,JFloat})
+  discard field(c,"causal",{JBool})
+  discard field(j,"tied",{JBool})
+  discard field(j,"maxTokens",{JInt})
+  let act=c["activation"].getInt(-1)
+  if act<ord(low(TypedFfnActivation)) or act>ord(high(TypedFfnActivation)):
+    invalid("typed LM checkpoint activation")
+  let cfg=TypedTransformerConfig(d:c["d"].getInt(),heads:c["heads"].getInt(),
+    kvHeads:c["kvHeads"].getInt(),hidden:c["hidden"].getInt(),causal:c["causal"].getBool(),
+    window:c["window"].getInt(),epsilon:c["epsilon"].getFloat(),ropeBase:c["ropeBase"].getFloat(),
+    activation:TypedFfnActivation(act))
+  checkedConfig(cfg,F)
+  let o=restoreTypedOptimizer(field(j,"optimizer",{JObject}))
+  var byKey=initTable[string,TypedParameter]()
+  for p in o.parameters: byKey[p.stableKey]=p
+  proc owner(n:JsonNode;optional=false):TypedParameter =
+    if n.kind==JNull and optional:return nil
+    if n.kind!=JString or not byKey.hasKey(n.getStr()):invalid("unknown checkpoint parameter key")
+    byKey[n.getStr()]
+  proc aff(n:JsonNode):TypedAffineSpec=typedAffine(owner(field(n,"weight",{JString})),owner(field(n,"bias",{JString,JNull}),true))
+  proc nor(n:JsonNode):TypedNormSpec=typedNorm(owner(field(n,"gamma",{JString})),owner(field(n,"beta",{JString})))
+  discard field(j,"blocks",{JArray})
+  var blocks:seq[TypedTransformerBlockSpec]
+  for s in j["blocks"]:
+    blocks.add(TypedTransformerBlockSpec(norm1:nor(field(s,"norm1",{JObject})),norm2:nor(field(s,"norm2",{JObject})),
+      q:aff(field(s,"q",{JObject})),k:aff(field(s,"k",{JObject})),v:aff(field(s,"v",{JObject})),outProj:aff(field(s,"outProj",{JObject})),
+      ffIn:aff(field(s,"ffIn",{JObject})),ffOut:aff(field(s,"ffOut",{JObject}))))
+  let m=newTypedLanguageModel(cfg,j["maxTokens"].getInt(),owner(field(j,"embedding",{JString})),blocks,
+    nor(field(j,"finalNorm",{JObject})),aff(field(j,"head",{JObject})),F,tieEmbeddings=j["tied"].getBool())
+  checkBinding(m,o,false)
+  (m,o)
