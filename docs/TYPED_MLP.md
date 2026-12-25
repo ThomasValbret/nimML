@@ -160,3 +160,7 @@ workflow will provide actual PyTorch observations.
 ## Optimisations CPU suivantes
 
 Les mesures ci-dessus constituent le reçu historique du lot 51A. Voir [lot 51-CPU](TYPED_CPU_OPTIMIZATION.md) pour le comparatif exact avant/après des optimisations de l’optimiseur et des contractions.
+
+## Normalized classification (51B)
+
+See [TYPED_NORM_LOGITS.md](TYPED_NORM_LOGITS.md) for the opt-in Dense → LayerNorm → activation stage, class-index logits loss and normalized SGD/AdamW vertical. Existing plain Dense/MSE calls retain their contract.

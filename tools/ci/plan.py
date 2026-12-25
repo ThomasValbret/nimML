@@ -62,6 +62,8 @@ PRECISION_LEAVES = frozenset({
     "src/nimml/runtime/precision_policy.nim",
     "src/nimml/ops/precision_ops.nim",
     "src/nimml/ops/typed_reduce.nim",
+    "src/nimml/ops/typed_normalization.nim",
+    "src/nimml/ops/typed_logits.nim",
     "src/nimml/ops/autograd64.nim",
     "src/nimml/optim/typed_optimizer.nim",
     "src/nimml/nn/typed_mlp.nim",
@@ -71,7 +73,7 @@ PRECISION_LEAVES = frozenset({
     "src/nimml/backend/precision/strict_optimizer.c",
     "tools/bench_precision_matmul.nim",
 })
-PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile", "test_autograd64", "test_typed_optimizer", "test_typed_mlp"})
+PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile", "test_autograd64", "test_typed_optimizer", "test_typed_mlp", "test_typed_norm_logits"})
 SENTINELS = frozenset({"tensor_safety", "ci_robustesse", "mixed_precision", "layer_ctx", "isa_dispatch", "parameter_accum", "checkpoint_resume"})
 STR = r'"(?:[^"\\]|\\.)*"'
 EXPR = re.compile(rf"(?:{STR}|san)(?:\s*&\s*(?:{STR}|san))*\Z")
@@ -139,7 +141,7 @@ def precision_leaves_isolated():
                        r"resolvePrecision|precisionCapability|matmulPrecision|"
                        r"sumPrecision|dotPrecision|sumPrecisionAs|dotPrecisionAs|momentsPrecisionAs|logSumExpPrecisionAs|"
                        r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs|matmulAs|matvecAs|matmulIntoAs|matvecIntoAs|"
-                       r"autograd64|typedmlp|newtypedmlp|typeddense|accumulatemse|trainmsestep|withtypedreads|readparametermatmul|commitreadgradients|typedoptimizer|typedparameter|parameterprecision|typedsgdconfig|typedadamwconfig|trackedvalue|accumulatetracked|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|strictoptimizer|strictOptDispatch|strictTileDispatch|lastTypedStepStats|typedStepStats|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
+                       r"typednormalization|typedlogits|typedlayernorm|typedlayernormforward|typedbatchnorm|typedbatchnormforward|newtypedbatchnorm1d|typednormbackward|typedsoftmax|softmaxlogitsraw|typedcrossentropy|crossentropylogitsraw|typednormcache|typednormforward|typednormgradients|typedlogitsloss|typedbatchnorm1d|typednumericalerror|typeddensenorm|accumulatecrossentropy|traincrossentropystep|typedclassificationbatchresult|typedclassificationtrainresult|autograd64|typedmlp|newtypedmlp|typeddense|accumulatemse|trainmsestep|withtypedreads|readparametermatmul|commitreadgradients|typedoptimizer|typedparameter|parameterprecision|typedsgdconfig|typedadamwconfig|trackedvalue|accumulatetracked|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|strictoptimizer|strictOptDispatch|strictTileDispatch|lastTypedStepStats|typedStepStats|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
     sources = list((ROOT / "src/nimml").rglob("*.nim"))
     if not sources:
         return False

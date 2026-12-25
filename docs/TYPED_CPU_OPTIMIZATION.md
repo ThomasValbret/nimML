@@ -123,3 +123,39 @@ blocking/packing and architecture-specific dispatch thresholds, with strict
 reference retained. A potentially faster configurable non-strict policy
 requires its own explicit error contract rather than a silent change to this
 one. Mixed/half training and SVE specialization remain pending.
+
+## VPS qualification (25 December 2026)
+
+The published [1541 receipt](https://github.com/ThomasValbret/Omnitest/blob/results/runs/run-20261225T071945-c2e542a998d92c0b/report.md)
+(7/7 units) and [1542 receipt](https://github.com/ThomasValbret/Omnitest/blob/results/runs/run-20261225T082901-39a79e985231df6b/report.md)
+(14/14 units) report the same CPU model AMD EPYC 9354P, eight logical
+CPUs, Nim 2.4.2 and GCC 16.2.0. Matching dtype, mode, requested backend,
+thread count and shape, there are 48 comparable groups (144 old and
+240 comparable new warm samples; 320 new warm samples total). Per group
+the median of paired forward+backward+step is compared, not the sum of
+independent medians. These are separate campaign runs, not interleaved
+A/B trials; CPU contention and measurement variation remain possible.
+
+| Manual auto, batch / dimensions / threads | old total ms | new total ms | speedup | step speedup |
+|---|---:|---:|---:|---:|
+| FP32, 32 / 128-128-64 / 1 | 2.6100 | 1.1578 | 2.25x | 27.17x |
+| FP64, 32 / 128-128-64 / 1 | 2.7754 | 1.3128 | 2.11x | 12.93x |
+| FP32, 32 / 128-128-64 / 4 | 2.6818 | 1.3024 | 2.06x | 27.37x |
+| FP64, 32 / 128-128-64 / 4 | 2.7698 | 1.3292 | 2.08x | 12.17x |
+
+Median speedup across all 48 matched configurations: 1.23x; 31 improved,
+17 regressed, range 0.69–2.86x. A tiny manual forced-scalar FP32 case
+regressed 0.0724→0.1049 ms. This argues for small-shape/forced-scalar
+threshold profiling, not universal acceleration. New-only batch64,
+256-256-128, manual auto, four threads: FP32 4.3742 ms total/0.5445 ms
+step; FP64 5.5165 ms total/1.0408 ms step, using AVX512+FMA dispatch.
+No old VPS group at that shape, hence no VPS speedup claim there.
+All 320 new warm samples report zero tensor allocations in the optimizer
+step. [1543](https://github.com/ThomasValbret/Omnitest/blob/results/runs/run-20261225T084016-56b7b2959e3cf9eb/report.md)
+passes 5/5 after the scoped no-contraction correction; GitHub
+[general CI](https://github.com/ThomasValbret/nimML/actions/runs/51756252290)
+and [PyTorch reference](https://github.com/ThomasValbret/nimML/actions/runs/51756252276)
+both passed on that corrected SHA. The VPS benchmark is from the earlier
+1542 SHA, not a fresh 1543 timing run. The fixes did not remeasure every
+performance scenario; none of these numbers are a comparison against
+unpaired PyTorch hosts.

@@ -5,6 +5,12 @@ on:
       - 'tools/neural_reference.py'
       - 'tools/autograd64_oracle.py'
       - 'tools/typed_mlp_oracle.py'
+      - 'tools/typed_norm_logits_oracle.py'
+      - 'tools/run_typed_norm_logits.sh'
+      - 'tests/test_typed_norm_logits.nim'
+      - 'tests/fixtures/typed_norm_logits.json'
+      - 'src/nimml/ops/typed_normalization.nim'
+      - 'src/nimml/ops/typed_logits.nim'
       - 'tools/run_typed_mlp.sh'
       - 'tools/bench_typed_mlp.nim'
       - 'tools/typed_mlp_torch_bench.py'
@@ -74,6 +80,11 @@ jobs:
         run: |
           python tools/typed_mlp_oracle.py --nim build/typed-mlp/release/observations.json \
             --output build/typed-mlp/release/torch-comparison.json
+      - name: Verify typed normalization and logits trajectories against actual PyTorch
+        run: |
+          bash tools/run_typed_norm_logits.sh release
+          python tools/typed_norm_logits_oracle.py --nim build/typed-norm-logits/release/observations.json \
+            --output build/typed-norm-logits/release/torch-comparison.json
       - name: Paired CPU timings on the same runner (no compilation in timings)
         run: |
           bash tools/run_typed_mlp.sh bench
@@ -92,6 +103,8 @@ jobs:
             build/precision/nim-proof/3
             build/typed-mlp/release/observations.json
             build/typed-mlp/release/torch-comparison.json
+            build/typed-norm-logits/release/observations.json
+            build/typed-norm-logits/release/torch-comparison.json
             build/typed-mlp/bench/samples.csv
             build/typed-mlp/bench/torch-timing.json
           if-no-files-found: warn
