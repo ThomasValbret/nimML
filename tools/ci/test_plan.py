@@ -93,7 +93,7 @@ class Planner(unittest.TestCase):
                 self.assertFalse(plan.precision_leaves_isolated())
                 file.write_text("import std/math\nlet p: Precision_Policy\n")
                 self.assertFalse(plan.precision_leaves_isolated())
-                for name in ("matmul_As", "matvecPrecisionAs", "matmulPrecisionInto", "matvecIntoAs", "ordered_dispatch", "lastTypedContractionStats", "precisionTypedCpu", "autograd_64", "typed_optimizer", "TypedParameter", "typedAdamWConfig", "parameterPrecision", "accumulateTracked", "typed_mlp", "newTypedMlp", "trainMseStep", "withTypedReads", "readParameterMatmul"):
+                for name in ("matmul_As", "matvecPrecisionAs", "matmulPrecisionInto", "matvecIntoAs", "ordered_dispatch", "lastTypedContractionStats", "precisionTypedCpu", "autograd_64", "typed_optimizer", "TypedParameter", "typedAdamWConfig", "parameterPrecision", "accumulateTracked", "typed_mlp", "newTypedMlp", "trainMseStep", "withTypedReads", "readParameterMatmul", "strict_optimizer", "strictTileDispatch", "lastTypedStepStats"):
                     file.write_text("import std/math\nlet f = " + name + "\n")
                     self.assertFalse(plan.precision_leaves_isolated(), name)
 

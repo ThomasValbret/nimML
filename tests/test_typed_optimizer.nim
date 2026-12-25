@@ -3,6 +3,7 @@ import nimml/core/[tensor, dtype, autograd, alloc]
 import nimml/ops/autograd64
 import nimml/optim/typed_optimizer
 import nimml/runtime/execution_context
+import nimml/backend/cpu_features
 
 template reject(body: untyped) =
   block:
@@ -191,3 +192,102 @@ block memory:
 echo "PASS typed optimizer: ", combinations, " precision combinations; ", comparisons,
   " oracle/dyadic comparisons; max_abs=",peak,
   "; atomic overflow, ties, freezing, autograd, exact resume, zero step allocations"
+
+# Homogeneous SIMD updates must reproduce the existing scalar snapshot
+# exactly (including signed zeros, gradient retention, moments, generation,
+# tails and resume). Force each safe architecture/pool backend in turn.
+proc strictTrajectory[F: SomeFloat](backend: BackendKind; n:int; cfg: TypedOptimizerConfig;
+                                  _:typedesc[F]): JsonNode =
+  let ctx = newExecutionContext(threads=1,backend=backend,deterministic=true,
+                                memoryLimit=8*1024*1024)
+  try:
+    withContext(ctx):
+      let d=dtypeOf(F)
+      let s=parameterPrecision(d,d,d,d,d)
+      let init=emptyOf[F]([n])
+      let grad=emptyOf[F]([n])
+      for i in 0..<n:
+        init.basePtr[i]=F(float64((i*37 mod 71)-35)/19.0*pow(2.0,float64(i mod 13-6)))
+      if n>1: init.basePtr[1]=F(-0.0)
+      let p=newTypedParameter("strict",init,s)
+      let q=newTypedParameter("frozen",init,s,false)
+      let o=newTypedOptimizer(cfg,[p,p,q])
+      result=newJArray()
+      for t in 0..<5:
+        for i in 0..<n:
+          grad.basePtr[i]=F(float64(((i+t*13)*11 mod 97)-48)/31.0*pow(2.0,float64(i mod 17-8)))
+        if n>2:
+          grad.basePtr[2]=F(-0.0)
+          when F is float32: grad.basePtr[3]=cast[float32](1'u32)
+          else: grad.basePtr[3]=cast[float64](1'u64)
+        p.accumulateGrad(grad)
+        resetTensorAllocationCount()
+        doAssert o.step(lossScale=3.0,divisor=7.0,zeroAfter=t!=1).status==typedApplied
+        doAssert tensorAllocationCount()==0
+        let stats=lastTypedStepStats()
+        doAssert stats.nativeCoefficients+stats.scalarCoefficients==n
+        when not defined(nimmlForceScalar) and (defined(gcc) or defined(clang)):
+          if ctx.isa!=isaScalar and n>=32:
+            doAssert stats.nativeCoefficients==n and stats.isa==ctx.isa
+          else:
+            doAssert stats.scalarCoefficients==n
+        else: doAssert stats.nativeCoefficients==0
+        let check=restoreTypedOptimizer(parseJson($o.typedSnapshot()))
+        doAssert check.typedSnapshot()==o.typedSnapshot()
+        result.add(o.typedSnapshot())
+    doAssert memoryUsed(ctx)==0
+  finally: shutdown(ctx)
+
+proc strictRollback[F: SomeFloat](backend:BackendKind; _:typedesc[F]) =
+  let ctx=newExecutionContext(threads=1,backend=backend,deterministic=true)
+  try:
+    withContext(ctx):
+      let d=dtypeOf(F)
+      let s=parameterPrecision(d,d,d,d,d)
+      let a=newTypedParameter("first",onesOf[F]([65]),s)
+      let b=newTypedParameter("last",onesOf[F]([65]),s)
+      let o=newTypedOptimizer(typedAdamWConfig(),[a,b])
+      for index in [0,31,64]:
+        a.zeroGrad(); b.zeroGrad()
+        a.accumulateGrad(onesOf[F]([65]))
+        let bad=onesOf[F]([65])
+        bad.basePtr[index]=F(Inf)
+        b.accumulateGrad(bad)
+        let before=o.typedSnapshot()
+        doAssert o.step().status==typedSkippedNonFinite
+        doAssert o.typedSnapshot()==before
+      # Finite input but moment square overflow, then successful retry.
+      a.zeroGrad(); b.zeroGrad()
+      a.accumulateGrad(onesOf[F]([65]))
+      let bad=onesOf[F]([65])
+      when F is float32: bad.basePtr[64]=1e30'f32
+      else: bad.basePtr[64]=1e200
+      b.accumulateGrad(bad)
+      let before=o.typedSnapshot()
+      doAssert o.step().status==typedSkippedNonFinite
+      doAssert o.typedSnapshot()==before
+      b.zeroGrad(); b.accumulateGrad(onesOf[F]([65]))
+      doAssert o.step().status==typedApplied and o.stepCount(a)==1 and o.stepCount(b)==1
+  finally: shutdown(ctx)
+
+var strictChecks=0
+for cfg in [typedSgdConfig(-0.0,0.0,-0.0),typedSgdConfig(0.013,0.0,0.025),typedSgdConfig(0.013,0.83,0.025),
+            typedAdamWConfig(0.013,0.83,0.979,1e-8,0.025)]:
+  for n in [31,32,33,63,64,65,257]:
+    let ref32=strictTrajectory(backendScalar,n,cfg,float32)
+    let ref64=strictTrajectory(backendScalar,n,cfg,float64)
+    for backend in [backendAuto,backendAvx2,backendAvx512,backendNeon]:
+      doAssert strictTrajectory(backend,n,cfg,float32)==ref32
+      doAssert strictTrajectory(backend,n,cfg,float64)==ref64
+      strictChecks+=2
+for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+  strictRollback(backend,float32)
+  strictRollback(backend,float64)
+# Mixed precision remains on the prior reference even for vector-sized owners.
+let largeMixed=newTypedParameter("largeMixed",onesOf[float64]([65]),
+  parameterPrecision(dtFloat16,dtFloat64,dtFloat64,dtFloat32,dtFloat64))
+let mixedOpt=newTypedOptimizer(typedAdamWConfig(),[largeMixed])
+largeMixed.accumulateGrad(onesOf[float64]([65]))
+doAssert mixedOpt.step().status==typedApplied
+doAssert lastTypedStepStats().nativeCoefficients==0 and lastTypedStepStats().scalarCoefficients==65
+echo "PASS strict optimizer: ",strictChecks," exact snapshot trajectories; vector/tail, mixed fallback, global rollback, zero tensor allocations"

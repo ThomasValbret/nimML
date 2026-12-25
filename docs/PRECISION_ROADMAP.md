@@ -447,3 +447,17 @@ Ne pas relancer 1533 : ses preuves restent valides pour son SHA.
   typed policies, running statistics, numeric cancellation/variance
   adversaries; measure optimizer scalar bottleneck and specialize if
   supported by same-contract timings. No automatic dtype demotion.
+
+## Lot 51-CPU — regroupement des optimisations 51C/51D
+
+Un seul lot CPU (demande de Quentin) indépendant des nouvelles fonctions
+51B : spécialisation homogène SGD/AdamW et tuilage SIMD strict FP32/64 avec
+parallélisme par cellules complètes, sans changement du contrat de précision.
+Voir [contrat, tests et comparaison avant/après](TYPED_CPU_OPTIMIZATION.md).
+Les traces d'entraînement 51A restent bit-identiques ; les chemins mixtes,
+compacts, petits et scalaires de référence sont conservés. Comparaison réelle
+sur même hôte à la source 51A : jusqu'à 3,23x sur le temps complet des formes
+mesurées et 33,14x sur le step FP32, pas de prétention à une supériorité
+universelle face à PyTorch. Validation native ARM et nouveau comparatif torch
+à la CI. 51B reste ensuite normalisations/pertes stables ; poursuivre la
+qualification des formes réelles, contre le même contrat numérique.

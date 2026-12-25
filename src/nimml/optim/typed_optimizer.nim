@@ -3,6 +3,8 @@
 import std/[math, tables, json, strutils]
 import ../core/[tensor, dtype]
 import ../ops/typed_reduce
+import ../backend/dispatch
+import ../backend/precision/strict_optimizer
 
 type
   TypedBuffer = object
@@ -41,6 +43,11 @@ type
     config: TypedOptimizerConfig
     slots: seq[TypedSlot]
 
+  TypedStepStats* = object
+    ## Counts coefficients on successfully preflighted owners (not both passes).
+    isa*: CpuIsa
+    nativeCoefficients*, scalarCoefficients*: int ## dispatched kernel (including tail) vs Nim reference
+
   TypedStepStatus* = enum typedApplied, typedNoGradient, typedSkippedNonFinite
   TypedStepResult* = object
     status*: TypedStepStatus
@@ -57,6 +64,9 @@ type
     generation: uint64
     consumed: bool
     value: TensorOf[F]
+
+var lastStepStats {.threadvar.}: TypedStepStats
+proc lastTypedStepStats*(): TypedStepStats = lastStepStats
 
 const
   wide = {dtFloat32, dtFloat64}
@@ -356,7 +366,7 @@ proc momentAs*[F](o: TypedOptimizer; p: TypedParameter; second: bool;
   fail("unbound typed parameter")
 
 proc passOwner[F: SomeFloat](s: var TypedSlot; c: TypedOptimizerConfig;
-    lossScale, divisor: float64; commit: bool; _: typedesc[F]): bool =
+    lossScale, divisor: float64; commit: bool; dispatch: StrictOptDispatch; _: typedesc[F]): bool =
   let p = s.owner
   let scale = F(lossScale)
   let divv = F(divisor)
@@ -372,6 +382,24 @@ proc passOwner[F: SomeFloat](s: var TypedSlot; c: TypedOptimizerConfig;
   let t = F(s.steps + 1'u64)
   let bc1 = if hasV: F(1)-pow(b1,t) else: F(1)
   let bc2 = if hasV: F(1)-pow(b2,t) else: F(1)
+  # All five types must match, even storage: otherwise the reference path
+  # must validate the declared intermediate roundings and compact overflow.
+  let kernel = (when F is float32: dispatch.f32 else: dispatch.f64)
+  if p.count >= 32 and strictParameter(p,F) and kernel != nil:
+    template ptrOf(b: TypedBuffer): pointer =
+      (when F is float32: cast[pointer](b.f32.basePtr)
+       else: cast[pointer](b.f64.basePtr))
+    let mode = if hasV: 2.cint elif hasM: 1.cint else: 0.cint
+    let mp = if hasM: ptrOf(s.m) else: nil
+    let vp = if hasV: ptrOf(s.v) else: nil
+    result = kernel(ptrOf(p.master),ptrOf(p.gradient),mp,vp,p.count.int64,
+                    mode,cint(ord(commit)),float64(scale),float64(divv),
+                    float64(lr),float64(wd),float64(mom),float64(b1),float64(b2),
+                    float64(eps),float64(bc1),float64(bc2)) != 0
+    if not commit and result:
+      lastStepStats.isa = dispatch.isa
+      lastStepStats.nativeCoefficients += p.count
+    return
   for i in 0..<p.count:
     let w = F(p.master.read(i))
     var g = (F(p.gradient.read(i))/scale)/divv
@@ -400,6 +428,7 @@ proc passOwner[F: SomeFloat](s: var TypedSlot; c: TypedOptimizerConfig;
       if hasV: s.v.write(i,v)
       p.master.write(i,master)
       if p.precision.master != p.precision.storage: p.value.write(i,value)
+  if not commit: lastStepStats.scalarCoefficients += p.count
   true
 
 proc step*(o: TypedOptimizer; lossScale = 1.0; divisor = 1.0;
@@ -408,15 +437,22 @@ proc step*(o: TypedOptimizer; lossScale = 1.0; divisor = 1.0;
   ## scratch, no allocation or state mutation before global preflight passes.
   if not finite(lossScale) or lossScale <= 0 or not finite(divisor) or divisor <= 0:
     fail("lossScale and divisor must be finite and positive")
+  lastStepStats = TypedStepStats(isa:isaScalar)
+  var eligible = false
   for s in o.slots:
-    if s.owner.readPins != 0: fail("typed optimizer: parameter is read-pinned")
+    let p = s.owner
+    if p.readPins != 0: fail("typed optimizer: parameter is read-pinned")
+    if p.trainable and p.pending and p.count>=32 and
+        (strictParameter(p,float32) or strictParameter(p,float64)):
+      eligible = true
+  let dispatch = if eligible: strictOptDispatch() else: StrictOptDispatch(isa:isaScalar)
   for s in o.slots.mitems:
     let p = s.owner
     if not p.trainable or not p.pending: continue
     if s.steps == high(uint64) or p.generation == high(uint64): fail("typed step counter overflow")
     let ok = if p.precision.compute == dtFloat32:
-      passOwner(s,o.config,lossScale,divisor,false,float32)
-    else: passOwner(s,o.config,lossScale,divisor,false,float64)
+      passOwner(s,o.config,lossScale,divisor,false,dispatch,float32)
+    else: passOwner(s,o.config,lossScale,divisor,false,dispatch,float64)
     if not ok: return TypedStepResult(status:typedSkippedNonFinite,failedKey:p.key)
     inc result.updated
   if result.updated == 0: return TypedStepResult(status:typedNoGradient)
@@ -424,8 +460,8 @@ proc step*(o: TypedOptimizer; lossScale = 1.0; divisor = 1.0;
     let p = s.owner
     if not p.trainable or not p.pending: continue
     let committed = if p.precision.compute == dtFloat32:
-      passOwner(s,o.config,lossScale,divisor,true,float32)
-    else: passOwner(s,o.config,lossScale,divisor,true,float64)
+      passOwner(s,o.config,lossScale,divisor,true,dispatch,float32)
+    else: passOwner(s,o.config,lossScale,divisor,true,dispatch,float64)
     doAssert committed
     inc s.steps
     inc p.generation
