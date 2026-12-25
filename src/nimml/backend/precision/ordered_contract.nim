@@ -17,7 +17,7 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     (defined(gcc) or defined(clang)):
   import std/os
   const path = currentSourcePath().parentDir / "ordered_contract.c"
-  {.compile: path.}
+  {.compile(path, "-ffp-contract=off -fno-fast-math").}
   template declaration(name: untyped) =
     proc name(dst, broadcast, lanes: pointer;
         k, broadcastStep, kStep, laneStep, dstStep: int64;
@@ -78,24 +78,39 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
   when defined(amd64):
     tileDeclaration(nml_strict_avx2_f32)
     tileDeclaration(nml_strict_avx2_f64)
+    tileDeclaration(nml_accurate_avx2_f32)
+    tileDeclaration(nml_accurate_avx2_f64)
     tileDeclaration(nml_strict_avx512_f32)
     tileDeclaration(nml_strict_avx512_f64)
+    tileDeclaration(nml_accurate_avx512_f32)
+    tileDeclaration(nml_accurate_avx512_f64)
   else:
     tileDeclaration(nml_strict_neon_f32)
     tileDeclaration(nml_strict_neon_f64)
+    tileDeclaration(nml_accurate_neon_f32)
+    tileDeclaration(nml_accurate_neon_f64)
 
-proc strictTileDispatch*(wide: bool): StrictTileDispatch =
+proc strictTileDispatch*(wide: bool; accurate=false): StrictTileDispatch =
   when not defined(nimmlForceScalar):
     let isa = resolveForcedIsa(activeIsa())
     when defined(amd64) and (defined(gcc) or defined(clang)):
       if isa == isaAvx512Fma:
-        return StrictTileDispatch(isa:isa,lanes:(if wide: 8 else: 16),
-          kernel:(if wide: nml_strict_avx512_f64 else: nml_strict_avx512_f32))
+        return StrictTileDispatch(isa:isa,lanes:(if wide or accurate: 8 else: 16),
+          kernel:(if accurate:
+                     (if wide:nml_accurate_avx512_f64 else:nml_accurate_avx512_f32)
+                  else:
+                     (if wide:nml_strict_avx512_f64 else:nml_strict_avx512_f32)))
       if isa == isaAvx2Fma:
-        return StrictTileDispatch(isa:isa,lanes:(if wide: 4 else: 8),
-          kernel:(if wide: nml_strict_avx2_f64 else: nml_strict_avx2_f32))
+        return StrictTileDispatch(isa:isa,lanes:(if wide or accurate: 4 else: 8),
+          kernel:(if accurate:
+                     (if wide:nml_accurate_avx2_f64 else:nml_accurate_avx2_f32)
+                  else:
+                     (if wide:nml_strict_avx2_f64 else:nml_strict_avx2_f32)))
     when (defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
       if isa == isaNeon:
-        return StrictTileDispatch(isa:isa,lanes:(if wide: 2 else: 4),
-          kernel:(if wide: nml_strict_neon_f64 else: nml_strict_neon_f32))
+        return StrictTileDispatch(isa:isa,lanes:(if wide or accurate: 2 else: 4),
+          kernel:(if accurate:
+                     (if wide:nml_accurate_neon_f64 else:nml_accurate_neon_f32)
+                  else:
+                     (if wide:nml_strict_neon_f64 else:nml_strict_neon_f32)))
   StrictTileDispatch(isa:isaScalar)

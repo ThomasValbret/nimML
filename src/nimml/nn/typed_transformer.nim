@@ -10,6 +10,7 @@ import ../data/rng
 
 type
   TypedFfnActivation* = enum tfaRelu, tfaGelu
+  TypedGradientProducts* = enum tgpRounded, tgpAccurate, tgpAffineOnly, tgpNormOnly
   TypedTransformerConfig* = object
     d*, heads*, kvHeads*, hidden*: int
     causal*: bool
@@ -17,6 +18,7 @@ type
     epsilon*, ropeBase*: float64  ## ropeBase=0 disables RoPE
     activation*: TypedFfnActivation
     gradientAccumulation*:TypedGradientAccumulation
+    gradientProducts*:TypedGradientProducts ## affine and normalization VJP; no forward change
   TypedAffineSpec* = object
     weight*, bias*: TypedParameter ## bias optional
   TypedNormSpec* = object
@@ -82,10 +84,10 @@ func finite[F:SomeFloat](x:F):bool {.inline.} =
 
 proc typedTransformerConfig*(d,heads,hidden:int; kvHeads=0; causal=true;
     window=0; epsilon=1e-5; ropeBase=10000.0;
-    activation=tfaGelu;gradientAccumulation=tgaCompensated):TypedTransformerConfig =
+    activation=tfaGelu;gradientAccumulation=tgaCompensated;gradientProducts=tgpRounded):TypedTransformerConfig =
   TypedTransformerConfig(d:d,heads:heads,kvHeads:(if kvHeads==0:heads else:kvHeads),
     hidden:hidden,causal:causal,window:window,epsilon:epsilon,ropeBase:ropeBase,
-    activation:activation,gradientAccumulation:gradientAccumulation)
+    activation:activation,gradientAccumulation:gradientAccumulation,gradientProducts:gradientProducts)
 
 proc checkedConfig[F:SomeFloat](c:TypedTransformerConfig; _:typedesc[F]) =
   when not (F is float32 or F is float64):
@@ -392,19 +394,22 @@ proc residualGradient3[F:SomeFloat](a,b,c:TensorOf[F];accumulation:TypedGradient
 
 proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
     x,g:TensorOf[F];grads:var seq[TensorOf[F]]):TensorOf[F] =
+  let accurate=m.cfg.gradientProducts in {tgpAccurate,tgpAffineOnly}
   if m.owners[s.w].isTrainable:
-    let dw=if s.transpose: matmulAs(unsafeTranspose(g),x,F,F,F)
-           else: matmulAs(unsafeTranspose(x),g,F,F,F)
+    let a=if s.transpose:unsafeTranspose(g) else:unsafeTranspose(x)
+    let b=if s.transpose:x else:g
+    let dw=if accurate:matmulProductAccurate(a,b) else:matmulAs(a,b,F,F,F)
     stage(grads,s.w,dw)
   if s.b>=0 and m.owners[s.b].isTrainable:
     let db=gradientRowSum(g)
     stage(grads,s.b,db)
-  result=readParameterMatmul(r[s.w],g,not s.transpose)
+  result=readParameterMatmul(r[s.w],g,not s.transpose,accurateProducts=accurate)
   ensureFinite(result)
 
 proc normVjp[F:SomeFloat](m:TypedTransformer[F];s:Norm;cache:TypedNormCache[F];
     g:TensorOf[F];grads:var seq[TensorOf[F]]):TensorOf[F] =
-  let back=typedNormBackward(cache,g)
+  let back=if m.cfg.gradientProducts in {tgpAccurate,tgpNormOnly}:typedNormBackwardAccurate(cache,g)
+           else:typedNormBackward(cache,g)
   if m.owners[s.gamma].isTrainable: stage(grads,s.gamma,back.dGamma)
   if m.owners[s.beta].isTrainable: stage(grads,s.beta,back.dBeta)
   back.dx
@@ -679,7 +684,7 @@ proc typedLanguageCheckpoint*[F:SomeFloat](m:TypedLanguageModel[F];o:TypedOptimi
   result= %*{"schema":"nimml-typed-language/v1","dtype":ord(dtypeOf(F)),
     "config":{"d":c.d,"heads":c.heads,"kvHeads":c.kvHeads,"hidden":c.hidden,
       "causal":c.causal,"window":c.window,"epsilon":c.epsilon,"ropeBase":c.ropeBase,
-      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation)},"maxTokens":m.maxTokens,
+      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts)},"maxTokens":m.maxTokens,
     "embedding":key(m.embedding),"blocks":blocks,"finalNorm":nor(m.finalNorm),
     "head":aff(m.head),"tied":m.head.transpose,"optimizer":typedSnapshot(o)}
 
@@ -707,10 +712,13 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let ga=if c.hasKey("gradientAccumulation"):field(c,"gradientAccumulation",{JInt}).getInt(-1) else:ord(tgaNative)
   if ga<ord(low(TypedGradientAccumulation)) or ga>ord(high(TypedGradientAccumulation)):
     invalid("typed LM checkpoint gradient accumulation")
+  let gp=if c.hasKey("gradientProducts"):field(c,"gradientProducts",{JInt}).getInt(-1) else:ord(tgpRounded)
+  if gp<ord(low(TypedGradientProducts)) or gp>ord(high(TypedGradientProducts)):
+    invalid("typed LM checkpoint gradient products")
   let cfg=TypedTransformerConfig(d:c["d"].getInt(),heads:c["heads"].getInt(),
     kvHeads:c["kvHeads"].getInt(),hidden:c["hidden"].getInt(),causal:c["causal"].getBool(),
     window:c["window"].getInt(),epsilon:c["epsilon"].getFloat(),ropeBase:c["ropeBase"].getFloat(),
-    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga))
+    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp))
   checkedConfig(cfg,F)
   let o=restoreTypedOptimizer(field(j,"optimizer",{JObject}))
   var byKey=initTable[string,TypedParameter]()

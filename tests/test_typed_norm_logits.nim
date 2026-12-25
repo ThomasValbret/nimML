@@ -67,6 +67,7 @@ proc normCases[F:SomeFloat](_:typedesc[F]) =
       let r=typedLayerNormForward(view,g,b,eps)
       checkArray(ajson(r.output),c["oracle"]["output"],c["name"].getStr() & " output",F)
       checkGrad(typedNormBackward(r.cache,strided(dy)),c,F)
+      checkGrad(typedNormBackwardAccurate(r.cache,strided(dy)),c,F)
       let y=typedLayerNormForward(view,g,b,eps,false)
       doAssert y.cache==nil and ajson(y.output)==ajson(r.output)
     let xt=x.to(F); let gt=g.to(F); let bt=b.to(F)
@@ -91,6 +92,7 @@ proc normCases[F:SomeFloat](_:typedesc[F]) =
     let r=typedBatchNormForward(state,strided(x),g,b,training)
     checkArray(ajson(r.output),c["oracle"]["output"],"BN output",F)
     checkGrad(typedNormBackward(r.cache,strided(dy)),c,F)
+    checkGrad(typedNormBackwardAccurate(r.cache,strided(dy)),c,F)
     if i==0: first=r.cache; firstDy=dy
     let stats=state.runningStats
     checkArray(ajson(stats.mean),c["runningMean"],"BN mean",F)

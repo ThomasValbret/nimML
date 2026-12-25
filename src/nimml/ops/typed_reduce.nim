@@ -7,6 +7,9 @@ import ../backend/cpu_features
 import ../parallel/pool
 import ../backend/precision/[ordered_contract, compact_contract]
 
+when defined(gcc) or defined(clang):
+  {.localPassC: "-ffp-contract=off -fno-fast-math".}
+
 type
   TypedMoments*[F] = object
     count*: int
@@ -232,6 +235,26 @@ proc contractCell[A,B,C,F](ap: ptr UncheckedArray[A]; bp: ptr UncheckedArray[B];
       scaled.addTerm(termAt(p)/scale)
     result = scaled.value * scale
 
+proc fusedResidual(a,b,c:float64):float64 {.importc:"fma",header:"<math.h>",raises:[],gcsafe.}
+
+proc accurateCell[F:SomeFloat](ap,bp:ptr UncheckedArray[F];
+    ai,bi,astep,bstep,k:int):F {.inline.} =
+  when F is float32:
+    # Each binary32 product is exactly representable in binary64.
+    result=F(contractCell[F,F,float64,float64](ap,bp,ai,bi,astep,bstep,k,0.0,float64))
+  else:
+    var acc:Compensated[float64]
+    for p in 0..<k:
+      let a=ap[ai+p*astep];let b=bp[bi+p*bstep]
+      let product=separateProduct(a,b)
+      acc.addTerm(product)
+      acc.correction+=fusedResidual(a,b,-product)
+    result=acc.value
+    if not finite(result):
+      # Preserve the established overflow replay/nonfinite contract;
+      # no claim of recovering products already overflowing binary64.
+      result=contractCell[F,F,F,F](ap,bp,ai,bi,astep,bstep,k,F(0),F)
+
 const maxStrictTasks = 32
 const strictTileWork = 16384.0 # avoid dispatch/closure overhead for tiny contractions
 const strictParallelWork = 1048576.0 # complete-cell work, never split K
@@ -239,7 +262,7 @@ const strictWorkPerTask = 262144.0
 
 proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
     ao,bo,m,k,n,ar,ac,br,bc: int; add: bool;
-    dispatch: StrictTileDispatch): TypedContractionStats =
+    dispatch: StrictTileDispatch; accurate=false): TypedContractionStats =
   ## Raw validated pointers only in the worker closure, no owner mutation
   ## or tensor allocation. One worker owns a complete output cell and all
   ## its K terms; exceptional cells replay against the unchanged initial C.
@@ -247,7 +270,8 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
   let alongN = n >= lanes and (bc == 1 or ar != 1 or m < lanes)
   let outer = if alongN: m else: n
   let inner = if alongN: n else: m
-  let outerBlocks = (outer-1) div 4+1
+  let rowTile = if accurate:2 else:4
+  let outerBlocks = (outer-1) div rowTile+1
   let innerBlocks = (inner-1) div lanes+1
   let work = float64(m)*float64(n)*float64(k)
   let cap = if work >= strictParallelWork:
@@ -274,12 +298,15 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
       template scalar(i,j: int) =
         block:
           let ci = i*n+j
-          cp[ci] = contractCell[F,F,F,F](ap,bp,ao+i*ar,bo+j*bc,ac,br,k,
-            (if add: cp[ci] else:F(0)),F)
+          if accurate:
+            cp[ci]=accurateCell(ap,bp,ao+i*ar,bo+j*bc,ac,br,k)
+          else:
+            cp[ci] = contractCell[F,F,F,F](ap,bp,ao+i*ar,bo+j*bc,ac,br,k,
+              (if add: cp[ci] else:F(0)),F)
           inc stat.scalarCells
       for ob in o0..<oEnd:
-        let o = ob*4
-        let rows = min(4,outer-o)
+        let o = ob*rowTile
+        let rows = min(rowTile,outer-o)
         for ib in i0..<iEnd:
           let j = ib*lanes
           let count = min(lanes,inner-j)
@@ -475,6 +502,32 @@ proc matmulAs*[A,B,C,F,R](a: TensorOf[A]; b: TensorOf[B];
   let sh = contractionShape(a,b,false)
   result = emptyOf[R](sh)
   contractInto(result,a,b,C,F,false,false)
+
+proc matmulProductAccurate*[F:SomeFloat](a,b:TensorOf[F]):TensorOf[F] =
+  ## Same storage/output dtype, explicit higher precision of each product:
+  ## FP32 widens operands to FP64, FP64 recovers rounded product residual.
+  ## No widened tensor or extra output allocation. Existing matmulAs is
+  ## unchanged; this is a distinct opt-in numerical contract.
+  requireArithmetic(F)
+  let sh=contractionShape(a,b,false)
+  result=emptyOf[F](sh)
+  let m=sh[0];let n=sh[1];let k=a.shape[1]
+  lastContraction=TypedContractionStats(isa:isaScalar)
+  if m==0 or n==0:return
+  if k==0:
+    for i in 0..<result.numel:result.basePtr[i]=F(0)
+    return
+  let ap=a.unsafeStorage.data;let bp=b.unsafeStorage.data;let cp=result.basePtr
+  let ar=a.strides[0];let ac=a.strides[1];let br=b.strides[0];let bc=b.strides[1]
+  if k>=8 and float64(m)*float64(n)*float64(k)>=strictTileWork:
+    let dispatch=strictTileDispatch(F is float64,accurate=true)
+    if dispatch.kernel!=nil and (m>=dispatch.lanes or n>=dispatch.lanes):
+      lastContraction=strictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,false,dispatch,accurate=true)
+      return
+  for i in 0..<m:
+    for j in 0..<n:
+      cp[i*n+j]=accurateCell(ap,bp,a.offset+i*ar,b.offset+j*bc,ac,br,k)
+  lastContraction.scalarCells=m*n
 
 proc matvecAs*[A,B,C,F,R](a: TensorOf[A]; b: TensorOf[B];
     compute: typedesc[C]; accumulate: typedesc[F]; output: typedesc[R]): TensorOf[R] =

@@ -243,6 +243,79 @@ proc typedNormBackward*[F: SomeFloat](cache: TypedNormCache[F];
     result.dGamma.basePtr[j]=checkedValue(dgamma[j].value)
     result.dBeta.basePtr[j]=checkedValue(dbeta[j].value)
 
+proc normFma(a,b,c:float64):float64 {.importc:"fma",header:"<math.h>",raises:[],gcsafe.}
+proc normProduct(a,b:float64):float64 {.inline.} =
+  var rounded {.volatile.}:float64=a*b
+  rounded
+
+proc addProduct(s:var NormSum[float64];a,b:float64) {.inline.} =
+  let prod=normProduct(a,b)
+  s.add(prod)
+  s.add(normFma(a,b,-prod))
+
+proc typedNormBackwardAccurate*[F:SomeFloat](cache:TypedNormCache[F];
+    upstream:TensorOf[F]):TypedNormGradients[F] =
+  ## Same cached forward and output dtype. Full FP64 working arithmetic
+  ## for FP32, and explicit product residuals for FP64. Only O(features)
+  ## working state, never a promoted activation tensor. Exceptional
+  ## intermediate overflow replays the established normalization VJP.
+  requireFloat(F)
+  raw(upstream)
+  if cache==nil or cache.xhat==nil or cache.gamma==nil or cache.invStd==nil or
+      upstream.shape!=cache.xhat.shape:
+    raise newException(TensorError,"typed normalization backward cache/shape mismatch")
+  let n=upstream.shape[0];let c=upstream.shape[1]
+  let pg=upstream.basePtr;let s0=upstream.strides[0];let s1=upstream.strides[1]
+  let ph=cache.xhat.basePtr;let gamma=cache.gamma.basePtr
+  let groups=if cache.byFeature:c else:n
+  let width=if cache.byFeature:n else:c
+  result.dx=emptyOf[F](upstream.shape)
+  result.dGamma=emptyOf[F]([c]);result.dBeta=emptyOf[F]([c])
+  var dgamma=newSeq[NormSum[float64]](c);var dbeta=newSeq[NormSum[float64]](c)
+  for group in 0..<groups:
+    var hsum,hxsum:NormSum[float64]
+    for k in 0..<width:
+      let i=if cache.byFeature:k else:group
+      let j=if cache.byFeature:group else:k
+      let dy=float64(checkedValue(pg[i*s0+j*s1]))
+      let xh=float64(ph[i*c+j]);let ga=float64(gamma[j])
+      dgamma[j].addProduct(dy,xh);dbeta[j].add(dy)
+      if not cache.fixedStats:
+        let h=normProduct(dy,ga)
+        let he=normFma(dy,ga,-h)
+        hsum.add(h);hsum.add(he)
+        hxsum.addProduct(h,xh);hxsum.addProduct(he,xh)
+    let mh=hsum.value/float64(width)
+    let mhx=hxsum.value/float64(width)
+    if not finite(mh) or not finite(mhx):
+      result=TypedNormGradients[F]()
+      return typedNormBackward(cache,upstream)
+    let inv=float64(cache.invStd.basePtr[group])
+    for k in 0..<width:
+      let i=if cache.byFeature:k else:group
+      let j=if cache.byFeature:group else:k
+      let dy=float64(pg[i*s0+j*s1]);let ga=float64(gamma[j])
+      let h=normProduct(dy,ga)
+      var dx:float64
+      if cache.fixedStats:
+        dx=normFma(normFma(dy,ga,-h),inv,h*inv)
+      else:
+        var center:NormSum[float64]
+        center.add(h);center.add(normFma(dy,ga,-h))
+        center.add(-mh);center.addProduct(-float64(ph[i*c+j]),mhx)
+        dx=center.value*inv
+      let d=F(dx)
+      if not finite(d):
+        result=TypedNormGradients[F]()
+        return typedNormBackward(cache,upstream)
+      result.dx.basePtr[i*c+j]=d
+  for j in 0..<c:
+    let dg=F(dgamma[j].value);let db=F(dbeta[j].value)
+    if not finite(dg) or not finite(db):
+      result=TypedNormGradients[F]()
+      return typedNormBackward(cache,upstream)
+    result.dGamma.basePtr[j]=dg;result.dBeta.basePtr[j]=db
+
 proc attachNorm[F: SomeFloat](r: TypedNormForward[F]; x,gamma,beta: TensorOf[F]) =
   let cache=r.cache
   makeOp(r.output,@[x,gamma,beta],proc(g: TensorOf[F]) {.gcsafe.} =
