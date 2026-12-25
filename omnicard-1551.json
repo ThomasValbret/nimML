@@ -1,0 +1,39 @@
+{
+  "number": 1551,
+  "version": "ed5d72d38a51e0a112c4d83472f59ecb390e9d70",
+  "commands": [
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot57"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
