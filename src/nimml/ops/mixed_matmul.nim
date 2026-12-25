@@ -1,6 +1,12 @@
-## Scalar CPU oracle: read compact operands directly, multiply/accumulate in FP32.
+## Compact CPU contraction: read compact operands directly, multiply/accumulate in FP32.
 ## No temporary full-size FP32 expansion. Supports strided matrices.
 import ../core/[tensor, float16]
+import ../backend/precision/compact_contract
+import ../backend/cpu_features
+
+var lastReduced {.threadvar.}: CompactStats
+
+proc lastReducedContractionStats*(): CompactStats = lastReduced
 
 proc matmulReduced*[A,B](a: TensorOf[A]; b: TensorOf[B]): Tensor =
   when not ((A is Float16 or A is BFloat16 or A is float32) and
@@ -14,18 +20,25 @@ proc matmulReduced*[A,B](a: TensorOf[A]; b: TensorOf[B]): Tensor =
   let m = a.shape[0]
   let k = a.shape[1]
   let n = b.shape[1]
-  result = zeros([m,n])
-  if m == 0 or n == 0 or k == 0: return
-  let ap = a.basePtr
-  let bp = b.basePtr
+  lastReduced = CompactStats(isa:isaScalar)
+  result = empty([m,n])
+  if m == 0 or n == 0: return
+  if k == 0:
+    for i in 0..<result.numel: result.basePtr[i] = 0
+    return
+  let ap = a.unsafeStorage.data
+  let bp = b.unsafeStorage.data
   let cp = result.basePtr
   let ar = a.strides[0]
   let ac = a.strides[1]
   let br = b.strides[0]
   let bc = b.strides[1]
-  for i in 0..<m:
-    for j in 0..<n:
+  template scalarCell(i,j: int) =
+    block:
       var acc = 0.0'f32
       for p in 0..<k:
-        acc += toFloat32(ap[i*ar+p*ac]) * toFloat32(bp[p*br+j*bc])
+        var product {.volatile.}: float32 =
+          toFloat32(ap[a.offset+i*ar+p*ac]) * toFloat32(bp[b.offset+p*br+j*bc])
+        acc += product
       cp[i*n+j] = acc
+  compactContraction(lastReduced,result,a,b,m,k,n,ar,ac,br,bc,false,false,scalarCell)

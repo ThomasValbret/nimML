@@ -19,11 +19,10 @@ let compact = precisionSpec(dtFloat16, dtBFloat16,
 let policy = withPrecisionOverride(legacy, precisionMatmul, compact)
 let a = ones([2, 3]).to(Float16)
 let b = ones([3, 4]).to(BFloat16)
-let c = matmulPrecision(a, b, policy)  # TensorF32; existing compact scalar kernel
+let c = matmulPrecision(a, b, policy)  # TensorF32; compact CPU kernel
 doAssert c.shape == @[2, 4] and c[0, 0] == 3'f32
 let requested64 = newPrecisionPolicy(uniformPrecision(dtFloat64))
-# Valid request, not implemented: precisionCapability(..., dtFloat64 spec)
-# reports precisionUnavailable; attempting to execute raises PrecisionError.
+# Explicit FP64 storage, arithmetic and output; use matmulPrecisionAs.
 ```
 
 The `precisionSpec` fields are exact dtypes (not cast instructions). Layer
@@ -31,7 +30,7 @@ override is a caller-supplied `Option[PrecisionSpec]`: operation override >
 layer override > policy default, constrained by the allowed set. The actual
 operand dtypes must match. No silent downcast, promotion, precision fallback,
 or gradient detachment. `requiresSeparateProduct` forbids legacy fused
-arithmetic; no separately-rounded product kernel is registered yet. Policy
+arithmetic; the typed compensated contract uses separately rounded products. Policy
 resolution returns a value with requested spec, source, phase and kernel
 family. It does not choose hardware ISA, predict error or perform an
 allocation. Calls with tracked tensors or unsupported backward requests fail.
@@ -41,9 +40,10 @@ calibration are future lots; current explicit calls are raw forward only.
 | Operation | Requested storage/compute/acc/output | Registered path |
 |---|---|---|
 | matmul | F32 + F32 / F32 / F32 / F32 | Existing `matmul`, hardware runtime dispatcher; scalar tails |
-| matmul | F16/BF16/F32 operands, at least one compact, compute/acc/output F32 | Existing `matmulReduced`, scalar, no full F32 expansion |
+| matmul | F16/BF16/F32 operands, at least one compact, compute/acc/output F32 | `matmulReduced`, compact CPU SIMD or scalar, no full F32 expansion |
 | sum/dot | F32 storage/compute/acc/output | Existing `sum`/`dot` (scalar or runtime SIMD) |
-| any | F64 output/compute, or wide F64 accumulation | Unavailable in this registry |
+| matmul/matvec | Explicit F32/F64 compute, accumulator and output | Typed compensated contractions; SIMD for supported contracts, otherwise scalar |
+| typed reductions | Explicit F32/F64 compute and supported accumulator | Typed scalar contracts |
 | dense/norm/attention/optimizer; backward | all | Not registered here; historical FP32 training APIs unaffected |
 
 The distinction is important: an unregistered capability is not proof that
@@ -54,8 +54,8 @@ AVX-512 FP16, AVX-512 BF16, Linux ARM FP16/BF16, DotProd, SVE and cache
 information; preserves baseline dispatch. F16C converts, not native FP16
 arithmetic. Unsupported/unprobed platforms return false for new ARM flags.
 Linux ARM DotProd uses HWCAP ASIMDDP bit 20, not HWCAP2 bit 4 (SVE bitperm).
-CPUID leaf/subleaf checks and XCR0 guard x86 features. No new ISA-specific
-arithmetic or global compiler ISA flag is introduced in lot 44.
+CPUID leaf/subleaf checks and XCR0 guard x86 features. No global compiler ISA flag is introduced; lots 47–48 add isolated
+ISA-specific contractions.
 
 ## Memory and microbenchmarks
 
@@ -70,13 +70,14 @@ the existing matmul initializes all elements even when K=0.
 
 `tools/run_precision_policy.sh` runs release, bounds, sanitizer, scalar,
 isa or bench. The short benchmark executes the actual registered kernels
-on three fixed shapes, at one thread and both scalar/native F32 plus compact
-F16/BF16. Initialization, compilation and the exact dyadic FP64 scalar oracle
+on three fixed shapes, at one thread, across available scalar/native ISA
+profiles, F32 and compact F16/BF16, ordinary and compensated contracts. Initialization, compilation and the exact dyadic FP64 scalar oracle
 are outside the timed interval. Each variant has one first-call sample, two
 warmups and five warm samples; first call is not a cache-flushed machine.
 Raw CSV: wall ns, process CPU ns, input/peak allocator-accounted bytes,
 first-call error. The dispatch_isa field is the configured runtime ISA for
-legacy kernels (individual tails may be scalar); compact is scalar.
+legacy kernels (individual tails may be scalar); for compact and typed CPU
+contractions it is the observed ISA and the CSV includes native cell counts.
 No timing assertion or performance default is derived from these samples.
 FP64 execution or native half arithmetic is not simulated. Compare raw samples
 and dispersion on the same host; no claims about real-world error from this

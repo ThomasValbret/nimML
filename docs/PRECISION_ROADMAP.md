@@ -378,3 +378,18 @@ Ne pas relancer 1533 : ses preuves restent valides pour son SHA.
 - Lot 48 : conversion compacte vectorisée par bloc FP16/BF16,
   accumulation FP32, même méthodologie de mesure et contrôle des
   allocations. Ne pas promouvoir les halfs sans gain mesuré.
+
+### Lot 48 — compact conversion and FP32 accumulation
+
+- Compact FP16/BF16/F32 CPU GEMM/GEMV: F16C guarded independently,
+  portable vector widening fallback, NEON baseline, 4×64 stack panels,
+  fixed-K order and no full expansion. Ordinary and explicitly compensated
+  FP32 accumulation remain distinct. FP16/BF16 storage selection unchanged.
+- 1537 [7/7 passed at exact lot-47 SHA](https://github.com/ThomasValbret/Omnitest/blob/results/runs/run-20261225T050821-9c2e914319bd4357/report.md),
+  66.345 seconds of attempts, no retries. VPS warm medians (64×128×64,
+  FP64 compensated into, same contract): scalar 5.116 ms, AVX2 0.201 ms,
+  AVX-512 0.248 ms. 728 raw samples, no universal ISA winner. Exact-source
+  compact tests and matched-contract benchmarks are carried by the next card.
+- Next: use actual CPU measurements to choose small/large shape and ISA
+  thresholds; extend compact storage to widened FP64 products/accumulation
+  without changing the existing explicit arithmetic contracts.

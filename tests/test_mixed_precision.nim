@@ -129,6 +129,43 @@ block dense_modes:
       doAssert l.grads[0][0,0] == 0
   record("dense_precision_and_diff_modes",4)
 
+block dense_native_parity:
+  # Exercise the actual compact forward, dW and dX calls above SIMD width.
+  let referenceCtx = newExecutionContext(threads=1,backend=backendScalar,deterministic=true)
+  let nativeCtx = newExecutionContext(threads=1,backend=backendAuto,deterministic=true)
+  try:
+    for precision in [dpFloat16,dpBFloat16]:
+      let d1 = denseMixed(67,19,precision)
+      let d2 = denseMixed(67,19,precision)
+      let x = empty([17,67])
+      let gy = empty([17,19])
+      for i in 0..<d1.W.numel:
+        d1.W.basePtr[i]=float32(i mod 71-35)/31
+        d2.W.basePtr[i]=d1.W.basePtr[i]
+      for i in 0..<x.numel: x.basePtr[i]=float32(i mod 59-29)/13
+      for i in 0..<gy.numel: gy.basePtr[i]=float32(i mod 43-21)/19
+      var y1,y2,dx1,dx2: Tensor
+      withContext(referenceCtx):
+        let f=forwardCtx(d1,x)
+        y1=f.y
+        dx1=backwardCtx(d1,f.ctx,gy)
+        doAssert lastReducedContractionStats().nativeCells==0
+      withContext(nativeCtx):
+        let f=forwardCtx(d2,x)
+        y2=f.y
+        let stats=lastReducedContractionStats()
+        if stats.isa != isaScalar: doAssert stats.nativeCells>0
+        dx2=backwardCtx(d2,f.ctx,gy)
+      for pair in [(y1,y2),(dx1,dx2),(d1.grads[0],d2.grads[0])]:
+        for i in 0..<pair[0].numel:
+          doAssert cast[uint32](pair[0].basePtr[i])==cast[uint32](pair[1].basePtr[i])
+      # Bias reduction is a separate legacy operation; allow its own order.
+      for i in 0..<19: close(d1.grads[1][i],d2.grads[1][i])
+    record("native_dense_forward_dx_dw_parity",2)
+  finally:
+    shutdown(referenceCtx)
+    shutdown(nativeCtx)
+
 block overflow_skip:
   for mode in [dmManual,dmAutograd]:
     let l = denseMixed(1,1,dpFloat16)
