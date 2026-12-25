@@ -23,7 +23,7 @@ doAssert inputType(acc64) == dtFloat32 and accumulationType(acc64) == dtFloat64
 doAssert arithmeticType(wideProduct) == dtFloat64
 doAssert resolvePrecision(legacy, precisionMatmul, dtFloat32, dtFloat32).route ==
   precisionLegacyDispatch
-doAssert precisionCapability(precisionMatmul, mixed) == precisionCompactScalar
+doAssert precisionCapability(precisionMatmul, mixed) == precisionCompactCpu
 for op in PrecisionOperation:
   if op in {precisionMatmul,precisionMatvec}:
     doAssert precisionCapability(op, fp64) == precisionTypedCpu
@@ -36,7 +36,7 @@ doAssert precisionCapability(precisionSum, acc64) == precisionTypedScalar
 doAssert precisionCapability(precisionDot, wideProduct) == precisionTypedScalar
 doAssert precisionCapability(precisionMatmul,
   precisionSpec(dtFloat32,dtFloat32,dtFloat32,dtFloat32,dtFloat32,
-                separateProduct=true)) == precisionTypedScalar
+                separateProduct=true)) == precisionTypedCpu
 rejects: discard uniformPrecision(dtBool)
 rejects: discard uniformPrecision(dtInt64)
 rejects: discard newPrecisionPolicy(allowed={dtFloat32, dtInt32})
@@ -50,7 +50,7 @@ let plan = resolvePrecision(perOp, precisionMatmul, dtFloat16, dtBFloat16,
 doAssert plan.source == precisionOperationOverride and plan.spec == mixed
 let layerPlan = resolvePrecision(legacy, precisionMatmul, dtFloat16, dtBFloat16,
                                  layerSpec=some(mixed))
-doAssert layerPlan.source == precisionLayerOverride and layerPlan.route == precisionCompactScalar
+doAssert layerPlan.source == precisionLayerOverride and layerPlan.route == precisionCompactCpu
 doAssert resolvePrecision(legacy, precisionMatmul, dtFloat32, dtFloat32).source == precisionDefault
 rejects: discard resolvePrecision(perOp, precisionMatmul, dtFloat32, dtFloat32)
 rejects: discard resolvePrecision(legacy, precisionMatmul, dtFloat64, dtFloat64)

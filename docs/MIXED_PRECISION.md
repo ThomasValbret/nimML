@@ -80,3 +80,12 @@ bash tools/run_mixed_precision.sh sanitize
 
 The targeted Omnitest runner publishes observations, status, fixture SHA and
 source/toolchain provenance at proof depth 3. No raw private logs.
+
+### Compact CPU GEMM (lot 48)
+
+Reduced Linear forward/backward now share the runtime compact SIMD
+contraction. FP16/BF16 storage remains 16-bit, product and ordinary
+accumulation/output FP32, logical K order and independent scalar replay.
+No model/optimizer precision default is changed; see
+[precision contraction contracts](PRECISION_MATMUL.md) for dispatch,
+scratch bounds, and the separate explicitly compensated route.

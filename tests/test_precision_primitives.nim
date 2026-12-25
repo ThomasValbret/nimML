@@ -448,3 +448,139 @@ for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]
   compareBackend[float64,float64](backend,float64)
   compareBackend[float32,float32](backend,float32)
   compareBackend[float32,float64](backend,float64)
+
+# Lot 48: exhaust all compact input encodings on each supported decoder,
+# including portable F16 on x86 hosts with F16C. NaN payload may be quieted.
+import nimml/backend/precision/compact_contract
+import nimml/ops/mixed_matmul
+
+proc identical32(a,b: float32) =
+  if classify(a) == fcNan: doAssert classify(b) == fcNan
+  else: doAssert cast[uint32](a) == cast[uint32](b), $a & " != " & $b
+
+proc decodeAll(backend: BackendKind) =
+  let ctx = newExecutionContext(threads=1,backend=backend)
+  try:
+    withContext(ctx):
+      for hardwareHalf in [false,true]:
+        let d = compactDispatch(true,hardwareHalf)
+        if d.decode == nil: continue
+        var bits: array[16,uint16]
+        var decoded: array[16,float32]
+        for kind in [1.cint,2.cint]:
+          var i = 0
+          while i < 65536:
+            for l in 0..<d.lanes: bits[l]=uint16(i+l)
+            d.decode(addr decoded[0],addr bits[0],kind)
+            for l in 0..<d.lanes:
+              let expected = if kind == 1: toFloat32(Float16(bits[l]))
+                             else: toFloat32(BFloat16(bits[l]))
+              identical32(expected,decoded[l])
+            i += d.lanes
+        echo "PASS exhaustive compact decode ",d.isa," F16C=",d.nativeF16Conversion
+  finally: shutdown(ctx)
+
+func compactValue[T](x: float32): T =
+  when T is Float16: toFloat16(x)
+  elif T is BFloat16: toBFloat16(x)
+  else: x
+
+proc compareCompact[A,B](backend: BackendKind) =
+  const m=17
+  const k=67
+  const n=19
+  let scalarCtx=newExecutionContext(threads=1,backend=backendScalar,deterministic=true)
+  let nativeCtx=newExecutionContext(threads=1,backend=backend,deterministic=true)
+  let a=emptyOf[A]([m,k])
+  let b=emptyOf[B]([k,n])
+  for i in 0..<a.numel:
+    a.basePtr[i]=compactValue[A](float32((i*41+5) mod 73-36)/7'f32*pow(2'f32,float32(i mod 21-10)))
+  for i in 0..<b.numel:
+    b.basePtr[i]=compactValue[B](float32((i*29+11) mod 97-48)/9'f32*pow(2'f32,float32(i mod 17-8)))
+  b.basePtr[3*n+1]=compactValue[B](float32(Inf))
+  b.basePtr[7*n+2]=compactValue[B](float32(NaN))
+  when B is Float16: b.basePtr[4]=Float16(1'u16)
+  elif B is BFloat16: b.basePtr[4]=BFloat16(1'u16)
+  else: b.basePtr[4]=cast[float32](1'u32)
+  # Accumulator overflow recoverable by scaling, for storage with wide range.
+  when B isnot Float16:
+    for p in 0..<k: b.basePtr[p*n+3]=compactValue[B](0)
+    for p in 0..<3: a.basePtr[p]=compactValue[A](1)
+    b.basePtr[3]=compactValue[B](2e38'f32)
+    b.basePtr[n+3]=compactValue[B](2e38'f32)
+    b.basePtr[2*n+3]=compactValue[B](-2e38'f32)
+  let at=emptyOf[A]([k,m])
+  let bt=emptyOf[B]([n,k])
+  for i in 0..<m:
+    for p in 0..<k: at.basePtr[p*m+i]=a[i,p]
+  for p in 0..<k:
+    for j in 0..<n: bt.basePtr[j*k+p]=b[p,j]
+  let negative=unsafeTensorOf(b.unsafeStorage,[k,n],[-n,-1],k*n-1)
+  let broadcast=unsafeTensorOf(b.unsafeStorage,[k,n],[n,0],0)
+  let leftNeg=unsafeTensorOf(a.unsafeStorage,[m,k],[k,-1],k-1)
+  var nativeCount,replays: int
+  try:
+    for pair in [(a,b),(at.transpose,bt.transpose),(a,negative),(a,broadcast),(leftNeg,b)]:
+      let reference=emptyOf[float32]([m,n])
+      let actual=emptyOf[float32]([m,n])
+      for add in [false,true]:
+        for i in 0..<reference.numel:
+          reference.basePtr[i]=if i mod 11 == 0: -0'f32 else: float32(i mod 17-8)/3
+          actual.basePtr[i]=reference.basePtr[i]
+        withContext(scalarCtx):
+          matmulIntoAs(reference,pair[0],pair[1],float32,float32,add)
+          doAssert lastTypedContractionStats().nativeCells==0
+        withContext(nativeCtx):
+          let live=memoryUsed(nativeCtx)
+          matmulIntoAs(actual,pair[0],pair[1],float32,float32,add)
+          doAssert memoryUsed(nativeCtx)==live
+          let stats=lastTypedContractionStats()
+          doAssert stats.nativeCells+stats.scalarCells==m*n
+          nativeCount+=stats.nativeCells
+          replays+=stats.replayedCells
+        for i in 0..<actual.numel: identical32(reference.basePtr[i],actual.basePtr[i])
+      when A isnot float32 or B isnot float32:
+        var refReduced, gotReduced: Tensor
+        withContext(scalarCtx):
+          refReduced=matmulReduced(pair[0],pair[1])
+          doAssert lastReducedContractionStats().nativeCells==0
+        withContext(nativeCtx):
+          gotReduced=matmulReduced(pair[0],pair[1])
+          let stats=lastReducedContractionStats()
+          doAssert stats.nativeCells+stats.scalarCells==m*n
+          nativeCount+=stats.nativeCells
+          replays+=stats.replayedCells
+        for i in 0..<actual.numel: identical32(refReduced.basePtr[i],gotReduced.basePtr[i])
+    let v=emptyOf[B]([k])
+    for p in 0..<k: v.basePtr[p]=compactValue[B](float32(p mod 5-2)/3)
+    for left in [a,at.transpose,leftNeg]:
+      let refv=emptyOf[float32]([m])
+      let got=emptyOf[float32]([m])
+      withContext(scalarCtx): matvecIntoAs(refv,left,v,float32,float32)
+      withContext(nativeCtx):
+        matvecIntoAs(got,left,v,float32,float32)
+        let stats=lastTypedContractionStats()
+        doAssert stats.nativeCells+stats.scalarCells==m
+        nativeCount+=stats.nativeCells
+      for i in 0..<m: identical32(refv[i],got[i])
+    withContext(nativeCtx):
+      let d=compactDispatch(A is Float16 or B is Float16)
+      if d.kernel != nil: doAssert nativeCount>0 and replays>0
+      else: doAssert nativeCount==0 and replays==0
+    echo "PASS compact ",nativeCtx.isa," ",dtypeName(dtypeOf(A)),"/",dtypeName(dtypeOf(B)),
+      " finite SIMD cells=",nativeCount," replay=",replays
+  finally:
+    shutdown(scalarCtx)
+    shutdown(nativeCtx)
+
+for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+  decodeAll(backend)
+  compareCompact[Float16,Float16](backend)
+  compareCompact[Float16,BFloat16](backend)
+  compareCompact[Float16,float32](backend)
+  compareCompact[BFloat16,Float16](backend)
+  compareCompact[BFloat16,BFloat16](backend)
+  compareCompact[BFloat16,float32](backend)
+  compareCompact[float32,Float16](backend)
+  compareCompact[float32,BFloat16](backend)
+  compareCompact[float32,float32](backend)

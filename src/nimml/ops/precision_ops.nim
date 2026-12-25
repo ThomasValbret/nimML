@@ -44,7 +44,7 @@ proc matmulPrecisionAs*[A,B,R](a: TensorOf[A]; b: TensorOf[B];
       matmul(result,a,b)
       return
     else: raise newException(PrecisionError,"invalid F32 route")
-  if plan.route == precisionCompactScalar:
+  if plan.route in {precisionCompactScalar,precisionCompactCpu}:
     when R is float32 and
          (A is Float16 or A is BFloat16 or A is float32) and
          (B is Float16 or B is BFloat16 or B is float32) and

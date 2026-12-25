@@ -14,7 +14,7 @@ type
   PrecisionPhase* = enum
     precisionForward, precisionBackward
   PrecisionRoute* = enum
-    precisionUnavailable, precisionLegacyDispatch, precisionCompactScalar, precisionTypedScalar, precisionTypedCpu
+    precisionUnavailable, precisionLegacyDispatch, precisionCompactScalar, precisionTypedScalar, precisionTypedCpu, precisionCompactCpu
   PrecisionSource* = enum
     precisionDefault, precisionLayerOverride, precisionOperationOverride
   PrecisionSpec* = object
@@ -117,7 +117,12 @@ func precisionCapability*(op: PrecisionOperation; spec: PrecisionSpec;
         return precisionLegacyDispatch
       if spec.lhsType in {dtFloat32,dtFloat16,dtBFloat16} and
           spec.rhsType in {dtFloat32,dtFloat16,dtBFloat16}:
-        return precisionCompactScalar
+        return precisionCompactCpu
+    if spec.outputType == dtFloat32 and spec.computeType == dtFloat32 and
+        spec.accumulatorType == dtFloat32 and
+        spec.lhsType in {dtFloat32,dtFloat16,dtBFloat16} and
+        spec.rhsType in {dtFloat32,dtFloat16,dtBFloat16}:
+      return precisionTypedCpu
     if spec.outputType == dtFloat64 and spec.accumulatorType == dtFloat64 and
         ((spec.lhsType == dtFloat64 and spec.rhsType == dtFloat64 and spec.computeType == dtFloat64) or
          (spec.lhsType == dtFloat32 and spec.rhsType == dtFloat32)):

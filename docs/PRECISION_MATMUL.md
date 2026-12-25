@@ -193,3 +193,37 @@ universally fastest, so retain explicit context backend overrides and
 measure on the actual VPS before tuning automatic thresholds. No
 performance guarantee, cross-host comparison, PyTorch superiority,
 energy claim or automatic calibration is inferred from this run.
+
+## Lot 48 — compact CPU contraction
+
+The existing reduced linear layer / `matmulReduced` path keeps its
+uncompensated, logical-K FP32 accumulation; products are separately rounded
+(no FMA). The explicit typed path retains Neumaier compensation and scalar
+scaling replay. Both use a shared compact kernel for F16/BF16/F32 storage
+pairs with FP32 product, accumulator and output (typed path also accepts
+F32/F32). No change to FP64 routes or storage selection.
+
+- AVX2 (8 cells), AVX-512 (16), AArch64 NEON (4), hardware-validated dispatch
+  once per operation. F16C conversion only when CPUID/OS state permit it;
+  otherwise vector integer decode, including F16 subnormals. BF16 widening
+  is integer shift, not BF16 dot-product. No half-precision arithmetic.
+- Up to four rows share one decoded vector; only a 4×64 FP32 stack panel
+  (1024 bytes), plus fixed SIMD states/gathers. No full-size expansion,
+  heap scratch, persistent weight cache or extra output allocation.
+  Row/column orientation handles GEMV, transposes, signed/broadcast strides.
+- Complete lanes only; scalar for K < 8, insufficient output width, tails,
+  unsupported ISA/compiler, or nonfinite lanes. K order unchanged; no
+  reassociation. NaN payload may differ, classification is preserved.
+- `precisionCompactCpu` denotes the non-compensated kernel family, and
+  `precisionTypedCpu` the explicitly compensated family, not a promise of
+  SIMD. `lastReducedContractionStats()` / `lastTypedContractionStats()`
+  give actual ISA, finite native and scalar/replayed cells, F16C usage.
+
+Qualification: exhaustive 65,536 bit patterns for each compact format per
+available decoder (including the portable F16 path on F16C hardware),
+mixed pairs, K panels and output tails, exceptional/scaled replay,
+strided GEMM/GEMV, destination accumulation and memory accounting.
+Benchmarks keep identical storage and numerical contracts when comparing
+scalar and SIMD, report raw warm samples and actual native cells. ARM
+execution requires native CI/campaign evidence. No universal speedup or
+automatic precision demotion is implied.
