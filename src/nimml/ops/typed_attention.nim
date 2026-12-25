@@ -1,25 +1,43 @@
 ## FP32/FP64 scaled dot-product attention, grouped query and lazy KV pages.
 ## Layout [batch, head, token, feature]; no dense probability matrix.
 ## All arithmetic has the tensor dtype. Legacy AttentionLayer is unchanged.
-import std/math
+import std/[math, atomics]
 import ../core/[tensor, autograd]
 import ../parallel/pool
+import ../backend/precision/ordered_attention
+import ../backend/dispatch
 import ./typed_normalization
+
+# The reference and SIMD paths implement separately rounded operations.
+# Hosted toolchains can contract generated C by default (or a caller can
+# enable FMA globally); isolating this unit keeps scalar, vector and VJP
+# arithmetic consistent without changing the application's compiler flags.
+when defined(gcc) or defined(clang):
+  {.localPassC: "-ffp-contract=off -fno-fast-math".}
 
 const TypedAttentionTile* = 64
 
 type
+  TypedAttentionKernel* = enum takAuto, takScalar, takScoreOnly, takValuesOnly
+  TypedAttentionStats* = object
+    isa*: CpuIsa
+    scoreVectorKeys*, scoreScalarKeys*, scoreReplayKeys*: int
+    valueVectorTiles*, valueScalarTiles*: int
+    workerChunks*:int ## actual closure invocations, not hardware core count
+    estimatedWork*:float64 ## heuristic used by parallelForWork
   TypedAttentionConfig* = object
     causal*: bool
     queryStart*: int   ## -1: align causal queries with suffix of the keys
     window*: int       ## 0: unbounded; positive causal window incl. self
     scale*: float64    ## 0: 1/sqrt(key dimension)
+    kernel*: TypedAttentionKernel ## auto = ordered ISA tiles; others isolate reference/one phase
   AttentionSum[F] = object
     total, correction: F
   AttentionShape[F] = object
     batch, heads, groups, queries, keys, dk, dv, start, window: int
     causal: bool
     scale: F
+    kernel: TypedAttentionKernel
   TypedAttentionCache*[F] = ref object
     q,k,v,y,stats: TensorOf[F]
     shape: AttentionShape[F]
@@ -47,9 +65,16 @@ func finite[F](x: F): bool {.inline.} =
 proc fail(msg: string) {.noreturn.} = raise newException(TensorError,msg)
 proc failNumber(msg: string) {.noreturn.} = raise newException(TypedNumericalError,msg)
 
+var lastAttentionStats {.threadvar.}: TypedAttentionStats
+
+proc lastTypedAttentionStats*():TypedAttentionStats =
+  ## Last completed forward on the calling thread, not backward. Actual
+  ## accelerated/replayed score counts (scalar tails included in scalar).
+  lastAttentionStats
+
 proc typedAttentionConfig*(causal = false; queryStart = -1; window = 0;
-    scale = 0.0): TypedAttentionConfig =
-  TypedAttentionConfig(causal:causal,queryStart:queryStart,window:window,scale:scale)
+    scale = 0.0; kernel=takAuto): TypedAttentionConfig =
+  TypedAttentionConfig(causal:causal,queryStart:queryStart,window:window,scale:scale,kernel:kernel)
 
 proc add[F](s: var AttentionSum[F]; x: F) {.inline.} =
   let t=s.total+x
@@ -88,7 +113,7 @@ proc shapeFor[F:SomeFloat](q:TensorOf[F]; batch,groups,keys,dk,dv:int;
   if config.window<0 or (not config.causal and config.window!=0):
     fail("typed attention window requires causal attention")
   result=AttentionShape[F](batch:batch,heads:q.shape[1],groups:groups,
-    queries:q.shape[2],keys:keys,dk:dk,dv:dv,causal:config.causal,window:config.window)
+    queries:q.shape[2],keys:keys,dk:dk,dv:dv,causal:config.causal,window:config.window,kernel:config.kernel)
   if config.causal:
     result.start=if config.queryStart == -1: keys-result.queries else: config.queryStart
     if result.start<0 or result.start>=keys or result.queries>keys-result.start:
@@ -136,9 +161,41 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
   let fp=cast[ptr UncheckedArray[uint8]](addr failed[0])
   let qp=q.basePtr; let qs=q.strides[3]
   let yp=y.basePtr
-  parallelForWork(rows,float64(rows)*float64(s.keys)*(float64(s.dk)+float64(s.dv)),
+  # The worker does not resolve its own TLS dispatch. Choose on the calling
+  # thread once; fallback to the original ordered scalar path on unsupported
+  # geometry, ISA, compiler, or when explicitly requested.
+  var resolved=if s.kernel!=takScalar:orderedAttentionDispatch(F is float64)
+               else:OrderedAttentionDispatch(isa:isaScalar)
+  if s.kernel==takScoreOnly:resolved.values=nil
+  if s.kernel==takValuesOnly:resolved.scores=nil
+  let dispatch=resolved
+  # Estimate work after dispatch rather than charging accelerated lanes as
+  # scalar compensated products. Keep the old budget for takScalar. The
+  # window bound is an upper bound on visible keys, not a change to the mask.
+  var work=float64(rows)*float64(s.keys)*(float64(s.dk)+float64(s.dv))
+  if dispatch.lanes>0:
+    let visible=if s.window>0:min(s.window,s.keys) else:s.keys
+    let first=pages[0]
+    let scoreFast=dispatch.scores!=nil and qs==1 and first.k.strides[3]==1 and
+      s.dk in [64,128] and first.k.strides[2]>=s.dk and
+      first.k.strides[2]<=int(high(int32)) div (dispatch.lanes-1) and
+      min(visible,pageSize)>=dispatch.lanes
+    let valueFast=dispatch.values!=nil and first.v.strides[3]==1 and
+      first.v.strides[2]>=s.dv and s.dv>=dispatch.lanes
+    # Conservative launch estimate, scaled by the actual SIMD width. Smaller
+    # FP64/NEON groups receive less optimistic discount; geometry outside
+    # the native path retains its full cost. Timing never affects arithmetic.
+    let scoreCost=if not scoreFast:1.0 elif dispatch.lanes>=8:0.25
+                  elif dispatch.lanes>=4:0.5 else:0.75
+    let valueCost=if not valueFast:1.0 elif dispatch.lanes>=8:0.5
+                  elif dispatch.lanes>=4:0.75 else:1.0
+    if scoreFast or valueFast:
+      work=float64(rows)*float64(visible)*(scoreCost*float64(s.dk)+valueCost*float64(s.dv))
+  var vectorKeys,scalarKeys,replayKeys,vectorTiles,scalarTiles,chunks:Atomic[int]
+  parallelForWork(rows,work,
     proc(first,last:int) {.gcsafe.} =
       var scores:array[TypedAttentionTile,F]
+      var nVector,nScalar,nReplay,nValueVector,nValueScalar:int
       for row in first..<last:
         let b=row div (s.heads*s.queries)
         let h=(row div s.queries) mod s.heads
@@ -156,9 +213,29 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
           let count=min(TypedAttentionTile,min(hi-j,pageSize-off))
           let kp=page.k.basePtr; let vp=page.v.basePtr
           var nextPeak=peak
+          var scoreMask=0'u64
+          var attempted=0
+          let kstep=page.k.strides[2]
+          if dispatch.scores!=nil and qs==1 and page.k.strides[3]==1 and
+              s.dk in [64,128] and kstep>=s.dk and
+              kstep<=int(high(int32)) div (dispatch.lanes-1):
+            attempted=(count div dispatch.lanes)*dispatch.lanes
+            if attempted>0:
+              let ki=rowBase(page.k,b,kh,off)
+              scoreMask=dispatch.scores(addr scores[0],addr qp[qi],addr kp[ki],
+                int64(attempted),int64(s.dk),int64(kstep),float64(s.scale))
           for t in 0..<count:
-            let ki=rowBase(page.k,b,kh,off+t)
-            let score=rowDot(qp,kp,qi,ki,qs,page.k.strides[3],s.dk,s.scale)
+            var score:F
+            if (scoreMask and (1'u64 shl t))!=0:
+              score=scores[t]
+              inc nVector
+            else:
+              # Failed SIMD lanes use the original overflow-recovery replay,
+              # while incomplete groups and strided rows stay scalar.
+              let ki=rowBase(page.k,b,kh,off+t)
+              score=rowDot(qp,kp,qi,ki,qs,page.k.strides[3],s.dk,s.scale)
+              inc nScalar
+              if t<attempted:inc nReplay
             if not finite(score):
               fp[row]=1
               break
@@ -172,17 +249,29 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
             tileMass.add(scores[t])
           let nextMass=oldMass+tileMass.value
           let keep=oldMass/nextMass
-          for z in 0..<s.dv: yp[yi+z]*=keep
-          # Normalized tile contributions avoid overflowing an unnormalized
-          # weighted numerator even when the final weighted mean is finite.
-          for t in 0..<count:
-            let weight=scores[t]/nextMass
-            if weight==F(0): continue
-            let vi=rowBase(page.v,b,kh,off+t)
-            if page.v.strides[3]==1:
-              for z in 0..<s.dv: yp[yi+z]+=weight*vp[vi+z]
-            else:
-              for z in 0..<s.dv: yp[yi+z]+=weight*vp[vi+z*page.v.strides[3]]
+          # Each key weight is normalized before multiplication (unchanged).
+          # Full SIMD feature groups keep the ordered sum in registers. The
+          # residual feature tail is processed by the original scalar loop.
+          var vectorWidth=0
+          if dispatch.values!=nil and page.v.strides[3]==1 and
+              page.v.strides[2]>=s.dv and s.dv>=dispatch.lanes:
+            vectorWidth=(s.dv div dispatch.lanes)*dispatch.lanes
+            for t in 0..<count: scores[t]/=nextMass
+            let vi=rowBase(page.v,b,kh,off)
+            dispatch.values(addr yp[yi],addr vp[vi],addr scores[0],int64(count),
+              int64(vectorWidth),int64(page.v.strides[2]),float64(keep))
+            inc nValueVector
+          if vectorWidth<s.dv:
+            inc nValueScalar
+            for z in vectorWidth..<s.dv: yp[yi+z]*=keep
+            for t in 0..<count:
+              let weight=if vectorWidth>0:scores[t] else:scores[t]/nextMass
+              if weight==F(0):continue
+              let vi=rowBase(page.v,b,kh,off+t)
+              if page.v.strides[3]==1:
+                for z in vectorWidth..<s.dv: yp[yi+z]+=weight*vp[vi+z]
+              else:
+                for z in vectorWidth..<s.dv: yp[yi+z]+=weight*vp[vi+z*page.v.strides[3]]
           peak=nextPeak; mass=nextMass
           j+=count
         if fp[row]==0:
@@ -190,7 +279,18 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
             if not finite(yp[yi+z]): fp[row]=1
           if capture:
             stats.basePtr[row*2]=peak; stats.basePtr[row*2+1]=mass
+      discard chunks.fetchAdd(1,moRelaxed)
+      discard vectorKeys.fetchAdd(nVector,moRelaxed)
+      discard scalarKeys.fetchAdd(nScalar,moRelaxed)
+      discard replayKeys.fetchAdd(nReplay,moRelaxed)
+      discard vectorTiles.fetchAdd(nValueVector,moRelaxed)
+      discard scalarTiles.fetchAdd(nValueScalar,moRelaxed)
   )
+  let vk=vectorKeys.load(moRelaxed);let vt=vectorTiles.load(moRelaxed)
+  lastAttentionStats=TypedAttentionStats(isa:(if vk>0 or vt>0:dispatch.isa else:isaScalar),
+    scoreVectorKeys:vk,scoreScalarKeys:scalarKeys.load(moRelaxed),scoreReplayKeys:replayKeys.load(moRelaxed),
+    valueVectorTiles:vt,valueScalarTiles:scalarTiles.load(moRelaxed),
+    workerChunks:chunks.load(moRelaxed),estimatedWork:work)
   for flag in failed:
     if flag!=0: failNumber("nonfinite typed attention score or output")
 

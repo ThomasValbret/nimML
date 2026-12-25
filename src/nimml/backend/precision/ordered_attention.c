@@ -1,0 +1,173 @@
+/*
+ * Ordered homogeneous attention microkernels. One score lane = one key;
+ * one value lane = one output feature. Each lane preserves the scalar
+ * feature/key order, rounds products in T, and never uses FMA or fast-math.
+ * No global ISA flags, heap allocations, or reads across a validated tail.
+ * Nonfinite score lanes are returned as absent; caller replays the original
+ * scaled-dot overflow recovery (including rejection) before using any score.
+ */
+#include <stdint.h>
+#include <string.h>
+#include <math.h>
+#include <limits.h>
+
+#if defined(__FAST_MATH__)
+#error "ordered attention requires strict IEEE arithmetic"
+#endif
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+#elif defined(__GNUC__)
+#pragma GCC optimize ("no-fast-math","fp-contract=off")
+#endif
+
+#define SELECT(V,U,m,a,b) ((V)(((U)(a)&(m))|((U)(b)&~(m))))
+#define STEP(V,U,sum,corr,x) do { \
+    V t=(sum)+(x); U absmask=(U){0}; absmask=~absmask>>1; \
+    V as=(V)((U)(sum)&absmask), ax=(V)((U)(x)&absmask); \
+    U m=(U)(as>=ax); V hi=SELECT(V,U,m,sum,x),lo=SELECT(V,U,m,x,sum); \
+    (corr)+=(hi-t)+lo; (sum)=t; \
+} while(0)
+
+/* For each fixed-size complete key group compute a vector of independently
+ * ordered compensated dots. A nonfinite product/intermediate cannot recover
+ * to a finite total by subsequent IEEE additions; final finiteness is enough
+ * to select successful lanes. Any failed lane is replayed by the caller.
+ */
+#define SCORE_BODY(T,V,U,L,D,INDEX,GATHER) do { \
+    uint64_t valid=0; T scaleT=(T)scale; \
+    INDEX; \
+    for(int64_t at=0;at+L<=count;at+=L){ \
+        const T *base=k+at*keyStep; V sum={0},corr={0}; \
+        for(int p=0;p<D;p++){ \
+            V b; GATHER; \
+            V product=b*q[p]; STEP(V,U,sum,corr,product); \
+        } \
+        V res=(sum+corr)*scaleT; \
+        for(int l=0;l<L;l++) if(isfinite(res[l])){ \
+            out[at+l]=res[l]; valid|=UINT64_C(1)<<(at+l); \
+        } \
+    } \
+    return valid; \
+} while(0)
+#define SCORE(ATTR,NAME,T,V,U,L,INDEX,GATHER) \
+ATTR uint64_t NAME(T *out,const T *q,const T *k,int64_t count,int64_t width, \
+                   int64_t keyStep,double scale){ \
+    if(count<0 || count>64 || keyStep<width || keyStep>INT32_MAX/(L-1))return 0; \
+    switch(width){ \
+        case 64: SCORE_BODY(T,V,U,L,64,INDEX,GATHER); \
+        case 128: SCORE_BODY(T,V,U,L,128,INDEX,GATHER); \
+        default: return 0; \
+    } \
+}
+
+/* Keep several output features in registers through the entire tile.
+ * Key order and the rescaling operation match the scalar kernel, including
+ * skipping zero weights. Complete groups only, scalar remainder in caller.
+ * width is the number of output features (not the key dimension).
+ */
+#define VALUE(ATTR,NAME,T,V,L) \
+ATTR void NAME(T *out,const T *values,const T *weights,int64_t count, \
+               int64_t width,int64_t keyStep,double keep){ \
+    T keepT=(T)keep; \
+    for(int64_t j=0;j+L<=width;j+=L){ \
+        V y; memcpy(&y,out+j,sizeof(y)); y*=keepT; \
+        for(int64_t t=0;t<count;t++){ \
+            T w=weights[t]; if(w==(T)0)continue; \
+            V v; memcpy(&v,values+t*keyStep+j,sizeof(v)); \
+            V product=v*w; y+=product; \
+        } \
+        memcpy(out+j,&y,sizeof(y)); \
+    } \
+}
+
+#if defined(__x86_64__)
+#include <immintrin.h>
+typedef float f8 __attribute__((vector_size(32)));
+typedef uint32_t u8 __attribute__((vector_size(32)));
+typedef double d4 __attribute__((vector_size(32)));
+typedef uint64_t u4 __attribute__((vector_size(32)));
+typedef float f16 __attribute__((vector_size(64)));
+typedef uint32_t u16 __attribute__((vector_size(64)));
+typedef double d8 __attribute__((vector_size(64)));
+typedef uint64_t ud8 __attribute__((vector_size(64)));
+#define A2 __attribute__((target("avx2")))
+#define A5 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl")))
+/* Load complete contiguous feature stripes from each key and transpose
+ * in register microtiles. This avoids one expensive gather per feature.
+ * D=64/128 are divisible by both four and eight; no overread or packed K.
+ * Each transposed column is still accumulated in original feature order.
+ */
+static inline A2 __attribute__((always_inline)) void trans4d(const double *base,int64_t step,d4 *o) {
+    __m256d a=_mm256_loadu_pd(base),b=_mm256_loadu_pd(base+step),
+      c=_mm256_loadu_pd(base+2*step),d=_mm256_loadu_pd(base+3*step);
+    __m256d t0=_mm256_unpacklo_pd(a,b),t1=_mm256_unpackhi_pd(a,b),
+      t2=_mm256_unpacklo_pd(c,d),t3=_mm256_unpackhi_pd(c,d);
+    o[0]=(d4)_mm256_permute2f128_pd(t0,t2,0x20);
+    o[1]=(d4)_mm256_permute2f128_pd(t1,t3,0x20);
+    o[2]=(d4)_mm256_permute2f128_pd(t0,t2,0x31);
+    o[3]=(d4)_mm256_permute2f128_pd(t1,t3,0x31);
+}
+static inline A2 __attribute__((always_inline)) void trans8f(const float *base,int64_t step,f8 *o) {
+    __m256 a=_mm256_loadu_ps(base),b=_mm256_loadu_ps(base+step),
+    c=_mm256_loadu_ps(base+2*step),d=_mm256_loadu_ps(base+3*step),
+    e=_mm256_loadu_ps(base+4*step),f=_mm256_loadu_ps(base+5*step),
+    g=_mm256_loadu_ps(base+6*step),h=_mm256_loadu_ps(base+7*step);
+    __m256 t0=_mm256_unpacklo_ps(a,b),t1=_mm256_unpackhi_ps(a,b),
+    t2=_mm256_unpacklo_ps(c,d),t3=_mm256_unpackhi_ps(c,d),
+    t4=_mm256_unpacklo_ps(e,f),t5=_mm256_unpackhi_ps(e,f),
+    t6=_mm256_unpacklo_ps(g,h),t7=_mm256_unpackhi_ps(g,h);
+    __m256 s0=_mm256_shuffle_ps(t0,t2,0x44),s1=_mm256_shuffle_ps(t0,t2,0xee),
+    s2=_mm256_shuffle_ps(t1,t3,0x44),s3=_mm256_shuffle_ps(t1,t3,0xee),
+    s4=_mm256_shuffle_ps(t4,t6,0x44),s5=_mm256_shuffle_ps(t4,t6,0xee),
+    s6=_mm256_shuffle_ps(t5,t7,0x44),s7=_mm256_shuffle_ps(t5,t7,0xee);
+    o[0]=(f8)_mm256_permute2f128_ps(s0,s4,0x20);
+    o[1]=(f8)_mm256_permute2f128_ps(s1,s5,0x20);
+    o[2]=(f8)_mm256_permute2f128_ps(s2,s6,0x20);
+    o[3]=(f8)_mm256_permute2f128_ps(s3,s7,0x20);
+    o[4]=(f8)_mm256_permute2f128_ps(s0,s4,0x31);
+    o[5]=(f8)_mm256_permute2f128_ps(s1,s5,0x31);
+    o[6]=(f8)_mm256_permute2f128_ps(s2,s6,0x31);
+    o[7]=(f8)_mm256_permute2f128_ps(s3,s7,0x31);
+}
+static inline A5 __attribute__((always_inline)) void trans8d(const double *base,int64_t step,d8 *o) {
+    d4 lo[4],hi[4];trans4d(base,step,lo);trans4d(base+4*step,step,hi);
+    for(int j=0;j<4;j++)o[j]=(d8)_mm512_insertf64x4(_mm512_castpd256_pd512((__m256d)lo[j]),(__m256d)hi[j],1);
+}
+static inline A5 __attribute__((always_inline)) void trans16f(const float *base,int64_t step,f16 *o) {
+    f8 lo[8],hi[8];trans8f(base,step,lo);trans8f(base+8*step,step,hi);
+    for(int j=0;j<8;j++)o[j]=(f16)_mm512_insertf32x8(_mm512_castps256_ps512((__m256)lo[j]),(__m256)hi[j],1);
+}
+#define TRANS_SCORE(A,NAME,T,V,U,L,C,TRANS) \
+A uint64_t NAME(T *out,const T*q,const T*k,int64_t count,int64_t width,int64_t step,double scale){ \
+ if(count<0||count>64||step<width||step>INT32_MAX/(L-1)||(width!=64&&width!=128))return 0; \
+ uint64_t valid=0; \
+ for(int64_t at=0;at+L<=count;at+=L){ V sum={0},corr={0}; \
+  const T *base=k+at*step; \
+  for(int64_t p=0;p<width;p+=C){ V cols[C]; TRANS(base+p,step,cols); \
+    for(int j=0;j<C;j++){ V prod=cols[j]*q[p+j];STEP(V,U,sum,corr,prod); } \
+  } \
+  V res=(sum+corr)*(T)scale; \
+  for(int l=0;l<L;l++)if(isfinite(res[l])){out[at+l]=res[l];valid|=UINT64_C(1)<<(at+l);} \
+ } return valid; }
+TRANS_SCORE(A2,nml_attn_scores_avx2_f32,float,f8,u8,8,8,trans8f)
+TRANS_SCORE(A2,nml_attn_scores_avx2_f64,double,d4,u4,4,4,trans4d)
+TRANS_SCORE(A5,nml_attn_scores_avx512_f32,float,f16,u16,16,8,trans16f)
+TRANS_SCORE(A5,nml_attn_scores_avx512_f64,double,d8,ud8,8,4,trans8d)
+VALUE(A2,nml_attn_values_avx2_f32,float,f8,8)
+VALUE(A2,nml_attn_values_avx2_f64,double,d4,4)
+VALUE(A5,nml_attn_values_avx512_f32,float,f16,16)
+VALUE(A5,nml_attn_values_avx512_f64,double,d8,8)
+#elif defined(__aarch64__)
+typedef float f4 __attribute__((vector_size(16)));
+typedef uint32_t u4 __attribute__((vector_size(16)));
+typedef double d2 __attribute__((vector_size(16)));
+typedef uint64_t u2 __attribute__((vector_size(16)));
+#define EMPTY_INDEX (void)0
+#define G4 for(int l=0;l<4;l++) b[l]=base[l*keyStep+p]
+#define G2 for(int l=0;l<2;l++) b[l]=base[l*keyStep+p]
+SCORE(,nml_attn_scores_neon_f32,float,f4,u4,4,EMPTY_INDEX,G4)
+SCORE(,nml_attn_scores_neon_f64,double,d2,u2,2,EMPTY_INDEX,G2)
+VALUE(,nml_attn_values_neon_f32,float,f4,4)
+VALUE(,nml_attn_values_neon_f64,double,d2,2)
+#endif

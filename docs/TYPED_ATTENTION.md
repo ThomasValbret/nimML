@@ -1,5 +1,7 @@
 # Lot 52 — Typed scaled dot-product attention and paged KV cache
 
+For the subsequent SIMD implementation and current CPU dispatch, see [Lot 54](ORDERED_ATTENTION.md).
+
 ## Contract
 
 `import nimml` (or `nimml/ops/typed_attention`) exposes the additive, CPU

@@ -13,6 +13,7 @@ publish_proof() {
     nimml_proof_status typed_attention "$status" || echo "proof status failed" >&2
     nimml_proof_provenance || echo "proof provenance failed" >&2
     sha256sum tests/fixtures/typed_attention.json > "$OMNITEST_PROOF_DIR/2/typed-attention-fixture.sha256"
+    sha256sum tests/fixtures/typed_attention_wide.json > "$OMNITEST_PROOF_DIR/2/typed-attention-wide-fixture.sha256"
   fi
   exit "$status"
 }
@@ -29,7 +30,7 @@ case "$profile" in
     export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
     ;;
   fma)
-    flags+=(-d:release --passC:-O3 --passC:-ffp-contract=fast)
+    flags+=(-d:release -d:nimmlAttentionFmaStress --passC:-O3 --passC:-ffp-contract=fast)
     case "$(uname -m)" in
       x86_64|amd64)
         if [[ -r /proc/cpuinfo ]] && grep -qw avx2 /proc/cpuinfo && grep -qw fma /proc/cpuinfo; then
@@ -46,6 +47,7 @@ esac
 out="build/typed-attention/$profile"
 mkdir -p "$out"
 python3 tools/typed_attention_oracle.py
+python3 tools/typed_attention_wide_oracle.py
 "${NIM:-nim}" c "${flags[@]}" "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" \
   "--nimcache:$out/cache" "-o:$out/test" tests/test_typed_attention.nim
 "$out/test" "$out/observations.json" | tee "$out/test.txt"
