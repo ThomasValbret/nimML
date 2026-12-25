@@ -1,0 +1,34 @@
+{
+  "number": 1543,
+  "version": "a55efc137b36ac7f7fd1927e1a58e02ac39a6c66",
+  "commands": [
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "fma"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
