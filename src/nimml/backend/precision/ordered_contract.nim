@@ -61,3 +61,41 @@ proc orderedDispatch*(mode: OrderedMode): OrderedDispatch =
            of orderedF32Product: nml_ordered_neon_f32
            of orderedF64Product: nml_ordered_neon_wide))
   OrderedDispatch(isa:isaScalar)
+
+type
+  StrictTileKernel* = proc(dst,broadcast,lanes: pointer;
+      k,rs,bs,ks,ls,os,ol: int64; rows,add: cint): uint64 {.cdecl,gcsafe,raises: [].}
+  StrictTileDispatch* = object
+    kernel*: StrictTileKernel
+    lanes*: int
+    isa*: CpuIsa
+
+when (defined(amd64) or defined(arm64) or defined(aarch64)) and
+    (defined(gcc) or defined(clang)):
+  template tileDeclaration(name: untyped) =
+    proc name(dst,broadcast,lanes: pointer;
+      k,rs,bs,ks,ls,os,ol: int64; rows,add: cint): uint64 {.importc,cdecl,gcsafe,raises: [].}
+  when defined(amd64):
+    tileDeclaration(nml_strict_avx2_f32)
+    tileDeclaration(nml_strict_avx2_f64)
+    tileDeclaration(nml_strict_avx512_f32)
+    tileDeclaration(nml_strict_avx512_f64)
+  else:
+    tileDeclaration(nml_strict_neon_f32)
+    tileDeclaration(nml_strict_neon_f64)
+
+proc strictTileDispatch*(wide: bool): StrictTileDispatch =
+  when not defined(nimmlForceScalar):
+    let isa = resolveForcedIsa(activeIsa())
+    when defined(amd64) and (defined(gcc) or defined(clang)):
+      if isa == isaAvx512Fma:
+        return StrictTileDispatch(isa:isa,lanes:(if wide: 8 else: 16),
+          kernel:(if wide: nml_strict_avx512_f64 else: nml_strict_avx512_f32))
+      if isa == isaAvx2Fma:
+        return StrictTileDispatch(isa:isa,lanes:(if wide: 4 else: 8),
+          kernel:(if wide: nml_strict_avx2_f64 else: nml_strict_avx2_f32))
+    when (defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
+      if isa == isaNeon:
+        return StrictTileDispatch(isa:isa,lanes:(if wide: 2 else: 4),
+          kernel:(if wide: nml_strict_neon_f64 else: nml_strict_neon_f32))
+  StrictTileDispatch(isa:isaScalar)

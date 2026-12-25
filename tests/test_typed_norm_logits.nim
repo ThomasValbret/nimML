@@ -1,0 +1,328 @@
+import std/[json, math, os]
+import nimml/core/[tensor, dtype, autograd, alloc]
+import nimml/runtime/execution_context
+import nimml/ops/[typed_normalization, typed_logits]
+import nimml/nn/typed_mlp
+import nimml/optim/typed_optimizer
+
+let fixture=parseFile("tests/fixtures/typed_norm_logits.json")
+var checked32,checked64:int
+var max32,max64:float64
+var observations=newJArray()
+
+template reject(body: untyped) =
+  block:
+    var rejected=false
+    try: body
+    except ValueError: rejected=true
+    doAssert rejected
+
+proc load[F:SomeFloat](j:JsonNode; shape:openArray[int]; _:typedesc[F]):TensorOf[F] =
+  result=emptyOf[F](shape)
+  doAssert j.len==result.numel
+  for i in 0..<j.len: result.basePtr[i]=F(j[i].getFloat())
+
+proc ajson[F:SomeFloat](t:TensorOf[F]; divisor=1.0):JsonNode =
+  result=newJArray()
+  var cur=newTensorReadCursor(t)
+  for i in 0..<t.numel: result.add(%(float64(nextTensorValue(cur))/divisor))
+
+proc checkArray[F:SomeFloat](actual,expected:JsonNode; label:string; _:typedesc[F]) =
+  doAssert actual.len==expected.len,label & " length"
+  for i in 0..<actual.len:
+    let a=actual[i].getFloat(); let e=expected[i].getFloat(); let d=abs(a-e)
+    doAssert classify(a) notin {fcNan,fcInf,fcNegInf},label
+    when F is float64:
+      inc checked64; max64=max(max64,d)
+      doAssert d<=1e-11*max(1.0,abs(e)),label & " [" & $i & "] " & $a & " != " & $e
+    else:
+      inc checked32; max32=max(max32,d)
+      doAssert d<=4e-5*max(1.0,abs(e)),label & " [" & $i & "] " & $a & " != " & $e
+
+proc relevant[F](c:JsonNode; _:typedesc[F]):bool =
+  let dt=c["dtype"].getStr()
+  dt=="both" or (dt=="f32" and F is float32) or (dt=="f64" and F is float64)
+
+proc checkGrad[F:SomeFloat](g:TypedNormGradients[F]; c:JsonNode; _:typedesc[F]) =
+  let r=c["oracle"]; let name=c["name"].getStr()
+  checkArray(ajson(g.dx),r["dx"],name & " dx",F)
+  checkArray(ajson(g.dGamma),r["dGamma"],name & " gamma",F)
+  checkArray(ajson(g.dBeta),r["dBeta"],name & " beta",F)
+
+proc strided[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
+  # Noncontiguous transpose of a separately allocated backing matrix.
+  let n=x.shape[0]; let c=x.shape[1]; let t=emptyOf[F]([c,n])
+  for i in 0..<n:
+    for j in 0..<c: t.basePtr[j*n+i]=x.basePtr[i*c+j]
+  unsafeTranspose(t)
+
+proc normCases[F:SomeFloat](_:typedesc[F]) =
+  for c in fixture["norms"]:
+    if not relevant(c,F): continue
+    let n=c["n"].getInt(); let d=c["c"].getInt()
+    let x=load(c["x"],[n,d],F); let g=load(c["gamma"],[d],F)
+    let b=load(c["beta"],[d],F); let dy=load(c["dy"],[n,d],F)
+    let eps=F(c["epsilon"].getFloat())
+    for view in [x,strided(x)]:
+      let r=typedLayerNormForward(view,g,b,eps)
+      checkArray(ajson(r.output),c["oracle"]["output"],c["name"].getStr() & " output",F)
+      checkGrad(typedNormBackward(r.cache,strided(dy)),c,F)
+      let y=typedLayerNormForward(view,g,b,eps,false)
+      doAssert y.cache==nil and ajson(y.output)==ajson(r.output)
+    let xt=x.to(F); let gt=g.to(F); let bt=b.to(F)
+    xt.requiresGrad=true; gt.requiresGrad=true; bt.requiresGrad=true
+    let outp=typedLayerNorm(xt,gt,bt,eps)
+    # Forward cache must not depend on later writes to public inputs/parameters.
+    xt.basePtr[0]=F(-17); gt.basePtr[0]=F(9); outp.basePtr[0]=F(13)
+    backward(outp,dy)
+    checkGrad(TypedNormGradients[F](dx:xt.grad,dGamma:gt.grad,dBeta:bt.grad),c,F)
+    reject: discard typedLayerNormForward(xt,gt,bt,eps)
+  let eps=F(fixture["epsilon"].getFloat()); let mom=F(fixture["momentum"].getFloat())
+  let state=newTypedBatchNorm1d(4,F,eps,mom)
+  let trackedState=newTypedBatchNorm1d(4,F,eps,mom)
+  var first:TypedNormCache[F]
+  var firstDy:TensorOf[F]
+  for i in 0..<fixture["batchNorm"].len:
+    let c=fixture["batchNorm"][i]
+    let n=c["n"].getInt(); let width=c["c"].getInt()
+    let x=load(c["x"],[n,width],F); let g=load(c["gamma"],[width],F)
+    let b=load(c["beta"],[width],F); let dy=load(c["dy"],[n,width],F)
+    let training=c["training"].getBool()
+    let r=typedBatchNormForward(state,strided(x),g,b,training)
+    checkArray(ajson(r.output),c["oracle"]["output"],"BN output",F)
+    checkGrad(typedNormBackward(r.cache,strided(dy)),c,F)
+    if i==0: first=r.cache; firstDy=dy
+    let stats=state.runningStats
+    checkArray(ajson(stats.mean),c["runningMean"],"BN mean",F)
+    checkArray(ajson(stats.variance),c["runningVar"],"BN var",F)
+    doAssert stats.updates==uint64(min(i+1,2))
+    x.requiresGrad=true; g.requiresGrad=true; b.requiresGrad=true
+    let y=typedBatchNorm(trackedState,x,g,b,training)
+    backward(y,dy)
+    checkGrad(TypedNormGradients[F](dx:x.grad,dGamma:g.grad,dBeta:b.grad),c,F)
+    let tstats=trackedState.runningStats
+    doAssert ajson(stats.mean)==ajson(tstats.mean) and ajson(stats.variance)==ajson(tstats.variance)
+  # Reuse the original context after later training/eval calls.
+  checkGrad(typedNormBackward(first,firstDy),fixture["batchNorm"][0],F)
+  let old=state.runningStats
+  old.mean.basePtr[0]=F(123)
+  let before=state.runningStats
+  doAssert old.mean.basePtr[0]!=before.mean.basePtr[0] # external snapshot is independent
+  let x=onesOf[F]([2,4]); let g=onesOf[F]([4]); let b=zerosOf[F]([4])
+  x.basePtr[7]=F(NaN) # failure in last feature, after other channels staged
+  reject: discard typedBatchNormForward(state,x,g,b)
+  let after=state.runningStats
+  doAssert after.updates==before.updates and ajson(after.mean)==ajson(before.mean) and ajson(after.variance)==ajson(before.variance)
+  reject: discard typedBatchNormForward(state,onesOf[F]([1,4]),g,b)
+  reject: discard typedLayerNormForward(onesOf[F]([2,4]),g,b,F(0))
+  reject: discard typedLayerNormForward(onesOf[F]([0,4]),g,b,eps)
+  reject: discard typedNormBackward(first,onesOf[F]([1,4]))
+  reject: discard typedNormBackward(TypedNormCache[F](),onesOf[F]([1,4]))
+
+  # Variance would overflow; normalized values are nevertheless representable.
+  let extreme=(when F is float64: F(1e300) else: F(1e30))
+  let xx=emptyOf[F]([1,2]); xx.basePtr[0]=extreme; xx.basePtr[1]= -extreme
+  let e=typedLayerNormForward(xx,onesOf[F]([2]),zerosOf[F]([2]),eps)
+  doAssert abs(e.output.basePtr[0]-F(1))<=F(1e-6) and abs(e.output.basePtr[1]+F(1))<=F(1e-6)
+  let huge=(when F is float64: F(1.6e308) else: F(3e38))
+  xx.basePtr[0]=huge; xx.basePtr[1]= -huge
+  let e2=typedLayerNormForward(xx,onesOf[F]([2]),zerosOf[F]([2]),eps)
+  doAssert abs(e2.output.basePtr[0]-F(1))<=F(1e-6) and abs(e2.output.basePtr[1]+F(1))<=F(1e-6)
+  let overflowState=newTypedBatchNorm1d(1,F,eps,mom)
+  let ex=unsafeTranspose(xx)
+  reject: discard typedBatchNormForward(overflowState,ex,onesOf[F]([1]),zerosOf[F]([1]))
+  doAssert overflowState.runningStats.updates==0
+  # Even subnormal equal adjoints belong to the shift null direction.
+  let sub=(when F is float64: cast[float64](1'u64) else: cast[float32](1'u32))
+  let constant=typedLayerNormForward(onesOf[F]([1,2]),onesOf[F]([2]),zerosOf[F]([2]),eps)
+  let dsub=typedNormBackward(constant.cache,fullOf[F]([1,2],sub))
+  doAssert dsub.dx.basePtr[0]==F(0) and dsub.dx.basePtr[1]==F(0)
+
+
+proc logitCases[F:SomeFloat](_:typedesc[F]) =
+  for c in fixture["logits"]:
+    if not relevant(c,F): continue
+    let n=c["n"].getInt(); let d=c["c"].getInt()
+    let x=load(c["x"],[n,d],F); let dy=load(c["dy"],[n,d],F)
+    var labs:seq[int]
+    for j in c["labels"]: labs.add(j.getInt())
+    let oracle=c["oracle"]; let name=c["name"].getStr()
+    for v in [x,strided(x)]:
+      let r=crossEntropyLogitsRaw(v,labs)
+      doAssert r.samples==n
+      checkArray(%*[float64(r.sumLoss)],oracle["loss"],name & " loss",F)
+      checkArray(ajson(r.gradient),oracle["dx"],name & " dx",F)
+      checkArray(ajson(softmaxLogitsRaw(v)),oracle["probabilities"],name & " probabilities",F)
+      if name=="tiny-loss":
+        let expected=oracle["loss"][0].getFloat()
+        doAssert r.sumLoss>F(0) and abs(float64(r.sumLoss)/expected-1.0)<1e-5
+        doAssert r.gradient.basePtr[0]<F(0)
+        doAssert abs(float64(r.gradient.basePtr[0])/oracle["dx"][0].getFloat()-1.0)<1e-5
+    let t=x.to(F); t.requiresGrad=true
+    let y=typedCrossEntropy(t,labs)
+    backward(y,onesOf[F]([1]))
+    checkArray(ajson(t.grad,1.0/float64(n)),oracle["dx"],name & " CE tracked",F)
+    let u=x.to(F); u.requiresGrad=true
+    let z=typedSoftmax(u)
+    z.basePtr[0]=F(-3) # cached probabilities independent of returned tensor
+    backward(z,dy)
+    checkArray(ajson(u.grad),oracle["softmaxDx"],name & " softmax VJP",F)
+  let x=onesOf[F]([2,3])
+  reject: discard crossEntropyLogitsRaw(x,[0])
+  reject: discard crossEntropyLogitsRaw(x,[0,3])
+  x.basePtr[5]=F(Inf)
+  reject: discard crossEntropyLogitsRaw(x,[0,1])
+  let huge=(when F is float64: F(1.6e308) else: F(3e38))
+  let ex=emptyOf[F]([1,2]); ex.basePtr[0]=huge; ex.basePtr[1]= -huge
+  doAssert crossEntropyLogitsRaw(ex,[0]).sumLoss==F(0)
+  reject: discard crossEntropyLogitsRaw(ex,[1])
+
+proc strict[F:SomeFloat](_:typedesc[F]):ParameterPrecision =
+  let d=dtypeOf(F)
+  parameterPrecision(d,d,d,d,d)
+
+proc modelCases[F:SomeFloat](_:typedesc[F]) =
+  for c in fixture["models"]:
+    let ni=c["dims"][0].getInt(); let nh=c["dims"][1].getInt(); let no=c["dims"][2].getInt()
+    let shapes = @[@[ni,nh],@[nh],@[nh],@[nh],@[nh,no],@[no]]
+    let name=c["name"].getStr()
+    let cfg=if name=="sgd": typedSgdConfig(0.03125,0.75,0.0625)
+            else: typedAdamWConfig(0.03125,0.75,0.875,0.0009765625,0.0625)
+    for mode in [tdmManual,tdmAutograd]:
+      var ps:seq[TypedParameter]
+      for i in 0..5: ps.add(newTypedParameter("p." & $i,load(c["initial"][i],shapes[i],F),strict(F)))
+      let model=newTypedMlp([typedDenseNorm(ps[0],ps[1],ps[2],ps[3],taTanh,0.0009765625),
+                             typedDense(ps[4],ps[5])],F)
+      let opt=newTypedOptimizer(cfg,model.parameters)
+      doAssert model.parameters.len==6
+      for i in 0..<c["batches"].len:
+        let b=c["batches"][i]
+        let n=b["n"].getInt()
+        let x=load(b["x"],[n,ni],F)
+        var labels:seq[int]
+        for j in b["labels"]: labels.add(j.getInt())
+        let batch=model.accumulateCrossEntropy(x,labels,mode,8.0,true)
+        doAssert batch.status==tbAccepted and batch.samples==n and not batch.logits.requiresGrad
+        checkArray(ajson(model.predict(x)),ajson(batch.logits),"normalized inference",F)
+        let divisor=8.0*float64(n)
+        let row=newJObject()
+        row["loss"] = %*[float64(batch.sumLoss)/float64(n)]
+        row["logits"]=ajson(batch.logits); row["dx"]=ajson(batch.inputGradient,divisor)
+        for k,p in ps: row["grad" & $k]=ajson(p.gradientAs(F),divisor)
+        doAssert opt.step(lossScale=8,divisor=float64(n)).status==typedApplied
+        for k,p in ps:
+          row["weight" & $k]=ajson(p.masterAs(F))
+          row["m" & $k]=ajson(opt.momentAs(p,false,F))
+          row["step" & $k]= %*[opt.stepCount(p)]
+          doAssert opt.stepCount(p)==uint64(i+1) and not p.hasGradient
+          if name=="adamw": row["v" & $k]=ajson(opt.momentAs(p,true,F))
+        let expected=c["oracle"][i]
+        doAssert row.len==expected.len
+        for key,ex in expected: checkArray(row[key],ex,name & " " & key,F)
+        observations.add(%*{"case":name,"dtype":(if F is float64:"f64" else:"f32"),
+          "mode":(if mode==tdmManual:"manual" else:"autograd"),"step":i+1,"values":row})
+
+proc transactions[F:SomeFloat](_:typedesc[F]) =
+  let d=strict(F)
+  let w=newTypedParameter("w",onesOf[F]([2,3]),d)
+  let b=newTypedParameter("b",zerosOf[F]([3]),d)
+  let gamma=newTypedParameter("gamma",onesOf[F]([3]),d)
+  let beta=newTypedParameter("beta",zerosOf[F]([3]),d)
+  let model=newTypedMlp([typedDenseNorm(w,b,gamma,beta)],F)
+  let opt=newTypedOptimizer(typedSgdConfig(),model.parameters)
+  let x=onesOf[F]([3,2])
+  doAssert model.accumulateCrossEntropy(x,[0,1,1]).status==tbAccepted
+  let before=opt.typedSnapshot()
+  let bad=x.to(F); bad.basePtr[4]=F(NaN)
+  for mode in [tdmManual,tdmAutograd]:
+    doAssert model.accumulateCrossEntropy(bad,[0,1,1],mode).status==tbNonFinite
+    doAssert opt.typedSnapshot()==before
+    reject: discard model.accumulateCrossEntropy(x,[0,1,3],mode)
+    doAssert opt.typedSnapshot()==before
+  reject: discard model.trainCrossEntropyStep(opt,x,[0,1,1]) # pending gradients exist
+  for p in model.parameters: p.zeroGrad()
+  doAssert model.trainCrossEntropyStep(opt,x,[0,1,1],tdmAutograd).update.status==typedApplied
+  # Unequal microbatches normalize by examples, not number of classes.
+  doAssert model.accumulateCrossEntropy(x,[0,1,1],tdmManual).status==tbAccepted
+  var full:seq[TensorOf[F]]
+  for p in model.parameters: full.add(p.gradientAs(F)); p.zeroGrad()
+  doAssert model.accumulateCrossEntropy(unsafeSlice(x,0,0,1),[0],tdmManual).status==tbAccepted
+  doAssert model.accumulateCrossEntropy(unsafeSlice(x,0,1,3),[1,1],tdmAutograd).status==tbAccepted
+  for i,p in model.parameters: checkArray(ajson(p.gradientAs(F)),ajson(full[i]),"microbatch",F)
+  let badModel=newTypedMlp([typedDense(w,b,taRelu)],F)
+  reject: discard badModel.accumulateCrossEntropy(x,[0,1,1])
+  reject: discard newTypedMlp([typedDenseNorm(w,b,gamma,beta,epsilon=0.0)],F)
+
+proc tiedAndMemory[F:SomeFloat](_:typedesc[F]) =
+  let ctx=newExecutionContext(threads=1,memoryLimit=2*1024*1024)
+  proc run() =
+    withContext(ctx):
+      let x=emptyOf[F]([3,3])
+      for i in 0..<x.numel: x.basePtr[i]=F(i-4)/F(4)
+      let view=strided(x)
+      let a=onesOf[F]([3]); let b=zerosOf[F]([3])
+      let bn=newTypedBatchNorm1d(3,F)
+      resetTensorAllocationCount()
+      discard typedLayerNormForward(view,a,b,capture=false)
+      doAssert tensorAllocationCount()==1
+      resetTensorAllocationCount()
+      discard typedBatchNormForward(bn,view,a,b,training=false,capture=false)
+      doAssert tensorAllocationCount()==1
+      resetTensorAllocationCount()
+      discard crossEntropyLogitsRaw(view,[1,0,2])
+      doAssert tensorAllocationCount()==1
+      # Normalization gamma/beta may share one owner, and bias may be frozen.
+      let d=strict(F)
+      let w=newTypedParameter("w",onesOf[F]([3,3]),d)
+      let bias=newTypedParameter("bias",zerosOf[F]([3]),d,false)
+      let tied=newTypedParameter("norm",onesOf[F]([3]),d)
+      let model=newTypedMlp([typedDenseNorm(w,bias,tied,tied,taTanh)],F)
+      let opt=newTypedOptimizer(typedAdamWConfig(),model.parameters)
+      doAssert model.parameters.len==3
+      let target=zerosOf[F]([3,3])
+      doAssert model.accumulateMse(x,target,tdmManual).status==tbAccepted
+      let first=tied.gradientAs(F)
+      for p in model.parameters: p.zeroGrad()
+      doAssert model.accumulateMse(x,target,tdmAutograd).status==tbAccepted
+      checkArray(ajson(tied.gradientAs(F)),ajson(first),"tied norm MSE VJP",F)
+      doAssert not bias.hasGradient
+      doAssert opt.step(divisor=9).status==typedApplied
+      doAssert opt.stepCount(tied)==1 and opt.stepCount(bias)==0
+  try:
+    run()
+    doAssert memoryUsed(ctx)==0,"typed norm/logits leaked accounted tensor storage"
+  finally: shutdown(ctx)
+
+block finiteDifference:
+  let xx=emptyOf[float64]([3,3])
+  let g=emptyOf[float64]([3]); let b=onesOf[float64]([3])
+  let dy=emptyOf[float64]([3,3])
+  for i in 0..<9:
+    xx.basePtr[i]=float64((i*7 mod 13)-6)/8.0
+    dy.basePtr[i]=float64((i*5 mod 11)-5)/8.0
+  for i in 0..<3: g.basePtr[i]=float64(i-1)*0.75
+  let eps=0.0009765625
+  for bn in [false,true]:
+    proc forward(x:TensorF64):TypedNormForward[float64] =
+      if bn: typedBatchNormForward(newTypedBatchNorm1d(3,float64,eps),x,g,b)
+      else: typedLayerNormForward(x,g,b,eps)
+    proc objective(x:TensorF64):float64 =
+      let y=forward(x).output
+      for i in 0..<9: result+=y.basePtr[i]*dy.basePtr[i]
+    let r=forward(xx)
+    let derivative=typedNormBackward(r.cache,dy)
+    let h=1e-6
+    for i in 0..<9:
+      let xp=xx.to(float64); let xm=xx.to(float64)
+      xp.basePtr[i]+=h; xm.basePtr[i]-=h
+      let fd=(objective(xp)-objective(xm))/(2*h)
+      doAssert abs(fd-derivative.dx.basePtr[i])<1e-8,"norm finite difference"
+normCases(float32); normCases(float64)
+logitCases(float32); logitCases(float64)
+modelCases(float32); modelCases(float64)
+transactions(float32); transactions(float64)
+tiedAndMemory(float32); tiedAndMemory(float64)
+if paramCount()>0: writeFile(paramStr(1),$observations & "\n")
+echo "PASS typed norm/logits: FP32 values=",checked32," max_abs=",max32,
+  "; FP64 values=",checked64," max_abs=",max64,
+  "; stable offsets/extremes, strided, running-state rollback, manual/autograd, SGD/AdamW, microbatches, FD, memory"

@@ -85,3 +85,62 @@ typedef uint64_t u2 __attribute__((vector_size(16)));
 typedef float f2 __attribute__((vector_size(8)));
 FAMILY(,nml_ordered_neon,d2,u2,f2,2)
 #endif
+
+/* Homogeneous FP32/FP64: reuse each loaded lane vector for four complete
+ * independent cells in the other dimension. Keep each K stream ordered;
+ * no packing, horizontal sum, heap scratch, or speculative tail access.
+ * Compile the full tile as a constant-sized body to keep accumulators in
+ * registers. Partial row tiles use the same arithmetic and validity mask. */
+#define STRICT_TILE(T,V,U,L,ROWS) do { \
+    V sum[ROWS]={{0}},corr[ROWS]={{0}}; \
+    if(add) for(int r=0;r<ROWS;r++){ \
+        V init; for(int l=0;l<L;l++) init[l]=out[r*os+l*ol]; \
+        STEP(V,U,sum[r],corr[r],init); \
+    } \
+    for(int64_t p=0;p<k;p++){ \
+        V vb; const T *lp=lanes+p*ks; \
+        if(ls==1) memcpy(&vb,lp,sizeof(vb)); \
+        else for(int l=0;l<L;l++) vb[l]=lp[l*ls]; \
+        for(int r=0;r<ROWS;r++){ \
+            V va; T x=broadcast[r*rs+p*bs]; \
+            for(int l=0;l<L;l++) va[l]=x; \
+            V prod=va*vb; \
+            STEP(V,U,sum[r],corr[r],prod); \
+        } \
+    } \
+    uint64_t mask=0; \
+    for(int r=0;r<ROWS;r++){ \
+        V value=sum[r]+corr[r]; \
+        for(int l=0;l<L;l++) if(isfinite(value[l])) { \
+            out[r*os+l*ol]=value[l]; mask|=UINT64_C(1)<<(r*L+l); \
+        } \
+    } \
+    return mask; \
+} while(0)
+#define STRICT_KERNEL(ATTR, NAME, T, V, U, L) \
+ATTR uint64_t NAME(T *out, const T *broadcast, const T *lanes, \
+        int64_t k,int64_t rs,int64_t bs,int64_t ks,int64_t ls, \
+        int64_t os,int64_t ol,int rows,int add) { \
+    switch(rows){ \
+    case 4: STRICT_TILE(T,V,U,L,4); \
+    case 3: STRICT_TILE(T,V,U,L,3); \
+    case 2: STRICT_TILE(T,V,U,L,2); \
+    case 1: STRICT_TILE(T,V,U,L,1); \
+    default: return 0; \
+    } \
+}
+#if defined(__x86_64__)
+typedef float sf8 __attribute__((vector_size(32)));
+typedef uint32_t su8 __attribute__((vector_size(32)));
+typedef float sf16 __attribute__((vector_size(64)));
+typedef uint32_t su16 __attribute__((vector_size(64)));
+STRICT_KERNEL(__attribute__((target("avx2"))),nml_strict_avx2_f32,float,sf8,su8,8)
+STRICT_KERNEL(__attribute__((target("avx2"))),nml_strict_avx2_f64,double,d4,u4,4)
+STRICT_KERNEL(__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl"))),nml_strict_avx512_f32,float,sf16,su16,16)
+STRICT_KERNEL(__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl"))),nml_strict_avx512_f64,double,d8,u8,8)
+#elif defined(__aarch64__)
+typedef float sf4 __attribute__((vector_size(16)));
+typedef uint32_t su4 __attribute__((vector_size(16)));
+STRICT_KERNEL(,nml_strict_neon_f32,float,sf4,su4,4)
+STRICT_KERNEL(,nml_strict_neon_f64,double,d2,u2,2)
+#endif

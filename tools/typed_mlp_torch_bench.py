@@ -24,7 +24,7 @@ def main():
     fields=("predict_ns","forward_backward_ns","step_ns")
     rows=[]
     for (batch,ni,nh,no),threads,dt in product(
-            [(4,16,16,8),(16,64,64,32),(32,128,128,64)], [1,4], ["F32","F64"]):
+            [(4,16,16,8),(16,64,64,32),(32,128,128,64),(64,256,256,128)], [1,4], ["F32","F64"]):
         torch.set_num_threads(threads)
         dtype=torch.float32 if dt=="F32" else torch.float64
         def filled(shape,salt):
@@ -38,7 +38,7 @@ def main():
         def pred():
             return torch.tanh(x@w[0]+w[1])@w[2]+w[3]
         samples=[]
-        for i in range(5):
+        for i in range(7):
             phase="first" if i==0 else "warmup" if i==1 else "warm"
             t=time.perf_counter_ns()
             with torch.no_grad(): output=pred()
@@ -58,7 +58,7 @@ def main():
             n=[r for r in nim if r["backend"]=="backendAuto" and r["mode"]==mode
                and r["dtype"]==dt and int(r["threads"])==threads and r["phase"]=="warm"
                and tuple(int(r[k]) for k in ("batch","in","hidden","out"))==(batch,ni,nh,no)]
-            if len(n)!=3: raise AssertionError("Nim warm sample coverage mismatch")
+            if len(n)!=5: raise AssertionError("Nim warm sample coverage mismatch")
             ns=stats(n,fields)
             rows.append(dict(shape=[batch,ni,nh,no],threads=threads,dtype=dt,
                 nim_mode=mode,torch_mode="autograd",nim_last_forward_isa=n[0]["last_forward_isa"],
@@ -68,4 +68,11 @@ def main():
     args.output.write_text(json.dumps({"schema":"nimml-typed-mlp-timing/v1",
         "torch_version":torch.__version__,"results":rows},indent=2)+"\n")
     print("Paired CPU timing groups:",len(rows))
+    for row in rows:
+        n,t=row["nim_median_ns"],row["torch_median_ns"]
+        print("TIMING",row["shape"],row["threads"],row["dtype"],row["nim_mode"],
+              "nim_ms",*[round(v/1e6,5) for v in n.values()],
+              "torch_ms",*[round(v/1e6,5) for v in t.values()],
+              "train_ratio",round((n["forward_backward_ns"]+n["step_ns"])/
+                                  max(1,t["forward_backward_ns"]+t["step_ns"]),4))
 if __name__=="__main__": main()
