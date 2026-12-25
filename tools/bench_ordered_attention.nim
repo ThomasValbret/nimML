@@ -290,7 +290,7 @@ proc lot58Pair[F:SomeFloat](width,n,groups,threads:int;backend:BackendKind;
     var expected:TypedAttentionGradients[F]
     for i,sc in schedules:
       caches[i]=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
-        gradientAccumulation=mode,backwardSchedule=sc)).cache
+        gradientAccumulation=mode,backwardSchedule=sc,backwardLayout=tblRows)).cache
       let g=typedAttentionBackward(caches[i],dy)
       if i==0:expected=g
       else:
@@ -338,7 +338,72 @@ proc lot58Bench[F:SomeFloat](_:typedesc[F]) =
         for policy in [tgaNative,tgaCompensated]:
           lot58Pair(128,128,1,t,be,policy,F)
 
-if paramCount()==1 and paramStr(1) in ["--lot58","--lot58-quick"]:
+# Fixed hardware ISA and same forward inputs: the layout is the only
+# variable between explicit split arms. Include group baseline and real
+# auto schedule to expose any loss from the new geometry admission.
+proc identical59[F:SomeFloat](a,b:TypedAttentionGradients[F]) =
+  for (x,y) in [(a.dq,b.dq),(a.dk,b.dk),(a.dv,b.dv)]:
+    doAssert x.shape==y.shape
+    for i in 0..<x.numel:
+      when F is float64:doAssert cast[uint64](x.basePtr[i])==cast[uint64](y.basePtr[i])
+      else:doAssert cast[uint32](x.basePtr[i])==cast[uint32](y.basePtr[i])
+
+proc lot59Pair[F:SomeFloat](width,n,g,t:int;be:BackendKind;mode:TypedGradientAccumulation;_:typedesc[F]) =
+  let q=patterned([1,4,n,width],3,F);let k=patterned([1,g,n,width],1,F)
+  let v=patterned([1,g,n,width],2,F);let dy=patterned([1,4,n,width],4,F)
+  let ctx=newExecutionContext(threads=t,backend=be,memoryLimit=128*1024*1024)
+  withContext(ctx):
+    const arms=[(tbsGroups,tblRows),(tbsSplit,tblRows),(tbsSplit,tblPairs),(tbsAuto,tblAuto)]
+    const labels=["groups","rows","pairs","auto"]
+    var caches:array[4,TypedAttentionCache[F]]
+    var expected:TypedAttentionGradients[F]
+    for i,arm in arms:
+      caches[i]=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
+        gradientAccumulation=mode,backwardSchedule=arm[0],backwardLayout=arm[1])).cache
+      let grad=typedAttentionBackward(caches[i],dy)
+      if i==0:expected=grad
+      else:identical59(grad,expected)
+    for warm in 1..<12:
+      for j in 0..<4:
+        let i=(j+warm) mod 4
+        discard typedAttentionBackward(caches[i],dy)
+    for rep in 0..<5:
+      for j in 0..<4:
+        let i=if rep mod 2==0:(j+rep div 2) mod 4 else:(3-j+rep div 2) mod 4
+        let start=getMonoTime()
+        let grad=typedAttentionBackward(caches[i],dy)
+        let ms=elapsed(start);let st=lastTypedAttentionBackwardStats()
+        identical59(grad,expected)
+        let visible=4*n*(n+1) div 2
+        doAssert st.scoreVectorKeys+st.scoreScalarKeys==visible
+        doAssert st.dpVectorKeys+st.dpScalarKeys==visible and st.scoreReplayKeys==0 and st.dpReplayKeys==0
+        doAssert st.tuning.phase==otpBypass
+        echo (when F is float64:"f64" else:"f32"),",",t,",",n,",",width,",",g,",",be,",",mode,",",labels[i],",",
+          st.schedule,",",st.layout,",",st.isa,",",rep,",",ms,",",st.stagingBytes,",",st.waves,",",
+          st.queryChunks,",",st.kvChunks,",",st.queryNs,",",st.kvNs,",",st.kvPairs,",",st.kvSingles,",",
+          st.scoreVectorKeys+st.scoreScalarKeys,",",st.dpVectorKeys+st.dpScalarKeys,",",st.scheduleTuning.phase,",",
+          st.scheduleTuning.completed,",",st.scheduleTuning.chosen,",",st.scheduleTuning.chosenLayout,",",st.scheduleTuning.arms,",",st.scheduleTuning.groupsNs[0],",",
+          st.scheduleTuning.groupsNs[1],",",st.scheduleTuning.groupsNs[2],",",st.scheduleTuning.splitNs[0],",",
+          st.scheduleTuning.splitNs[1],",",st.scheduleTuning.splitNs[2],",",
+          st.scheduleTuning.pairNs[0],",",st.scheduleTuning.pairNs[1],",",st.scheduleTuning.pairNs[2]
+  ctx.shutdown()
+
+proc lot59Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
+  for be in pairedBackends():
+    if be==backendAuto:continue
+    for (n,width,g,t) in [(128,64,1,1),(128,64,1,4),(128,64,4,8),(512,64,1,4),
+        (512,64,1,8),(512,64,2,8),(1024,64,1,4),(128,128,1,4),(512,128,1,4)]:
+      if quick and (n==1024 or width==128 or g!=1):continue
+      lot59Pair(width,n,g,t,be,tgaCompensated,F)
+    if not quick:
+      for (n,width,t) in [(128,64,1),(128,128,4),(512,64,4)]:
+        lot59Pair(width,n,1,t,be,tgaNative,F)
+
+if paramCount()==1 and paramStr(1) in ["--lot59","--lot59-quick"]:
+  echo "dtype,threads,context,head_width,kv_heads,backend,accumulation,arm,schedule,layout,isa,rep,ms,staging_bytes,waves,query_chunks,kv_chunks,query_ns,kv_ns,kv_pairs,kv_singles,score_keys,dp_keys,schedule_phase,schedule_completed,schedule_chosen,chosen_layout,arms,groups_pair0_ns,groups_pair1_ns,groups_pair2_ns,split_pair0_ns,split_pair1_ns,split_pair2_ns,pair_pair0_ns,pair_pair1_ns,pair_pair2_ns"
+  lot59Bench(float32,paramStr(1)=="--lot59-quick")
+  lot59Bench(float64,paramStr(1)=="--lot59-quick")
+elif paramCount()==1 and paramStr(1) in ["--lot58","--lot58-quick"]:
   echo "dtype,threads,context,head_width,kv_heads,backend,accumulation,requested,schedule,isa,rep,ms,score_vector_keys,score_scalar_keys,chunks,query_chunks,kv_chunks,waves,staging_bytes,correction_bytes,delta_bytes,query_ns,kv_ns,kv_vector_keys,kv_scalar_keys,tuning_phase,tuning_completed,schedule_phase,schedule_completed,schedule_chosen,groups_pair0_ns,groups_pair1_ns,groups_pair2_ns,split_pair0_ns,split_pair1_ns,split_pair2_ns"
   if paramStr(1)=="--lot58":
     lot58Bench(float32)

@@ -145,3 +145,69 @@ contended VM (qualification jobs were concurrently running);
 they establish exercised mechanisms and mixed performance, not a
 general improvement. Campaign 1552 will repeat the same grid on VPS
 with available PyTorch and emit the raw CSV and validated JSON.
+
+# Lot 59 — packed key pairs, ordered SIMD and three-arm calibration
+
+## Data layout and ownership
+
+`typedAttentionConfig(backwardLayout=tblAuto)` is the default. `tblRows`
+retains the lot-58 row-major wave. `tblPairs` packs the same logical wave
+into consecutive `[rows,2]` panels, one panel per pair of adjacent keys.
+An odd last allocated slot is `[rows,1]`. There is no padding, and the
+payload, maximum 4 MiB, and number of waves are unchanged. In a split
+wave, the producer constructs up to 64 probabilities and score adjoints
+in thread-local stack arrays, updates dQ in the original order, then
+packs the weights into panels. Only probabilities of masked keys are
+initialized; zero-probability adjoints are never read.
+
+Each KV worker owns one pair of keys (or the final singleton), with
+separate sums/corrections for each key. AVX2, AVX-512 and AArch64 NEON
+kernels share the contiguous Q/upstream source vector load for both keys.
+Each key follows the same head/query order, including scalar feature
+tails, within the union of the two causal/window intervals. A zero
+probability skips its product and adjoint independently. The final
+singleton uses the existing one-key kernel. There are no concurrent
+writes to either key's output, and no new floating-point reductions.
+Both weights and adjoints remain in the configured FP32 or FP64; no
+FMA, approximate exp, or fast-math. Packing is producer work, not free.
+
+Explicit `tbsSplit` with `tblAuto` retains the historical row layout;
+use `tblPairs` to explicitly request the new path. Both layouts obey
+all lot-58 split safety/cap/fallback constraints. Auto is a real-call
+comparison, not a CPU-brand heuristic. For eligible splits with
+Tk >= 128 and Dk,Dv >= 64 and available pair kernel, `tblAuto` measures
+three arms: whole groups, split/rows, split/pairs. One warmup per arm,
+then three Latin-square rounds (12 actual successful VJPs total).
+No extra VJP is performed. Either split must beat groups by a ratio of
+1.10 in the medians and at least two rounds; pairs must additionally
+beat rows by 1.05 if rows qualify. Ties favor the simpler path. Fixed
+layout or smaller geometries use the original eight-call two-arm test.
+Cache keys distinguish the layout candidate set, dtype, ISA, shape,
+mask, strides, threads and wave size. The separate post-settlement
+ISA tuner distinguishes row and pair layouts; it is not a joint
+exhaustive search, and a later ISA choice may alter relative speeds.
+Two failed trials abandon the cache entry; no further sampling on a
+full TLS cache. No changes to the forward path or Transformer format.
+
+Telemetry: `layout`, `kvPairs` and `kvSingles` report actual ownership
+(`2*kvPairs+kvSingles == B*KVheads*Tk` when split);
+`scheduleTuning.arms`, `chosenLayout`, `pairNs` record the candidate
+set and raw samples (`splitNs` is the row-arm times for three-way
+calibration). Group fallback reports rows and zero KV-owner calls.
+
+## Qualification
+
+`bash tools/bench_ordered_attention.sh lot59` tests fixed, detected ISA
+contexts and four arms (groups, rows, pairs, auto), FP32/64, native and
+compensated accumulation, 64/128 feature widths, 128/512/1024 contexts,
+1/4/8 threads, MQA/GQA and MHA control. It checks dQ/dK/dV bit patterns
+on every sample on all architectures, exact visible score/dP counts,
+identical staging payload/waves, ownership counts, and calibration
+selection independently in the Python report. Five interleaved measured
+rounds follow 12 warm calls. The raw CSV and summary are proof-depth 3
+artifacts. Timings are not assertions; the row versus pair comparison
+measures the combined layout+kernel change (not separate causal
+contributions). Phase times include barriers, not hardware counter
+measurements. ARM performance and production-host performance require
+native qualification; no claim based on x86 emulation. The lot-58
+benchmark explicitly retains row staging for historical reproducibility.

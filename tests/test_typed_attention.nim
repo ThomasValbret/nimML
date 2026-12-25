@@ -379,6 +379,12 @@ proc backwardCancellation[F:SomeFloat](_:typedesc[F]) =
       sameOrdered(splitD.dq,grad.dq,"split cancellation Q")
       sameOrdered(splitD.dk,grad.dk,"split cancellation K")
       sameOrdered(splitD.dv,grad.dv,"split cancellation V")
+      splitCfg.backwardLayout=tblPairs
+      let pairD=typedAttentionBackward(typedAttentionForward(q,k,v,splitCfg).cache,gy)
+      doAssert pairD.dq.basePtr[0]==expected
+      sameOrdered(pairD.dq,grad.dq,"pair cancellation Q")
+      sameOrdered(pairD.dk,grad.dk,"pair cancellation K")
+      sameOrdered(pairD.dv,grad.dv,"pair cancellation V")
       let stridedGrad=typedAttentionBackward(fw.cache,strided(gy))
       doAssert lastTypedAttentionBackwardStats().updateVectorTiles==0
       sameOrdered(stridedGrad.dq,grad.dq,"strided upstream Q")
@@ -402,6 +408,11 @@ proc backwardCancellation[F:SomeFloat](_:typedesc[F]) =
       for z in 0..<64:doAssert d3.dv.basePtr[z]==expected
       let split3=typedAttentionBackward(typedAttentionForward(q3,k3,v3,splitCfg).cache,g3)
       for z in 0..<64:doAssert split3.dv.basePtr[z]==expected
+      # Two equally weighted keys: both pair-owned dV accumulators must
+      # preserve the cancellation across heads, not combine their sums.
+      let k4=zerosOf[F]([1,1,2,64])
+      let pair4=typedAttentionBackward(typedAttentionForward(q3,k4,k4,splitCfg).cache,g3)
+      for z in 0..<128:doAssert pair4.dv.basePtr[z]==expected/F(2)
     # A zero probability must not use a speculative, overflowing dP.
     let zq1=zerosOf[F]([1,1,1,64]);zq1.basePtr[0]=F(1)
     let zk1=zerosOf[F]([1,1,64,64]);let zv1=zerosOf[F]([1,1,64,64])
@@ -426,7 +437,7 @@ proc backwardCancellation[F:SomeFloat](_:typedesc[F]) =
     sameOrdered(fastR.dk,refR.dk,"backward score replay dK")
     sameOrdered(fastR.dv,refR.dv,"backward score replay dV")
     let splitR=typedAttentionBackward(typedAttentionForward(rq,rk,rv,
-      typedAttentionConfig(scale=small,backwardSchedule=tbsSplit)).cache,rg)
+      typedAttentionConfig(scale=small,backwardSchedule=tbsSplit,backwardLayout=tblPairs)).cache,rg)
     sameOrdered(splitR.dq,refR.dq,"split score replay dQ")
     sameOrdered(splitR.dk,refR.dk,"split score replay dK")
     sameOrdered(splitR.dv,refR.dv,"split score replay dV")
@@ -532,7 +543,7 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
       (1,4,1,65,129,64,67,true,-1,0),
       (2,4,2,37,137,65,64,true,13,23),
       (1,4,2,33,131,128,64,false,-1,0),
-      (1,3,3,7,19,3,5,true,-1,4)]:
+      (1,3,3,7,19,3,5,true,-1,4),(1,2,1,5,7,5,3,true,0,1)]:
     let q=patterned([b,h,n,kw],11,F);let k=patterned([b,g,m,kw],12,F)
     let v=patterned([b,g,m,vw],13,F);let gy=patterned([b,h,n,vw],14,F)
     let tile=min(m,TypedAttentionTile)
@@ -545,7 +556,10 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
       let cfg=typedAttentionConfig(causal,start,window,gradientAccumulation=mode,backwardSchedule=tbsGroups)
       var scfg=cfg;scfg.backwardSchedule=tbsSplit;scfg.backwardScratchBytes=cap
       let cache=typedAttentionForward(q,k,v,cfg).cache
-      let splitCache=typedAttentionForward(q,k,v,scfg).cache
+      scfg.backwardLayout=tblRows
+      let rowCache=typedAttentionForward(q,k,v,scfg).cache
+      scfg.backwardLayout=tblPairs
+      let pairCache=typedAttentionForward(q,k,v,scfg).cache
       for be in [backendScalar,backendAvx2,backendAvx512,backendNeon]:
         let want=case be
           of backendAvx2:isaAvx2Fma
@@ -558,22 +572,29 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
           withContext(ctx):
             let refg=typedAttentionBackward(cache,gy)
             let supported=orderedAttentionDispatch(F is float64).queryGrad!=nil
-            for dy in [gy,tokenMajor(gy),strided(gy)]:
-              let d=typedAttentionBackward(splitCache,dy)
-              let st=lastTypedAttentionBackwardStats()
-              identicalSchedule(d,refg)
-              doAssert st.scoreVectorKeys+st.scoreScalarKeys==visible
-              doAssert st.dpVectorKeys+st.dpScalarKeys==visible
-              if supported and dy.strides[3]==1:
-                doAssert st.schedule==tbsSplit and st.stagingBytes==cap
-                doAssert st.waves==(m+tile-1) div tile
-                doAssert st.queryChunks>=st.waves and st.kvChunks>=st.waves
-                doAssert st.workerChunks==st.queryChunks+st.kvChunks
-                doAssert st.correctionBytes==(if mode==tgaCompensated:float64(q.numel*sizeof(F)) else:0.0)
-                if threads>1 and b*h*n*tile*(kw+vw)>=65536:
-                  doAssert st.queryChunks>st.waves and st.kvChunks>st.waves
-              else:
-                doAssert st.schedule==tbsGroups and st.stagingBytes==0
+            for (splitCache,layout) in [(rowCache,tblRows),(pairCache,tblPairs)]:
+              for dy in [gy,tokenMajor(gy),strided(gy)]:
+                let d=typedAttentionBackward(splitCache,dy)
+                let st=lastTypedAttentionBackwardStats()
+                identicalSchedule(d,refg)
+                doAssert st.scoreVectorKeys+st.scoreScalarKeys==visible
+                doAssert st.dpVectorKeys+st.dpScalarKeys==visible
+                if supported and dy.strides[3]==1:
+                  doAssert st.schedule==tbsSplit and st.stagingBytes==cap
+                  doAssert st.layout==layout
+                  doAssert st.kvPairs*2+st.kvSingles==b*g*m
+                  if layout==tblRows:doAssert st.kvPairs==0
+                  else:
+                    doAssert st.kvPairs==b*g*(m div 2)
+                    doAssert st.kvSingles==b*g*(m mod 2)
+                  doAssert st.waves==(m+tile-1) div tile
+                  doAssert st.queryChunks>=st.waves and st.kvChunks>=st.waves
+                  doAssert st.workerChunks==st.queryChunks+st.kvChunks
+                  doAssert st.correctionBytes==(if mode==tgaCompensated:float64(q.numel*sizeof(F)) else:0.0)
+                  if threads>1 and b*h*n*tile*(kw+vw)>=65536:
+                    doAssert st.queryChunks>st.waves and st.kvChunks>st.waves
+                else:
+                  doAssert st.schedule==tbsGroups and st.stagingBytes==0
             # Explicit cap below one tile must preserve the baseline rather
             # than allocating outside the limit. Same cache can retry safely.
             scfg.backwardScratchBytes=1
@@ -596,30 +617,50 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
     let refg=typedAttentionBackward(groups,gy)
     let supported=orderedAttentionDispatch(F is float64).queryGrad!=nil
     var settled=tbsGroups
-    const order=[tbsGroups,tbsSplit,tbsSplit,tbsGroups,tbsGroups,tbsSplit,tbsSplit,tbsGroups]
-    for rep in 0..<11:
+    var settledLayout=tblRows
+    const order=[0,1,2,1,2,0,2,0,1,0,1,2]
+    func wins(x,y:array[3,int64];ratio:float64):bool =
+      var votes=0
+      for i in 0..2:
+        doAssert min(x[i],y[i])>0
+        if float64(x[i])*ratio<float64(y[i]):inc votes
+      let mx=max(min(x[0],x[1]),min(max(x[0],x[1]),x[2]))
+      let my=max(min(y[0],y[1]),min(max(y[0],y[1]),y[2]))
+      votes>=2 and float64(mx)*ratio<float64(my)
+    for rep in 0..<15:
       identicalSchedule(typedAttentionBackward(auto,gy),refg)
       let st=lastTypedAttentionBackwardStats()
       if supported:
-        doAssert st.scheduleTuning.completed==min(rep+1,8)
-        if rep<8:
-          doAssert st.schedule==order[rep] and st.tuning.phase==otpBypass
-          if rep<2:doAssert st.scheduleTuning.phase==tspWarmup
+        doAssert st.scheduleTuning.arms==3
+        doAssert st.scheduleTuning.completed==min(rep+1,12)
+        if rep<12:
+          doAssert st.schedule==(if order[rep]==0:tbsGroups else:tbsSplit)
+          doAssert st.layout==(if order[rep]==2:tblPairs else:tblRows)
+          doAssert st.tuning.phase==otpBypass
+          if rep<3:doAssert st.scheduleTuning.phase==tspWarmup
           else:doAssert st.scheduleTuning.phase==tspSample
-          if rep==7:
-            settled=st.scheduleTuning.chosen
-            var votes=0
-            let a=st.scheduleTuning.groupsNs;let b=st.scheduleTuning.splitNs
-            for i in 0..2:
-              doAssert min(a[i],b[i])>0
-              if float64(b[i])*1.10<float64(a[i]):inc votes
-            let ma=max(min(a[0],a[1]),min(max(a[0],a[1]),a[2]))
-            let mb=max(min(b[0],b[1]),min(max(b[0],b[1]),b[2]))
-            doAssert settled==(if votes>=2 and float64(mb)*1.10<float64(ma):tbsSplit else:tbsGroups)
+          if rep==11:
+            let a=st.scheduleTuning.groupsNs;let b=st.scheduleTuning.splitNs;let c=st.scheduleTuning.pairNs
+            if wins(b,a,1.10):settled=tbsSplit
+            if wins(c,a,1.10) and (settled==tbsGroups or wins(c,b,1.05)):
+              settled=tbsSplit;settledLayout=tblPairs
+            doAssert st.scheduleTuning.chosen==settled and st.scheduleTuning.chosenLayout==settledLayout
         else:
-          doAssert st.scheduleTuning.phase==tspSettled and st.schedule==settled
+          doAssert st.scheduleTuning.phase==tspSettled and st.schedule==settled and st.layout==settledLayout
         if st.schedule==tbsSplit:doAssert st.queryChunks>=4 and st.kvChunks>=4
       else:doAssert st.schedule==tbsGroups and st.scheduleTuning.phase==tspBypass
+    # Fixed layouts must use independent two-arm calibrations, with no
+    # samples inherited from the three-way entry.
+    for layout in [tblRows,tblPairs]:
+      let fixed=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,backwardLayout=layout)).cache
+      for rep in 0..<9:
+        identicalSchedule(typedAttentionBackward(fixed,gy),refg)
+        let st=lastTypedAttentionBackwardStats()
+        if supported:
+          doAssert st.scheduleTuning.arms==2 and st.scheduleTuning.completed==min(rep+1,8)
+          doAssert st.scheduleTuning.pairNs==[0'i64,0,0]
+          if st.schedule==tbsSplit:doAssert st.layout==layout
+          if rep==8:doAssert st.scheduleTuning.phase==tspSettled
   ctx.shutdown()
   doAssert ctx.memoryUsed==0
   let probe=newExecutionContext(threads=4,memoryLimit=32*1024*1024)
@@ -682,7 +723,7 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
   zq.basePtr[0]=F(1);zq.basePtr[64]=F(1)
   for j in 1..<64:zk.basePtr[j*64]=F(-1000);zv.basePtr[j*64]=large
   zg.basePtr[0]=large
-  let good=typedAttentionForward(zq,zk,zv,typedAttentionConfig(scale=1,backwardSchedule=tbsSplit)).cache
+  let good=typedAttentionForward(zq,zk,zv,typedAttentionConfig(scale=1,backwardSchedule=tbsSplit,backwardLayout=tblPairs)).cache
   let bad=typedAttentionForward(zq,zk,zv,typedAttentionConfig(scale=1,backwardSchedule=tbsGroups)).cache
   let edge=newExecutionContext(threads=4,memoryLimit=4*1024*1024)
   withContext(edge):
