@@ -171,17 +171,17 @@ proc sameOrdered[F:SomeFloat](a,b:TensorOf[F];name:string) =
   var x=newTensorReadCursor(a);var y=newTensorReadCursor(b)
   for i in 0..<a.numel:
     let av=nextTensorValue(x);let bv=nextTensorValue(y)
-    when defined(nimmlAttentionFmaStress) or defined(arm64) or defined(aarch64):
-      # Global contraction stress and default AArch64 FMA can change the
-      # original generated Nim scalar expressions. The isolated C kernel
-      # deliberately remains non-FMA; compare against the Decimal oracle too.
+    when defined(arm64) or defined(aarch64):
+      # Keep the existing ARM tolerance until strict compilation has been
+      # qualified there. On x86 even the global-FMA stress profile must
+      # now compare bitwise; neither attention translation unit contracts.
       let tol=(when F is float64:2e-13 else:4e-6)
       doAssert abs(float64(av)-float64(bv))<=tol*max(1.0,abs(float64(bv))),name & " stress drift"
     else:
       when F is float64:
-        doAssert cast[uint64](av)==cast[uint64](bv),name & " ordered FP64 drift @" & $i
+        doAssert cast[uint64](av)==cast[uint64](bv),name & " ordered FP64 drift @" & $i & ": " & $av & " != " & $bv
       else:
-        doAssert cast[uint32](av)==cast[uint32](bv),name & " ordered FP32 drift @" & $i
+        doAssert cast[uint32](av)==cast[uint32](bv),name & " ordered FP32 drift @" & $i & ": " & $av & " != " & $bv
 
 proc tokenMajor[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
   let b=x.shape[0];let h=x.shape[1];let t=x.shape[2];let d=x.shape[3]
@@ -228,7 +228,7 @@ proc wideQualify[F:SomeFloat](_:typedesc[F]) =
               else:doAssert st.valueVectorTiles==0
             else:
               doAssert st.isa==isaScalar and st.scoreVectorKeys==0 and st.valueVectorTiles==0
-            sameOrdered(fw.output,refFw.output,name & " forward " & $ctx.isa)
+            sameOrdered(fw.output,refFw.output,name & " forward " & $ctx.isa & " " & $mode)
             let d=typedAttentionBackward(fw.cache,dy)
             sameOrdered(d.dq,refGrad.dq,name & " dq")
             sameOrdered(d.dk,refGrad.dk,name & " dk")

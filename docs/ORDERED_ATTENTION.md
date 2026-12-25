@@ -46,9 +46,12 @@ in registers while retaining key order, old mass rescaling, normalized
 per-key weights, zero skipping and scalar feature remainder. C compilation
 isolates the architecture attributes and disables contraction and
 reassociation; it does not globally enable ISA features. No reduction tree
-or multiply-add fusion changes the arithmetic. On toolchains where other
-scalar code contracts (including the FMA stress profile), equality is
-evaluated against numerical tolerances as well as the independent oracle.
+or multiply-add fusion changes the arithmetic. The generated Nim attention
+translation unit also explicitly disables contraction and fast-math, so
+scalar fallback, vector path and VJP remain separately rounded even when
+the application enables FMA. The x86 FMA stress profile requires bit parity
+as well as the independent Decimal oracle; ARM retains the existing numeric
+tolerance until strict compilation has been qualified on ARM hardware.
 
 Scratch remains bounded by the existing 64 scores per worker plus fixed
 register microtiles / compiler spill slots. No K×Q matrix, heap allocation
@@ -112,7 +115,7 @@ attention 3,429 checks/dtype, unchanged release maximum absolute errors
 9.310e-8 FP32 and 2.220e-16 FP64. Wide oracle: 47,664 coefficient checks
 per dtype/profile (including repeated policies/layouts), max 1.707e-7
 FP32 and 3.886e-16 FP64. Full scalar/SIMD output and VJP bit parity on
-x86 in noncontracting profiles. Transformer release regression 8,315
+x86 in noncontracting profiles (original receipt). Transformer release regression 8,315
 checks/dtype: maxima 4.368e-6 and 9.770e-15, unchanged. CI planner:
 13 tests pass. No gather or FMA instruction in the new GCC x86 object.
 
@@ -146,3 +149,19 @@ in the actual alternating same-cache comparison. Revalidate on VPS
 with the published card; do not treat these ratios as production
 guarantees or as measured comparisons to PyTorch. ARM and hosted PyTorch
 comparison are pending.
+
+
+## CI correction (2026-12-25)
+
+The initial hosted x86 attention tests failed the first wide FP32
+bit-parity check across both CI workflows. The exact assertion was
+reproduced locally by enabling global `-mavx2 -mfma -ffp-contract=fast`
+without the prior tolerance escape. The generated Nim attention object
+contained 12 FMA instructions while the isolated SIMD C object contained
+none. After adding translation-unit-local strict flags to generated Nim
+and the external C compilation, the same reproducer passes every bitwise
+output/VJP comparison, and both attention objects have zero FMA
+instructions under those global flags. Historical and wide max errors
+match the noncontracting release receipt. No oracle or tolerance was
+loosened; the FMA stress profile now enforces the x86 bit-parity check.
+The stock hosted compiler/toolchain combination is to be revalidated by CI.

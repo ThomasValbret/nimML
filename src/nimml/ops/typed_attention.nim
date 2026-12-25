@@ -8,6 +8,13 @@ import ../backend/precision/ordered_attention
 import ../backend/dispatch
 import ./typed_normalization
 
+# The reference and SIMD paths implement separately rounded operations.
+# Hosted toolchains can contract generated C by default (or a caller can
+# enable FMA globally); isolating this unit keeps scalar, vector and VJP
+# arithmetic consistent without changing the application's compiler flags.
+when defined(gcc) or defined(clang):
+  {.localPassC: "-ffp-contract=off -fno-fast-math".}
+
 const TypedAttentionTile* = 64
 
 type

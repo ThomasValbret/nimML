@@ -17,7 +17,9 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     (defined(gcc) or defined(clang)):
   import std/os
   const path=currentSourcePath().parentDir / "ordered_attention.c"
-  {.compile:path.}
+  # Apply flags at the external C compilation as well as the source pragma.
+  # Do not depend on target-specific compiler defaults for contraction.
+  {.compile(path, "-ffp-contract=off -fno-fast-math").}
   template scoreDecl(name:untyped) =
     proc name(outp,q,k:pointer;count,width,keyStep:int64;scale:float64):uint64
       {.importc,cdecl,gcsafe,raises:[].}
