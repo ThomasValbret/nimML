@@ -92,6 +92,13 @@ class Planner(unittest.TestCase):
         self.assertEqual(mode, "targeted")
         self.assertIn("test_typed_attention", {c["case"] for c in selected["portable"]})
 
+    def test_typed_transformer_registered(self):
+        for profile in ("portable", "avx2", "arm", "bounds", "sanitize"):
+            self.assertIn("test_typed_transformer", {c["case"] for c in self.catalogue[profile]})
+        selected, mode = plan.scope(["src/nimml/nn/typed_transformer.nim"], self.catalogue)
+        self.assertEqual(mode, "targeted")
+        self.assertIn("test_typed_transformer", {c["case"] for c in selected["portable"]})
+
     def test_precision_consumer_detection(self):
         import tempfile
         from pathlib import Path
@@ -107,7 +114,7 @@ class Planner(unittest.TestCase):
                 self.assertFalse(plan.precision_leaves_isolated())
                 file.write_text("import std/math\nlet p: Precision_Policy\n")
                 self.assertFalse(plan.precision_leaves_isolated())
-                for name in ("matmul_As", "matvecPrecisionAs", "matmulPrecisionInto", "matvecIntoAs", "ordered_dispatch", "lastTypedContractionStats", "precisionTypedCpu", "autograd_64", "typed_optimizer", "TypedParameter", "typedAdamWConfig", "parameterPrecision", "accumulateTracked", "typed_mlp", "newTypedMlp", "trainMseStep", "withTypedReads", "readParameterMatmul", "strict_optimizer", "strictTileDispatch", "lastTypedStepStats", "typed_normalization", "typed_logits", "typedLayerNorm", "crossEntropyLogitsRaw", "typedBatchNormForward", "typedDenseNorm", "trainCrossEntropyStep", "typed_attention", "typedAttentionCached", "newTypedKvCache", "appendKv", "truncateKv"):
+                for name in ("matmul_As", "matvecPrecisionAs", "matmulPrecisionInto", "matvecIntoAs", "ordered_dispatch", "lastTypedContractionStats", "precisionTypedCpu", "autograd_64", "typed_optimizer", "TypedParameter", "typedAdamWConfig", "parameterPrecision", "accumulateTracked", "typed_mlp", "newTypedMlp", "trainMseStep", "withTypedReads", "readParameterMatmul", "strict_optimizer", "strictTileDispatch", "lastTypedStepStats", "typed_normalization", "typed_logits", "typedLayerNorm", "crossEntropyLogitsRaw", "typedBatchNormForward", "typedDenseNorm", "trainCrossEntropyStep", "typed_attention", "typedAttentionCached", "newTypedKvCache", "appendKv", "truncateKv", "typed_transformer", "newTypedTransformer", "newTypedLanguageModel", "appendTypedTokens", "restoreTypedLanguageCheckpoint", "parameterGeneration", "readParameterRows"):
                     file.write_text("import std/math\nlet f = " + name + "\n")
                     self.assertFalse(plan.precision_leaves_isolated(), name)
 
