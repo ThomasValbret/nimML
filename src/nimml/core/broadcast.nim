@@ -17,13 +17,13 @@ proc broadcasted*(t: Tensor, outShape: openArray[int]): Tensor =
   if t.shape == @outShape and t.isContiguous: return t
   t.broadcastTo(outShape).contiguous
 
-proc unbroadcast*(g: Tensor, target: openArray[int]): Tensor =
+proc unbroadcast*[T](g: TensorOf[T], target: openArray[int]): TensorOf[T] =
   ## Somme `g` sur les dimensions diffusées pour retrouver shape `target`.
   if g.shape == @target: return g.contiguous
   # Reject overflowing target products the same way `numel` / strides do.
   discard numel(target)
   let gc = g.contiguous
-  result = zeros(target)
+  result = zerosOf[T](target)
   let n = gc.shape.len
   let pad = n - target.len
   if pad < 0:

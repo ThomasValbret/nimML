@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - 'tools/neural_reference.py'
+      - 'tools/autograd64_oracle.py'
+      - 'tests/fixtures/autograd64.json'
+      - 'src/nimml/ops/autograd64.nim'
       - 'tools/neural_precision.py'
       - 'tools/test_neural_precision.py'
       - 'tools/run_neural_reference.sh'
@@ -39,6 +42,7 @@ jobs:
       - name: Verify FP64 oracle and record real FP32 PyTorch observations
         run: |
           python tools/neural_reference.py --verify-torch --torch-fp32 --observations build/precision/torch-fp32.csv
+          python tools/autograd64_oracle.py --verify-torch
           python -c 'import torch, numpy; print("torch="+torch.__version__+" numpy="+numpy.__version__)' > build/precision/versions.txt
       - uses: jiro4989/setup-nim-action@v2
         with:

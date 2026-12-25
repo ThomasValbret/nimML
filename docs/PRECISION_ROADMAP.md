@@ -393,3 +393,20 @@ Ne pas relancer 1533 : ses preuves restent valides pour son SHA.
 - Next: use actual CPU measurements to choose small/large shape and ISA
   thresholds; extend compact storage to widened FP64 products/accumulation
   without changing the existing explicit arithmetic contracts.
+
+### Lot 49 — FP64 autograd and explicit floating cast edges
+
+- [1538: 8/8 at exact lot-48 SHA](https://github.com/ThomasValbret/Omnitest/blob/27dee12cc0811df9db1fbe137dd48dc26d72d223/runs/run-20261225T052321-f6beaceb7ba2eabb/report.md),
+  131.308 s cumulative attempts, no retries. 720 samples, zero dyadic
+  oracle error; native Dense forward/dX/dW parity. VPS 128×256×128,
+  ordinary FP32 accumulation: FP16 scalar 19.505 ms vs AVX2 0.497 ms;
+  BF16 6.238 vs 0.489 ms. Legacy F32 AVX-512 0.228 ms (other contract).
+  Do not auto-demote; eventual ISA/precision calibration remains lot 56.
+- [Typed autograd contract](AUTOGRAD64.md): true FP64 values and adjoints,
+  explicit castTracked FP32↔FP64 edges, FP64 elementwise, reductions and
+  existing ordered GEMM/GEMV, typed views; shared graph order with
+  deterministic serial commits for FP64/mixed. Historical F32 ordered
+  parallel scheduler retained. First order only, no in-place mutation
+  during tracing, no FP64 optimizer yet.
+- Next lot 50: typed Parameters and optimizer state/masters, ownership,
+  atomic loss-scaling/overflow and persistence.

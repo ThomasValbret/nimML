@@ -2,7 +2,7 @@
 ## `experimental/` n'est pas réexporté ici (ML de recherche : import explicite).
 import nimml/core/[alloc, dtype, tensor, autograd, broadcast, token_ids]
 import nimml/ops/[simd, elementwise, reduce, gemm, linalg, functional,
-                  nn_layers, losses, sparse, mixed_matmul, precision_ops]
+                  nn_layers, losses, sparse, mixed_matmul, precision_ops, autograd64]
 import nimml/optim/[optimizer, schedulers]
 import nimml/data/[rng, dataset, dataloader, transform, validation]
 import nimml/nn/model
@@ -19,7 +19,7 @@ import nimml/nlp/[tokenizer, sampling, pre_tokenizer, sentencepiece, gpt2_tokeni
 import nimml/backend/[quantization, dispatch, os]
 import nimml/io/[safetensors, checkpoint, hf_map, gpt2, llama, compact_inference, onnx, classic_models]
 export alloc, dtype, tensor, autograd, broadcast, token_ids, simd, elementwise, reduce,
-       gemm, linalg, functional, nn_layers, losses, sparse, mixed_matmul, precision_ops,
+       gemm, linalg, functional, nn_layers, losses, sparse, mixed_matmul, precision_ops, autograd64,
        optimizer, schedulers, rng, dataset, dataloader, transform, validation,
        model, transformer_ops, attention, transformer, transformer_models, rnn, mlp, moe, lora,
        rope, qlora, cnn, ssm, vae, metrics, loss, configure, callbacks, fit, mixed_precision, lm_eval, lm_fit, classic_metrics, multiclass_metrics, weighted_metrics, clustering_metrics,

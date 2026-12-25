@@ -43,6 +43,68 @@ proc addGrad*(t: Tensor, g: Tensor) =
   else:
     addPS(t.grad.basePtr, t.grad.basePtr, gc.basePtr, n)
 
+proc makeOp*(d: TensorF64, parents: seq[TensorF64],
+             bwd: proc(g: TensorF64) {.gcsafe, closure.}) =
+  attachOp(d,parents,bwd)
+
+proc isTracked*(t: TensorF64): bool {.inline.} =
+  t != nil and t.requiresGrad
+
+proc detach*(t: TensorF64): TensorF64 =
+  checkTensor(t)
+  unsafeTensorOf(t.unsafeStorage,t.shape,t.strides,t.offset,t.device)
+
+proc addGrad*(t,g: TensorF64) =
+  checkTensor(t)
+  checkTensor(g)
+  if t.shape != g.shape:
+    raise newException(TensorError,"addGrad: incompatible FP64 gradient")
+  if not t.requiresGrad: return
+  if t.grad == nil:
+    t.grad = emptyOf[float64](t.shape)
+    t.grad.copyInto(g.detach)
+  else:
+    checkTensor(t.grad)
+    if t.grad.requiresGrad or not t.grad.isContiguous or sameBuffer(t,t.grad):
+      raise newException(TensorError,"addGrad: unsafe FP64 gradient destination")
+    # Avoid overlap with a caller-provided gradient view.
+    let src = if sameBuffer(g,t.grad): g.to(float64) else: g
+    let dst = t.grad.basePtr
+    if src.isContiguous:
+      let ps=src.basePtr
+      for i in 0..<t.numel: dst[i] += ps[i]
+    else:
+      var c = newTensorReadCursor(src)
+      for i in 0..<t.numel: dst[i] += nextTensorValue(c)
+
+proc zeroGrad*(t: TensorF64) =
+  if t != nil: t.grad = nil
+
+proc zeroGrad*(ts: openArray[TensorF64]) =
+  for t in ts: zeroGrad(t)
+
+proc parameterOf*[T](shape: openArray[int]): TensorOf[T] =
+  when not (T is float32 or T is float64):
+    {.error: "parameterOf supports FP32/FP64 only".}
+  result = zerosOf[T](shape)
+  result.requiresGrad = true
+
+proc castTracked*[T,U](t: TensorOf[T]; output: typedesc[U]): TensorOf[U] =
+  ## Floating cast VJP: cast the incoming adjoint explicitly to source dtype,
+  ## as in floating casts in training frameworks. Not a derivative of the
+  ## discontinuous bit-level rounding map. Raw to() remains untracked.
+  when not ((T is float32 or T is float64) and (U is float32 or U is float64)):
+    {.error: "castTracked supports FP32/FP64 only".}
+  result = t.to(U)
+  if isGradEnabled() and t.requiresGrad:
+    let p = t
+    let rule = proc(g: TensorOf[U]) {.gcsafe.} =
+      addGrad(p,g.to(T))
+    when T is U:
+      attachOp(result,@[p],rule)
+    else:
+      attachCastOp(result,p,rule)
+
 type
   GradEmitter* = proc(t, g: Tensor) {.gcsafe, closure.}
   PureBackward* = proc(g: Tensor; emit: GradEmitter) {.gcsafe, closure.}
@@ -111,6 +173,133 @@ proc attachViewGrad(view, parent: Tensor; meta: ViewMeta) {.gcsafe.} =
       emit(p, g))
 
 trackViewImpl = attachViewGrad
+
+proc attachViewGrad64(view,parent: TensorF64; meta: ViewMeta) {.gcsafe.} =
+  if not isGradEnabled(): return
+  let p = parent
+  let shape = parent.shape
+  case meta.kind
+  of voReshape:
+    makeOp(view,@[p],proc(g: TensorF64) {.gcsafe.} =
+      let gt = emptyOf[float64](shape)
+      gt.copyInto(g.detach)
+      addGrad(p,gt))
+  of voTranspose:
+    makeOp(view,@[p],proc(g: TensorF64) {.gcsafe.} =
+      addGrad(p,unsafeTranspose(g.detach)))
+  of voSlice:
+    let dim=meta.sliceDim
+    let a=meta.sliceA
+    let b=meta.sliceB
+    makeOp(view,@[p],proc(g: TensorF64) {.gcsafe.} =
+      let gt=zerosOf[float64](shape)
+      unsafeSlice(gt,dim,a,b).copyInto(g.detach)
+      addGrad(p,gt))
+  of voBroadcast:
+    makeOp(view,@[p],proc(g: TensorF64) {.gcsafe.} =
+      addGrad(p,unbroadcast(g.detach,shape)))
+  of voContiguous:
+    makeOp(view,@[p],proc(g: TensorF64) {.gcsafe.} = addGrad(p,g))
+
+trackView64Impl = attachViewGrad64
+
+type MixedNode = object
+  case wide: bool
+  of false: f32: Tensor
+  of true: f64: TensorF64
+
+proc node(t: Tensor): MixedNode {.inline.} = MixedNode(wide:false,f32:t)
+proc node(t: TensorF64): MixedNode {.inline.} = MixedNode(wide:true,f64:t)
+proc key(n: MixedNode): pointer {.inline.} =
+  if n.wide: cast[pointer](n.f64) else: cast[pointer](n.f32)
+
+proc mixedOrder(root: MixedNode): seq[MixedNode] =
+  ## One global postorder, including repeated/cross-precision edges, O(nodes)
+  ## heap traversal rather than recursion. Reject cycles before any gradient
+  ## writes. No concurrent commits from heterogeneous callbacks.
+  var state = initTable[pointer,uint8]()
+  var stack = @[(root,false)]
+  while stack.len > 0:
+    let (n,expanded) = stack.pop()
+    let k = n.key
+    if k == nil: continue
+    if expanded:
+      state[k] = 2
+      result.add(n)
+      continue
+    case state.getOrDefault(k)
+    of 2: continue
+    of 1: raise newException(TensorError,"backward: cyclic typed graph")
+    else: discard
+    state[k]=1
+    stack.add((n,true))
+    if n.wide:
+      let t=n.f64
+      if t.crossParent != nil: stack.add((node(t.crossParent),false))
+      for i in countdown(t.parents.len-1,0):
+        stack.add((node(t.parents[i]),false))
+    else:
+      let t=n.f32
+      if t.crossParent != nil: stack.add((node(t.crossParent),false))
+      for i in countdown(t.parents.len-1,0):
+        stack.add((node(t.parents[i]),false))
+
+proc validateMixed[T](t: TensorOf[T]) =
+  checkTensor(t)
+  if t.grad != nil and (t.grad.requiresGrad or not t.grad.isContiguous or sameBuffer(t,t.grad)):
+    raise newException(TensorError,"backward: unsafe typed gradient destination")
+  if t.grad != nil: checkTensor(t.grad)
+
+proc mixedBackward[T](loss,seed: TensorOf[T]) =
+  checkTensor(loss)
+  if not loss.requiresGrad: raise newException(TensorError,"backward: tensor is not tracked")
+  if seed != nil:
+    checkTensor(seed)
+    if seed.shape != loss.shape: raise newException(TensorError,"backward: incompatible seed")
+  let order = mixedOrder(node(loss))
+  # Reject gradient buffers aliasing any forward value or each other before
+  # committing. Operation adjoints are recreated each call.
+  var values = initHashSet[pointer]()
+  var gradients = initHashSet[pointer]()
+  for n in order:
+    if n.wide:
+      validateMixed(n.f64)
+      values.incl(cast[pointer](n.f64.unsafeStorage))
+    else:
+      validateMixed(n.f32)
+      values.incl(cast[pointer](n.f32.unsafeStorage))
+  template checkLeaf(t: untyped) =
+    if t.backwardFn == nil and t.grad != nil and t.grad.numel != 0:
+      let p = cast[pointer](t.grad.unsafeStorage)
+      if p in values or p in gradients:
+        raise newException(TensorError,"backward: aliased typed leaf gradient")
+      gradients.incl(p)
+  for n in order:
+    if n.wide: checkLeaf(n.f64)
+    else: checkLeaf(n.f32)
+  noGrad:
+    # Copy an explicit seed so external or accumulated leaf buffers cannot
+    # change it during the walk. No tracing of first-order gradient values.
+    let initial = if seed == nil: onesOf[T](loss.shape) else: seed.to(T)
+    for n in order:
+      if n.wide:
+        if n.f64.backwardFn != nil: n.f64.grad = nil
+      else:
+        if n.f32.backwardFn != nil: n.f32.grad = nil
+    addGrad(loss,initial)
+    for i in countdown(order.len-1,0):
+      let n=order[i]
+      if n.wide:
+        if n.f64.backwardFn != nil and n.f64.grad != nil:
+          let bwd=n.f64.backwardFn
+          bwd(n.f64.grad)
+      else:
+        if n.f32.backwardFn != nil and n.f32.grad != nil:
+          let bwd=n.f32.backwardFn
+          bwd(n.f32.grad)
+
+proc backward*(loss: TensorF64; seed: TensorF64 = nil) =
+  mixedBackward(loss,seed)
 
 proc serialBackward(order: seq[Tensor]) =
   for i in countdown(order.len - 1, 0):
@@ -237,18 +426,27 @@ proc backward*(loss: Tensor, seed: Tensor = nil) =
     raise newException(ValueError,"backward: tensor is not tracked")
   if seed != nil and seed.shape != loss.shape:
     raise newException(ValueError,"backward: incompatible seed")
-  let initial = if seed == nil: ones(loss.shape) else: seed
-
   var order: seq[Tensor]
   var visited = initHashSet[pointer]()
-  proc dfs(t: Tensor) {.gcsafe.} =
-    if t == nil: return
-    let key = cast[pointer](t)
-    if key in visited: return
+  var stack = @[(loss,false)]
+  # Same reverse-DFS commit order as before, but a long F32 prefix of a
+  # mixed graph cannot overflow the call stack before discovering a cast.
+  while stack.len > 0:
+    let (t,expanded)=stack.pop()
+    if t == nil: continue
+    if expanded:
+      order.add(t)
+      continue
+    let key=cast[pointer](t)
+    if key in visited: continue
     visited.incl(key)
-    for p in t.parents: dfs(p)
-    order.add(t)
-  dfs(loss)
+    if t.crossParent != nil:
+      mixedBackward(loss,seed)
+      return
+    stack.add((t,true))
+    for i in countdown(t.parents.len-1,0):
+      stack.add((t.parents[i],false))
+  let initial = if seed == nil: ones(loss.shape) else: seed
   # Fresh adjoints for every operation; only leaf gradients accumulate.
   for t in order:
     if t.backwardFn != nil: t.grad = nil
