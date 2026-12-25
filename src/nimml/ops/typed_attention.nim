@@ -19,6 +19,13 @@ const TypedAttentionTile* = 64
 
 type
   TypedAttentionKernel* = enum takAuto, takScalar, takScoreOnly, takValuesOnly
+  TypedGradientAccumulation* = enum tgaCompensated, tgaNative
+  TypedAttentionBackwardStats* = object
+    isa*:CpuIsa
+    scoreVectorKeys*,scoreScalarKeys*,scoreReplayKeys*:int
+    dpVectorKeys*,dpScalarKeys*,dpReplayKeys*:int
+    updateVectorTiles*,updateScalarTiles*,workerChunks*:int
+    correctionBytes*,deltaBytes*:float64 ## payload, excluding allocator metadata
   TypedAttentionStats* = object
     isa*: CpuIsa
     scoreVectorKeys*, scoreScalarKeys*, scoreReplayKeys*: int
@@ -30,6 +37,7 @@ type
     queryStart*: int   ## -1: align causal queries with suffix of the keys
     window*: int       ## 0: unbounded; positive causal window incl. self
     scale*: float64    ## 0: 1/sqrt(key dimension)
+    gradientAccumulation*:TypedGradientAccumulation ## same-dtype ordered Neumaier by default
     kernel*: TypedAttentionKernel ## auto = ordered ISA tiles; others isolate reference/one phase
   AttentionSum[F] = object
     total, correction: F
@@ -38,6 +46,7 @@ type
     causal: bool
     scale: F
     kernel: TypedAttentionKernel
+    gradientAccumulation:TypedGradientAccumulation
   TypedAttentionCache*[F] = ref object
     q,k,v,y,stats: TensorOf[F]
     shape: AttentionShape[F]
@@ -66,6 +75,11 @@ proc fail(msg: string) {.noreturn.} = raise newException(TensorError,msg)
 proc failNumber(msg: string) {.noreturn.} = raise newException(TypedNumericalError,msg)
 
 var lastAttentionStats {.threadvar.}: TypedAttentionStats
+var lastBackwardStats {.threadvar.}:TypedAttentionBackwardStats
+
+proc lastTypedAttentionBackwardStats*():TypedAttentionBackwardStats =
+  ## Last successfully completed backward on the calling thread.
+  lastBackwardStats
 
 proc lastTypedAttentionStats*():TypedAttentionStats =
   ## Last completed forward on the calling thread, not backward. Actual
@@ -73,8 +87,8 @@ proc lastTypedAttentionStats*():TypedAttentionStats =
   lastAttentionStats
 
 proc typedAttentionConfig*(causal = false; queryStart = -1; window = 0;
-    scale = 0.0; kernel=takAuto): TypedAttentionConfig =
-  TypedAttentionConfig(causal:causal,queryStart:queryStart,window:window,scale:scale,kernel:kernel)
+    scale = 0.0; kernel=takAuto; gradientAccumulation=tgaCompensated): TypedAttentionConfig =
+  TypedAttentionConfig(causal:causal,queryStart:queryStart,window:window,scale:scale,kernel:kernel,gradientAccumulation:gradientAccumulation)
 
 proc add[F](s: var AttentionSum[F]; x: F) {.inline.} =
   let t=s.total+x
@@ -113,7 +127,7 @@ proc shapeFor[F:SomeFloat](q:TensorOf[F]; batch,groups,keys,dk,dv:int;
   if config.window<0 or (not config.causal and config.window!=0):
     fail("typed attention window requires causal attention")
   result=AttentionShape[F](batch:batch,heads:q.shape[1],groups:groups,
-    queries:q.shape[2],keys:keys,dk:dk,dv:dv,causal:config.causal,window:config.window,kernel:config.kernel)
+    queries:q.shape[2],keys:keys,dk:dk,dv:dv,causal:config.causal,window:config.window,kernel:config.kernel,gradientAccumulation:config.gradientAccumulation)
   if config.causal:
     result.start=if config.queryStart == -1: keys-result.queries else: config.queryStart
     if result.start<0 or result.start>=keys or result.queries>keys-result.start:
@@ -323,54 +337,162 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   let dq=result.dq; let dk=result.dk; let dv=result.dv
   let qp=q.basePtr; let kp=k.basePtr; let vp=v.basePtr; let yp=y.basePtr
   let gy=upstream.basePtr; let dqp=dq.basePtr; let dkp=dk.basePtr; let dvp=dv.basePtr
+  let gs=upstream.strides[3]
   let groups=s.batch*s.groups
+  let rows=numel([s.batch,s.heads,s.queries])
+  let tile=min(TypedAttentionTile,s.keys)
+  let comp=s.gradientAccumulation==tgaCompensated
+  # Corrections K/V are bounded by one key tile per exclusive group, not
+  # the full key sequence. Q corrections survive across tiles. Allocate
+  # all payload before launching workers, using the active memory budget.
+  let qc=if comp:zerosOf[F](q.shape) else:nil
+  let kc=if comp:zerosOf[F]([groups,tile,s.dk]) else:nil
+  let vc=if comp:zerosOf[F]([groups,tile,s.dv]) else:nil
+  let cqp=if comp:qc.basePtr else:nil
+  let ckp=if comp:kc.basePtr else:nil
+  let cvp=if comp:vc.basePtr else:nil
+  let deltas=emptyOf[F]([rows])
+  let dp=deltas.basePtr
+  var resolved=if s.kernel!=takScalar:orderedAttentionDispatch(F is float64)
+               else:OrderedAttentionDispatch(isa:isaScalar)
+  if s.kernel==takScoreOnly:resolved.gradients=nil
+  if s.kernel==takValuesOnly:resolved.scores=nil
+  let dispatch=resolved
   var failed=newSeq[uint8](groups)
   let fp=cast[ptr UncheckedArray[uint8]](addr failed[0])
-  # One exclusive (batch, KV head) group per task. Multiple query heads
-  # share K/V grads, but no atomics, no worker-private full gradient tensor,
-  # deterministic summation order independent of the worker count.
-  parallelForWork(groups,float64(s.batch)*float64(s.heads)*float64(s.queries)*
-    float64(s.keys)*(float64(s.dk)+float64(s.dv)),proc(first,last:int) {.gcsafe.} =
-      for group in first..<last:
-        let b=group div s.groups; let kh=group mod s.groups
-        let share=s.heads div s.groups
+  var sv,ss,sr,pv,ps,pr,uv,us,chunks:Atomic[int]
+  template addGradient(sum,correction,term:untyped) =
+    block:
+      let x=term
+      if comp:
+        let prev=sum
+        let t=prev+x
+        # A nonfinite intermediate ultimately rejects the private gradient.
+        if abs(prev)>=abs(x): correction+=(prev-t)+x
+        else: correction+=(x-t)+prev
+        sum=t
+      else: sum+=x
+  # Per-element ordering is unchanged: dQ visits increasing key indices,
+  # dK/dV increasing query head/position. Groups never share output rows.
+  let work=float64(rows)*float64(if s.window>0:min(s.window,s.keys) else:s.keys)*
+    (float64(s.dk)+float64(s.dv))
+  parallelForWork(groups,work,proc(first,last:int) {.gcsafe.} =
+    var scores,products,probs,derivs:array[TypedAttentionTile,F]
+    var nsv,nss,nsr,npv,nps,npr,nuv,nus:int
+    for group in first..<last:
+      let b=group div s.groups; let kh=group mod s.groups
+      let share=s.heads div s.groups
+      for h in kh*share..<(kh+1)*share:
+        for i in 0..<s.queries:
+          let row=(b*s.heads+h)*s.queries+i
+          dp[row]=rowDot(gy,yp,rowBase(upstream,b,h,i),row*s.dv,gs,1,s.dv,F(1))
+          if not finite(dp[row]):fp[group]=1
+      if fp[group]!=0:continue
+      var base=0
+      while base<s.keys:
+        let stop=base+min(tile,s.keys-base)
+        let ck0=group*tile*s.dk; let cv0=group*tile*s.dv
+        if comp:
+          zeroMem(addr ckp[ck0],(stop-base)*s.dk*sizeof(F))
+          zeroMem(addr cvp[cv0],(stop-base)*s.dv*sizeof(F))
+        # Skip queries that cannot intersect this tile, including windows.
+        let firstI=if s.causal:clamp(base-s.start,0,s.queries) else:0
+        let lastI=if s.causal and s.window>0:
+          let lastKey=stop-1
+          let lastVisible=lastKey+min(s.window-1,s.keys-1-lastKey)
+          clamp(lastVisible-s.start+1,0,s.queries)
+          else:s.queries
         for h in kh*share..<(kh+1)*share:
-          for i in 0..<s.queries:
+          for i in firstI..<lastI:
             let row=(b*s.heads+h)*s.queries+i
-            let qi=row*s.dk; let yi=row*s.dv
-            let gi=rowBase(upstream,b,h,i)
-            let gs=upstream.strides[3]
-            let delta=rowDot(gy,yp,gi,yi,gs,1,s.dv,F(1))
-            if not finite(delta):
-              fp[group]=1
-              break
-            let peak=stats.basePtr[row*2]
-            let mass=stats.basePtr[row*2+1]
+            let qi=row*s.dk; let gi=rowBase(upstream,b,h,i)
             let (lo,hi)=keyRange(s,i)
-            for j in lo..<hi:
-              let ki=((b*s.groups+kh)*s.keys+j)*s.dk
-              let vi=((b*s.groups+kh)*s.keys+j)*s.dv
-              let score=rowDot(qp,kp,qi,ki,1,1,s.dk,s.scale)
+            let j=max(lo,base); let count=min(hi,stop)-j
+            if count<=0:continue
+            let ki=(group*s.keys+j)*s.dk; let vi=(group*s.keys+j)*s.dv
+            let cki=ck0+(j-base)*s.dk; let cvi=cv0+(j-base)*s.dv
+            let peak=stats.basePtr[row*2]; let mass=stats.basePtr[row*2+1]
+            var sm,pm:uint64
+            var sa,pa:int
+            if dispatch.scores!=nil:
+              if s.dk in [64,128]:
+                sa=(count div dispatch.lanes)*dispatch.lanes
+                if sa>0:sm=dispatch.scores(addr scores[0],addr qp[qi],addr kp[ki],
+                  int64(sa),int64(s.dk),int64(s.dk),float64(s.scale))
+              if gs==1 and s.dv in [64,128]:
+                pa=(count div dispatch.lanes)*dispatch.lanes
+                if pa>0:pm=dispatch.scores(addr products[0],addr gy[gi],addr vp[vi],
+                  int64(pa),int64(s.dv),int64(s.dv),1.0)
+            for t in 0..<count:
+              var score:F
+              if (sm and (1'u64 shl t))!=0:
+                score=scores[t];inc nsv
+              else:
+                score=rowDot(qp,kp,qi,ki+t*s.dk,1,1,s.dk,s.scale);inc nss
+                if t<sa:inc nsr
               let p=exp(score-peak)/mass
-              if not finite(p):
-                fp[group]=1
-                break
-              if p==F(0): continue
-              let dp=rowDot(gy,vp,gi,vi,gs,1,s.dv,F(1))
-              let ds=(p*(dp-delta))*s.scale
+              if not finite(score) or not finite(p):
+                fp[group]=1;break
+              probs[t]=p
+              if p==F(0):continue
+              var prod:F
+              if (pm and (1'u64 shl t))!=0:
+                prod=products[t];inc npv
+              else:
+                prod=rowDot(gy,vp,gi,vi+t*s.dv,gs,1,s.dv,F(1));inc nps
+                if t<pa:inc npr
+              let ds=(p*(prod-dp[row]))*s.scale
               if not finite(ds):
-                fp[group]=1
-                break
-              for z in 0..<s.dk:
-                dqp[qi+z]+=ds*kp[ki+z]
-                dkp[ki+z]+=ds*qp[qi+z]
-              for z in 0..<s.dv: dvp[vi+z]+=p*gy[gi+z*gs]
-            if fp[group]!=0: break
-          if fp[group]!=0: break
+                fp[group]=1;break
+              derivs[t]=ds
+            if fp[group]!=0:break
+            var kw,vw:int
+            if dispatch.gradients!=nil and gs==1 and max(s.dk,s.dv)>=dispatch.lanes:
+              kw=(s.dk div dispatch.lanes)*dispatch.lanes
+              vw=(s.dv div dispatch.lanes)*dispatch.lanes
+              dispatch.gradients(addr dqp[qi],addr dkp[ki],addr dvp[vi],
+                (if comp:addr cqp[qi] else:nil),(if comp:addr ckp[cki] else:nil),
+                (if comp:addr cvp[cvi] else:nil),addr qp[qi],addr kp[ki],addr gy[gi],
+                addr probs[0],addr derivs[0],int64(count),int64(s.dk),int64(s.dv))
+              inc nuv
+            if kw<s.dk or vw<s.dv:
+              inc nus
+              for t in 0..<count:
+                let p=probs[t]
+                if p==F(0):continue
+                let ds=derivs[t]
+                for z in kw..<s.dk:
+                  addGradient(dqp[qi+z],cqp[qi+z],ds*kp[ki+t*s.dk+z])
+                  addGradient(dkp[ki+t*s.dk+z],ckp[cki+t*s.dk+z],ds*qp[qi+z])
+                for z in vw..<s.dv:
+                  addGradient(dvp[vi+t*s.dv+z],cvp[cvi+t*s.dv+z],p*gy[gi+z*gs])
+          if fp[group]!=0:break
+        if fp[group]!=0:break
+        if comp:
+          let k0=(group*s.keys+base)*s.dk; let v0=(group*s.keys+base)*s.dv
+          for z in 0..<(stop-base)*s.dk:dkp[k0+z]+=ckp[ck0+z]
+          for z in 0..<(stop-base)*s.dv:dvp[v0+z]+=cvp[cv0+z]
+        base=stop
+      if comp and fp[group]==0:
+        let a=(b*s.heads+kh*share)*s.queries*s.dk
+        for z in a..<a+share*s.queries*s.dk:dqp[z]+=cqp[z]
+    discard sv.fetchAdd(nsv,moRelaxed);discard ss.fetchAdd(nss,moRelaxed)
+    discard sr.fetchAdd(nsr,moRelaxed);discard pv.fetchAdd(npv,moRelaxed)
+    discard ps.fetchAdd(nps,moRelaxed);discard pr.fetchAdd(npr,moRelaxed)
+    discard uv.fetchAdd(nuv,moRelaxed);discard us.fetchAdd(nus,moRelaxed)
+    discard chunks.fetchAdd(1,moRelaxed)
   )
   for flag in failed:
     if flag!=0: failNumber("nonfinite typed attention backward")
   checkFinite(dq); checkFinite(dk); checkFinite(dv)
+  let nsv=sv.load(moRelaxed);let npv=pv.load(moRelaxed);let nuv=uv.load(moRelaxed)
+  lastBackwardStats=TypedAttentionBackwardStats(
+    isa:(if nsv>0 or npv>0 or nuv>0:dispatch.isa else:isaScalar),
+    scoreVectorKeys:nsv,scoreScalarKeys:ss.load(moRelaxed),scoreReplayKeys:sr.load(moRelaxed),
+    dpVectorKeys:npv,dpScalarKeys:ps.load(moRelaxed),dpReplayKeys:pr.load(moRelaxed),
+    updateVectorTiles:nuv,updateScalarTiles:us.load(moRelaxed),workerChunks:chunks.load(moRelaxed),
+    correctionBytes:(if comp:(float64(q.numel)+float64(kc.numel)+float64(vc.numel))*float64(sizeof(F)) else:0.0),
+    deltaBytes:float64(rows)*float64(sizeof(F)))
 
 proc typedAttention*[F:SomeFloat](q,k,v:TensorOf[F];
     config=typedAttentionConfig()):TensorOf[F] =

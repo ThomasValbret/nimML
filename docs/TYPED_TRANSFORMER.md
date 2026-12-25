@@ -1,5 +1,7 @@
 # Typed Transformer and decoder LM (lot 53)
 
+For the subsequent SIMD gradient accumulation and checkpoint policy, see [Lot 55](ORDERED_GRADIENTS.md).
+
 This additive API lives in `nimml/nn/typed_transformer` and is exported by the
 NimML facade. It does not change legacy `Layer`, Transformer, language-model or
 generation APIs. It is an initial implementation, not a claim of performance

@@ -4,6 +4,7 @@
 import std/[math, tables, json, algorithm]
 import ../core/[tensor, dtype, token_ids, autograd]
 import ../ops/[typed_reduce, typed_normalization, typed_attention, typed_logits]
+import ../backend/precision/ordered_attention
 import ../optim/typed_optimizer
 import ../data/rng
 
@@ -15,6 +16,7 @@ type
     window*: int
     epsilon*, ropeBase*: float64  ## ropeBase=0 disables RoPE
     activation*: TypedFfnActivation
+    gradientAccumulation*:TypedGradientAccumulation
   TypedAffineSpec* = object
     weight*, bias*: TypedParameter ## bias optional
   TypedNormSpec* = object
@@ -80,10 +82,10 @@ func finite[F:SomeFloat](x:F):bool {.inline.} =
 
 proc typedTransformerConfig*(d,heads,hidden:int; kvHeads=0; causal=true;
     window=0; epsilon=1e-5; ropeBase=10000.0;
-    activation=tfaGelu):TypedTransformerConfig =
+    activation=tfaGelu;gradientAccumulation=tgaCompensated):TypedTransformerConfig =
   TypedTransformerConfig(d:d,heads:heads,kvHeads:(if kvHeads==0:heads else:kvHeads),
     hidden:hidden,causal:causal,window:window,epsilon:epsilon,ropeBase:ropeBase,
-    activation:activation)
+    activation:activation,gradientAccumulation:gradientAccumulation)
 
 proc checkedConfig[F:SomeFloat](c:TypedTransformerConfig; _:typedesc[F]) =
   when not (F is float32 or F is float64):
@@ -281,7 +283,7 @@ proc blockFw[F:SomeFloat](m:TypedTransformer[F]; s:BlockSpec;r:seq[TypedRead[F]]
   let qh=headView(q,b,t,c.heads,dh)
   let kh=headView(k,b,t,c.kvHeads,dh)
   let vh=headView(v,b,t,c.kvHeads,dh)
-  let attCfg=typedAttentionConfig(causal=c.causal,window=c.window)
+  let attCfg=typedAttentionConfig(causal=c.causal,window=c.window,gradientAccumulation=c.gradientAccumulation)
   var a:TensorOf[F]
   var att:TypedAttentionCache[F]
   if cache!=nil:
@@ -307,6 +309,87 @@ proc stage[F:SomeFloat](grads:var seq[TensorOf[F]]; idx:int; g:TensorOf[F]) =
     if grads[idx].shape!=g.shape: invalid("tied gradient geometry")
     for i in 0..<g.numel: grads[idx].basePtr[i]+=g.basePtr[i]
 
+proc gradientRowSum*[F:SomeFloat](g:TensorOf[F]):TensorOf[F] =
+  ## Ordered same-dtype bias reduction. SIMD across columns, not across
+  ## reduction terms. Nonfinite SIMD lanes replay sumAs (including its
+  ## scaled overflow recovery); unsupported features use sumAs directly.
+  checkTensor(g)
+  if g.requiresGrad or g.shape.len!=2:invalid("raw gradient row reduction requires rank 2")
+  result=emptyOf[F]([g.shape[1]])
+  let kernel=orderedAttentionDispatch(F is float64)
+  let width=g.shape[1]
+  var vectorWidth=0
+  if kernel.rows!=nil and g.shape[0]>0 and g.strides[1]==1 and g.strides[0]>=width:
+    vectorWidth=(width div kernel.lanes)*kernel.lanes
+    if vectorWidth>0:
+      kernel.rows(result.basePtr,g.basePtr,nil,int64(g.shape[0]),int64(vectorWidth),
+        int64(g.strides[0]),0)
+  let gt=unsafeTranspose(g)
+  for i in 0..<width:
+    if i>=vectorWidth or not finite(result.basePtr[i]):
+      result.basePtr[i]=sumAs(unsafeSlice(gt,0,i,i+1),F)
+
+proc accumulateEmbeddingRows*[F:SomeFloat](staged,g:TensorOf[F];ids:openArray[TokenId];
+    accumulation=tgaCompensated) =
+  ## Accumulate into a private, detached staged gradient. The caller must
+  ## discard it on numerical rejection; never pass a published owner.
+  ## Metadata is O(tokens), not O(vocab*width). All IDs validated first.
+  checkTensor(staged);checkTensor(g)
+  if staged.requiresGrad or g.requiresGrad or staged.shape.len!=2 or g.shape.len!=2 or
+      not staged.isContiguous or staged.shape[1]!=g.shape[1] or ids.len!=g.shape[0] or
+      staged.unsafeStorage==g.unsafeStorage:
+    invalid("embedding gradient geometry/alias")
+  let width=g.shape[1];let dst=staged.basePtr;let src=g.basePtr
+  for id in ids:discard checkedTokenId(id,staged.shape[0])
+  if accumulation==tgaNative:
+    for i,id in ids:
+      for z in 0..<width:dst[int(id)*width+z]+=src[i*g.strides[0]+z*g.strides[1]]
+  else:
+    # Preserve the input order for each repeated token; other rows are
+    # independent. A tied LM head's prior gradient is the first term.
+    var byId=initTable[TokenId,seq[int64]]()
+    for i,id in ids:byId.mgetOrPut(id,@[]).add(int64(i))
+    let kernel=orderedAttentionDispatch(F is float64)
+    for id,indices in byId.pairs:
+      let base=int(id)*width
+      var vectorWidth=0
+      if kernel.rows!=nil and g.strides[1]==1 and g.strides[0]>=width:
+        vectorWidth=(width div kernel.lanes)*kernel.lanes
+        if vectorWidth>0:
+          kernel.rows(addr dst[base],src,unsafeAddr indices[0],int64(indices.len),
+            int64(vectorWidth),int64(g.strides[0]),1)
+      for z in vectorWidth..<width:
+        var sum=dst[base+z];var corr=F(0)
+        for i in indices:
+          let x=src[int(i)*g.strides[0]+z*g.strides[1]]
+          let t=sum+x
+          if abs(sum)>=abs(x):corr+=(sum-t)+x
+          else:corr+=(x-t)+sum
+          sum=t
+        dst[base+z]=sum+corr
+      for z in 0..<width:
+        if not finite(dst[base+z]):numeric("nonfinite embedding gradient")
+  # The eventual owner transaction validates all staged gradients, including
+  # untouched rows. The native reference also rejects touched nonfinite rows.
+  if accumulation==tgaNative:
+    for id in ids:
+      for z in 0..<width:
+        if not finite(dst[int(id)*width+z]):numeric("nonfinite embedding gradient")
+
+proc residualGradient3[F:SomeFloat](a,b,c:TensorOf[F];accumulation:TypedGradientAccumulation):TensorOf[F] =
+  if accumulation==tgaNative:return residual(residual(a,b),c)
+  if a.shape!=b.shape or a.shape!=c.shape:invalid("typed residual gradient geometry")
+  result=emptyOf[F](a.shape)
+  let ap=a.basePtr;let bp=b.basePtr;let cp=c.basePtr;let outp=result.basePtr
+  for i in 0..<a.numel:
+    let x=ap[i];let y=bp[i];let z=cp[i]
+    let t=x+y
+    let corr=if abs(x)>=abs(y):(x-t)+y else:(y-t)+x
+    let u=t+z
+    let err=if abs(t)>=abs(z):(t-u)+z else:(z-u)+t
+    outp[i]=u+(corr+err)
+  ensureFinite(result)
+
 proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
     x,g:TensorOf[F];grads:var seq[TensorOf[F]]):TensorOf[F] =
   if m.owners[s.w].isTrainable:
@@ -314,9 +397,7 @@ proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
            else: matmulAs(unsafeTranspose(x),g,F,F,F)
     stage(grads,s.w,dw)
   if s.b>=0 and m.owners[s.b].isTrainable:
-    let db=emptyOf[F]([g.shape[1]])
-    let gt=unsafeTranspose(g)
-    for i in 0..<db.numel: db.basePtr[i]=sumAs(unsafeSlice(gt,0,i,i+1),F)
+    let db=gradientRowSum(g)
     stage(grads,s.b,db)
   result=readParameterMatmul(r[s.w],g,not s.transpose)
   ensureFinite(result)
@@ -343,7 +424,7 @@ proc blockVjp[F:SomeFloat](m:TypedTransformer[F];s:BlockSpec;r:seq[TypedRead[F]]
   let aq=affineVjp(m,r,s.q,tape.a,dq,grads)
   let ak=affineVjp(m,r,s.k,tape.a,dk,grads)
   let av=affineVjp(m,r,s.v,tape.a,dv,grads)
-  result=residual(gz,normVjp(m,s.n1,tape.n1,residual(residual(aq,ak),av),grads))
+  result=residual(gz,normVjp(m,s.n1,tape.n1,residualGradient3(aq,ak,av,c.gradientAccumulation),grads))
 
 proc predict*[F:SomeFloat](m:TypedTransformer[F]; x:TensorOf[F]):TensorOf[F] =
   if m==nil: invalid("nil typed Transformer")
@@ -441,9 +522,7 @@ proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:Tok
       if m.body.owners[m.embedding].isTrainable:
         # Adopt the head-owned gradient if tied, otherwise allocate once.
         if grads[m.embedding]==nil: grads[m.embedding]=zerosOf[F]([m.vocab,m.body.cfg.d])
-        let dst=grads[m.embedding].basePtr;let d=m.body.cfg.d
-        for i,id in ids.data:
-          for j in 0..<d: dst[int(id)*d+j]+=dx.basePtr[i*d+j]
+        accumulateEmbeddingRows(grads[m.embedding],dx,ids.data,m.body.cfg.gradientAccumulation)
       batch.accepted=finite(batch.sumLoss) and commitReadGradients(r,grads))
   except TypedNumericalError: batch.accepted=false
   batch
@@ -600,7 +679,7 @@ proc typedLanguageCheckpoint*[F:SomeFloat](m:TypedLanguageModel[F];o:TypedOptimi
   result= %*{"schema":"nimml-typed-language/v1","dtype":ord(dtypeOf(F)),
     "config":{"d":c.d,"heads":c.heads,"kvHeads":c.kvHeads,"hidden":c.hidden,
       "causal":c.causal,"window":c.window,"epsilon":c.epsilon,"ropeBase":c.ropeBase,
-      "activation":ord(c.activation)},"maxTokens":m.maxTokens,
+      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation)},"maxTokens":m.maxTokens,
     "embedding":key(m.embedding),"blocks":blocks,"finalNorm":nor(m.finalNorm),
     "head":aff(m.head),"tied":m.head.transpose,"optimizer":typedSnapshot(o)}
 
@@ -623,10 +702,15 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let act=c["activation"].getInt(-1)
   if act<ord(low(TypedFfnActivation)) or act>ord(high(TypedFfnActivation)):
     invalid("typed LM checkpoint activation")
+  # A v1 snapshot without the new field resumes the historical native
+  # gradient accumulation policy; new snapshots persist it explicitly.
+  let ga=if c.hasKey("gradientAccumulation"):field(c,"gradientAccumulation",{JInt}).getInt(-1) else:ord(tgaNative)
+  if ga<ord(low(TypedGradientAccumulation)) or ga>ord(high(TypedGradientAccumulation)):
+    invalid("typed LM checkpoint gradient accumulation")
   let cfg=TypedTransformerConfig(d:c["d"].getInt(),heads:c["heads"].getInt(),
     kvHeads:c["kvHeads"].getInt(),hidden:c["hidden"].getInt(),causal:c["causal"].getBool(),
     window:c["window"].getInt(),epsilon:c["epsilon"].getFloat(),ropeBase:c["ropeBase"].getFloat(),
-    activation:TypedFfnActivation(act))
+    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga))
   checkedConfig(cfg,F)
   let o=restoreTypedOptimizer(field(j,"optimizer",{JObject}))
   var byKey=initTable[string,TypedParameter]()

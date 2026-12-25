@@ -3,11 +3,16 @@ import nimml/core/[tensor, dtype, token_ids, alloc]
 import nimml/nn/typed_transformer
 import nimml/optim/typed_optimizer
 import nimml/runtime/execution_context
+import nimml/backend/dispatch
+import nimml/backend/precision/ordered_attention
+import nimml/ops/typed_attention
 
 let cases=parseFile("tests/fixtures/typed_transformer.json")
 var obs=newJArray()
 var counts:array[2,int]
 var maxima:array[2,float64]
+var gradCounts:array[2,int]
+var gradAbs,gradNativeAbs,gradMax,gradNativeMax:array[2,float64]
 
 template reject(body:untyped) =
   block:
@@ -49,7 +54,7 @@ proc strided[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
       for z in 0..<d:backing.basePtr[(i*d+z)*(t+1)+j+1]=x.basePtr[(i*t+j)*d+z]
   unsafeTensorOf(backing.unsafeStorage,x.shape,[d*(t+1),1,t+1],1)
 
-proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]):
+proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated):
     tuple[model:TypedLanguageModel[F],stack:TypedTransformer[F]] =
   var owners=initTable[string,TypedParameter]()
   let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
@@ -68,7 +73,7 @@ proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]):
   let cfg=typedTransformerConfig(p["d"].getInt(),p["heads"].getInt(),p["hidden"].getInt(),
     kvHeads=p["kvHeads"].getInt(),causal=p["causal"].getBool(),window=p["window"].getInt(),
     epsilon=p["epsilon"].getFloat(),ropeBase=p["ropeBase"].getFloat(),
-    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu))
+    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation)
   result.model=newTypedLanguageModel(cfg,16,owner(c["embedding"]),blocks,nor(c["finalNorm"]),
     aff(c["head"]),F,tieEmbeddings=c["tied"].getBool())
   result.stack=newTypedTransformer(cfg,blocks,F)
@@ -96,8 +101,23 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
         grads[p.stableKey]=asJson(g)
       else: doAssert not p.hasGradient
       p.zeroGrad()
+    let native=build(c,F,tgaNative).model
+    doAssert native.accumulateLanguageLoss(ids,labels).accepted
+    var nativeGrads=newJObject()
+    const idx=(when F is float64:1 else:0)
+    const tol=(when F is float64:2e-10 else:8e-5)
+    for p in native.parameters:
+      if p.isTrainable:
+        let g=asJson(p.gradientAs(F));nativeGrads[p.stableKey]=g
+        let expected=r["grads"][p.stableKey];let compensated=grads[p.stableKey]
+        for i in 0..<g.len:
+          let e=expected[i].getFloat()
+          let ea=abs(compensated[i].getFloat()-e);let eb=abs(g[i].getFloat()-e)
+          doAssert eb<=tol*max(1.0,abs(e))
+          inc gradCounts[idx];gradAbs[idx]+=ea;gradNativeAbs[idx]+=eb
+          gradMax[idx]=max(gradMax[idx],ea);gradNativeMax[idx]=max(gradNativeMax[idx],eb)
     obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
-      "output":asJson(pred),"loss":float64(loss.sumLoss),"grads":grads})
+      "output":asJson(pred),"loss":float64(loss.sumLoss),"grads":grads,"nativeGradients":nativeGrads})
     doAssert m.accumulateLanguageLoss(ids,labels,lossScale=2.0).accepted
     doAssert m.accumulateLanguageLoss(ids,labels).accepted
     for p in m.parameters:
@@ -201,6 +221,12 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
     let restored=restoreTypedLanguageCheckpoint(parseJson($snap),F)
     doAssert restored.model.typedLanguageCheckpoint(restored.optimizer)==snap
     reject:discard restoreTypedLanguageCheckpoint(snap, (when F is float64:float32 else:float64))
+    let legacy=parseJson($snap)
+    legacy["config"].delete("gradientAccumulation")
+    doAssert restoreTypedLanguageCheckpoint(legacy,F).model.config.gradientAccumulation==tgaNative
+    let badPolicy=parseJson($snap)
+    badPolicy["config"]["gradientAccumulation"] = %9
+    reject:discard restoreTypedLanguageCheckpoint(badPolicy,F)
     let corrupt=parseJson($snap)
     corrupt["config"]["window"] = %"zero"
     reject:discard restoreTypedLanguageCheckpoint(corrupt,F)
@@ -218,7 +244,62 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
     doAssert testSession.sessionStats==stale
     echo name," ",dtypeOf(F)," transactional cache peak=",peak," bytes, checkpoint verified"
 
+proc qualifyGradientRows[F:SomeFloat](_:typedesc[F]) =
+  let big=(when F is float64:F(18014398509481984.0) else:F(33554432.0))
+  let huge=(when F is float64:F(1e308) else:F(3e38))
+  # Both ordinary cancellation and scaled-overflow replay; odd feature
+  # width, offsets, tail and transpose fallback.
+  let backing=emptyOf[F]([3*68+1])
+  let g=unsafeTensorOf(backing.unsafeStorage,[3,67],[68,1],1)
+  for z in 0..<67:
+    g.basePtr[z]=big;g.basePtr[68+z]=F(1);g.basePtr[136+z]= -big
+  g.basePtr[0]=huge;g.basePtr[68]=huge;g.basePtr[136]= -huge
+  let stridedBacking=emptyOf[F]([67,3])
+  for i in 0..<3:
+    for z in 0..<67:stridedBacking.basePtr[z*3+i]=g.basePtr[i*68+z]
+  let strided=unsafeTranspose(stridedBacking)
+  for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    let ctx=newExecutionContext(threads=1,backend=backend)
+    withContext(ctx):
+      let sum=gradientRowSum(g);let refSum=gradientRowSum(strided)
+      doAssert sum.basePtr[0]==huge and asJson(sum)==asJson(refSum)
+      for z in 1..<67:doAssert sum.basePtr[z]==F(1)
+      # A tied-head prior +big and repeated lookup 1,-big must recover 1.
+      # Disjoint token 1 has a single contribution; token 2 is untouched.
+      let input=emptyOf[F]([3,67])
+      for z in 0..<67:
+        input.basePtr[z]=F(1);input.basePtr[67+z]=F(5);input.basePtr[134+z]= -big
+      for mode in [tgaCompensated,tgaNative]:
+        let dst=fullOf[F]([3,67],F(2))
+        for z in 0..<67:dst.basePtr[z]=big
+        let refDst=dst.to(F)
+        let ids=[TokenId(0),TokenId(1),TokenId(0)]
+        accumulateEmbeddingRows(dst,input,ids,mode)
+        let tr=emptyOf[F]([67,3])
+        for i in 0..<3:
+          for z in 0..<67:tr.basePtr[z*3+i]=input.basePtr[i*67+z]
+        accumulateEmbeddingRows(refDst,unsafeTranspose(tr),ids,mode)
+        doAssert asJson(dst)==asJson(refDst)
+        for z in 0..<67:
+          doAssert dst.basePtr[z]==(if mode==tgaCompensated:F(1) else:F(0))
+          doAssert dst.basePtr[67+z]==F(7) and dst.basePtr[134+z]==F(2)
+        let before=asJson(dst)
+        reject:accumulateEmbeddingRows(dst,input,[TokenId(0),TokenId(1),TokenId(3)],mode)
+        doAssert asJson(dst)==before
+      let overflow=fullOf[F]([3,67],huge)
+      let scratch=zerosOf[F]([1,67])
+      reject:accumulateEmbeddingRows(scratch,overflow,[TokenId(0),TokenId(0),TokenId(0)])
+    ctx.shutdown()
+  echo "Ordered bias overflow replay and compensated tied embedding scatter ",dtypeOf(F)," PASS"
+
+
 qualify(float32)
 qualify(float64)
+qualifyGradientRows(float32)
+qualifyGradientRows(float64)
+for i in 0..1:
+  echo "LM gradient policy FP",(if i==0:32 else:64)," n=",gradCounts[i],
+    " native MAE=",gradNativeAbs[i]/float64(gradCounts[i])," compensated MAE=",gradAbs[i]/float64(gradCounts[i]),
+    " native max=",gradNativeMax[i]," compensated max=",gradMax[i]
 for i in 0..1:echo "FP",(if i==0:32 else:64)," values: ",counts[i],", max abs error: ",maxima[i]
 if paramCount()>0:writeFile(paramStr(1),$obs & "\n")

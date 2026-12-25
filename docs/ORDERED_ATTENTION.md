@@ -1,5 +1,7 @@
 # Lot 54 — Ordered CPU SIMD attention
 
+For the subsequent backward SIMD and gradient policies, see [Lot 55](ORDERED_GRADIENTS.md).
+
 ## Scope and API
 
 This extends [typed attention](TYPED_ATTENTION.md) and its use by typed
@@ -97,7 +99,7 @@ continues to compare against actual CPU PyTorch on the same host.
 
 ## Limitations
 
-Backward remains the original scalar algorithm, even though its gradients
+At the end of lot 54, backward remains the original scalar algorithm, even though its gradients
 are qualified after the new forward. NEON uses a conservative implementation
 rather than the x86 transpose; ARM speed is not inferred from x86.
 AVX2/AVX-512 availability is detected using the existing capability
