@@ -1,0 +1,78 @@
+{
+  "number": 1542,
+  "version": "1e2e96b3fe3ec62f2c0679fb27fa95aa7184b58d",
+  "commands": [
+    [
+      "python3",
+      "tools/ci/test_plan.py"
+    ],
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_optimizer.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_precision_primitives.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "bench"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
