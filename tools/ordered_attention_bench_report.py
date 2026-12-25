@@ -118,11 +118,12 @@ def optional_torch_backward(rows):
     try:
         import torch
         import torch.nn.functional as F
-    except ImportError as exc:
+    except (ImportError,OSError) as exc:
         return {"status":"unavailable","reason":str(exc)}
     if not hasattr(torch.nn,"attention") or not hasattr(torch.nn.attention,"sdpa_kernel"):
         return {"status":"unavailable","reason":"PyTorch SDPA math backend selector unavailable","torch":torch.__version__}
     results=[]
+    unavailable=[]
     for r in rows:
         if r["phase"]!="attention" or r["backend"]!="backendAuto":continue
         dtype=r["dtype"];threads=int(r["threads"]);n=int(r["rows"]);d=int(r["inner"]);g=int(r["kv_heads"]);h=4
@@ -132,27 +133,38 @@ def optional_torch_backward(rows):
             return (((torch.arange(math.prod(shape),dtype=torch.int64)*17+seed*13)%97)-48).to(dt).reshape(shape)/512
         q,k,v=[x.requires_grad_() for x in (pattern((1,h,n,d),3),pattern((1,g,n,d),1),pattern((1,g,n,d),2))]
         dy=pattern((1,h,n,d),4)
+        geom=dict(dtype=dtype,threads=threads,context=n,head_width=d,kv_heads=g)
         # Native SDPA math/GQA retains its own saved intermediates. No
         # manual head replication or prepare work in the timed region.
-        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
-            y=F.scaled_dot_product_attention(q,k,v,is_causal=True,enable_gqa=(g!=h),dropout_p=0.0)
-            def run():
-                return torch.autograd.grad(y,(q,k,v),dy,retain_graph=True)
-            out=run()
-            assert all(torch.isfinite(x).all() for x in out)
-            samples=[]
-            for _ in range(5):
-                start=time.perf_counter_ns()
-                run()
-                samples.append((time.perf_counter_ns()-start)/1e6)
+        try:
+            with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+                kwargs={"enable_gqa":True} if g!=h else {}
+                y=F.scaled_dot_product_attention(q,k,v,is_causal=True,dropout_p=0.0,**kwargs)
+                def run():
+                    return torch.autograd.grad(y,(q,k,v),dy,retain_graph=True)
+                out=run()
+                assert all(torch.isfinite(x).all() for x in out)
+                samples=[]
+                for _ in range(5):
+                    start=time.perf_counter_ns()
+                    run()
+                    samples.append((time.perf_counter_ns()-start)/1e6)
+        except (TypeError,NotImplementedError,RuntimeError) as exc:
+            # An installed distro build may lack GQA/SDPA kernels. Do not
+            # mislabel it as a Nim failure or invent a throughput value.
+            unavailable.append(geom|{"reason":str(exc)})
+            continue
         tm=statistics.median(samples)
-        results.append(dict(dtype=dtype,threads=threads,context=n,head_width=d,kv_heads=g,
-            nim_isa=r["isa"],nim_median_ms=r["median_ms"],torch_ms=samples,torch_median_ms=tm,
-            torch_over_nim=tm/r["median_ms"]))
-    return {"status":"measured","torch":torch.__version__,"backend":"SDPA math CPU",
-            "scope":"backward-only, saved forward; different cache strategies, no total training/memory comparison","groups":results}
+        assert math.isfinite(tm) and tm>0
+        results.append(geom|dict(nim_isa=r["isa"],nim_median_ms=r["median_ms"],torch_ms=samples,
+            torch_median_ms=tm,torch_over_nim=tm/r["median_ms"]))
+    return {"status":("partial" if results else "unavailable") if unavailable else "measured",
+            "torch":torch.__version__,"torch_config":torch.__config__.show(),"backend":"SDPA math CPU",
+            "scope":"backward-only, saved forward; different cache strategies, no total training/memory comparison",
+            "groups":results,"unavailable":unavailable}
 
-def summarize_lot56(path):
+
+def summarize_lot56(path, tuned=False):
     keys=("phase","dtype","threads","rows","inner","cols","kv_heads","backend","policy")
     groups=defaultdict(dict)
     with Path(path).open(newline="") as f:
@@ -166,8 +178,27 @@ def summarize_lot56(path):
             else:
                 n=int(r["rows"])
                 assert int(r["native_cells"])+int(r["scalar_cells"])==4*n*(n+1)//2
+            if tuned:
+                phase=r["tuning_phase"]
+                if r["backend"]!="backendAuto":
+                    assert phase=="otpBypass"
+                if phase=="otpSettled":
+                    assert int(r["tuning_completed"])==8
+                    assert min(int(r["tuning_avx2_ns"]),int(r["tuning_avx512_ns"]))>0
+                    a=[int(r[f"avx2_pair{i}_ns"]) for i in range(3)]
+                    b=[int(r[f"avx512_pair{i}_ns"]) for i in range(3)]
+                    assert min(a+b)>0
+                    assert statistics.median(a)==int(r["tuning_avx2_ns"])
+                    assert statistics.median(b)==int(r["tuning_avx512_ns"])
+                    narrow=(sum(x*1.05<y for x,y in zip(a,b))>=2 and statistics.median(a)*1.05<statistics.median(b))
+                    assert r["isa"]==("isaAvx2Fma" if narrow else "isaAvx512Fma")
+                else:
+                    assert phase=="otpBypass",(key,phase)
             groups[key][rep]=r
     backends={k[-2] for k in groups}
+    if tuned and {"backendAvx2","backendAvx512"}<=backends:
+        assert all(r["tuning_phase"]=="otpSettled" for key,reps in groups.items()
+                   if key[-2]=="backendAuto" for r in reps.values())
     expected=set()
     for dtype in ("f32","f64"):
         for t in (1,2,4,8):
@@ -187,11 +218,92 @@ def summarize_lot56(path):
             median_ms=statistics.median(samples),native_cells=int(r["native_cells"]),
             scalar_cells=int(r["scalar_cells"]),chunks=int(r["chunks"]),
             scratch_payload_bytes=float(r["scratch_payload_bytes"])))
-    print("Lot 56 interleaved ISA/product-policy benchmark:",len(result),"groups,",5*len(result),"samples")
-    return {"schema":1,"scope":"warm cached backward and complete-cell contractions; alternating backends/policies, no speed gate",
-            "groups":result,"torch_backward":optional_torch_backward(result)}
+        if tuned:
+            assert all(x["tuning_phase"]==r["tuning_phase"] and x["tuning_completed"]==r["tuning_completed"]
+                       and x["tuning_avx2_ns"]==r["tuning_avx2_ns"] and x["tuning_avx512_ns"]==r["tuning_avx512_ns"]
+                       for x in reps.values())
+            result[-1]["tuning"]={"phase":r["tuning_phase"],"completed":int(r["tuning_completed"]),
+                "avx2_ns":int(r["tuning_avx2_ns"]),"avx512_ns":int(r["tuning_avx512_ns"]),
+                "avx2_samples_ns":[int(r[f"avx2_pair{i}_ns"]) for i in range(3)],
+                "avx512_samples_ns":[int(r[f"avx512_pair{i}_ns"]) for i in range(3)]}
+            assert all(x[f"{isa}_pair{i}_ns"]==r[f"{isa}_pair{i}_ns"]
+                       for x in reps.values() for isa in ("avx2","avx512") for i in range(3))
+    comparison=[]
+    if tuned:
+        grouped=defaultdict(dict)
+        for r in result:
+            grouped[tuple(r[k] for k in keys if k!="backend")][r["backend"]]=r
+        for key,rs in grouped.items():
+            auto=rs["backendAuto"]
+            explicit=[r for b,r in rs.items() if b!="backendAuto"]
+            if explicit:
+                best=min(explicit,key=lambda r:r["median_ms"])
+                comparison.append(dict(zip((k for k in keys if k!="backend"),key))|dict(
+                    auto_isa=auto["isa"],best_explicit_isa=best["isa"],
+                    auto_over_best=auto["median_ms"]/best["median_ms"],
+                    tuning=auto["tuning"]))
+    print("Lot",57 if tuned else 56,"interleaved ISA/product-policy benchmark:",len(result),"groups,",5*len(result),"samples")
+    return {"schema":2 if tuned else 1,"scope":"warm cached backward and complete-cell contractions; alternating backends/policies, no speed gate",
+            "groups":result,"auto_vs_best":comparison,"torch_backward":optional_torch_backward(result)}
+
+def summarize_lm57(path):
+    keys=("dtype","threads","d","hidden","tokens","layers","heads","kv_heads","vocab","policy")
+    groups=defaultdict(dict)
+    for r in csv.DictReader(Path(path).open(newline="")):
+        key=tuple(r[k] for k in keys)
+        rep=int(r["rep"]); ms=float(r["ms"])
+        assert 0<=rep<3 and rep not in groups[key] and math.isfinite(ms) and ms>0
+        assert math.isfinite(float(r["sum_loss"])) and int(r["accounted_peak_bytes"])>0
+        groups[key][rep]=r
+    policies=("tgpRounded","tgpAffineOnly","tgpNormOnly","tgpAccurate","tgpNormResidual","tgpAccurateResidual")
+    expected={(dt,str(t),"256","384","32","2","4","2","128",p)
+              for dt in ("f32","f64") for t in (1,4) for p in policies}
+    assert set(groups)==expected
+    result=[]
+    for key,reps in sorted(groups.items()):
+        assert set(reps)==set(range(3))
+        samples=[float(reps[i]["ms"]) for i in range(3)]
+        result.append(dict(zip(keys,key))|dict(samples_ms=samples,median_ms=statistics.median(samples),
+            sum_loss=float(reps[0]["sum_loss"]),accounted_peak_bytes=max(int(r["accounted_peak_bytes"]) for r in reps.values())))
+    rounded={(r["dtype"],r["threads"]):r["median_ms"] for r in result if r["policy"]=="tgpRounded"}
+    for r in result:r["relative_to_rounded"]=r["median_ms"]/rounded[r["dtype"],r["threads"]]
+    return {"schema":1,"scope":"synthetic two-block LM forward+VJP+gradient commit; two warmups, three alternating samples; excludes optimizer, setup and parameter storage; allocator-accounted peak not RSS; no high-precision oracle", "groups":result}
+
+
+def summarize_bias_trace(path):
+    from decimal import Decimal as D, localcontext
+    fixture=Path(__file__).resolve().parents[1]/"tests/fixtures/typed_transformer.json"
+    cases={c["name"]:c for c in json.loads(fixture.read_text())}
+    fields={"tgpRounded":"grads","tgpAccurate":"accurateGradients","tgpAffineOnly":"affineAccurateGradients",
+            "tgpNormOnly":"normAccurateGradients","tgpNormResidual":"normResidualGradients","tgpAccurateResidual":"accurateResidualGradients"}
+    rows=[]
+    with localcontext() as ctx:
+        ctx.prec=85
+        for obs in json.loads(Path(path).read_text()):
+            if obs["dtype"]!="f64":continue
+            for policy,stages in obs["biasAdjoints"].items():
+                exact={}
+                for stage in stages:
+                    key=stage["key"];h,w=stage["shape"];up=stage["upstream"]
+                    assert len(up)==h*w and h>0 and w>0
+                    sums=[sum((D.from_float(up[i*w+j]) for i in range(h)),D(0)) for j in range(w)]
+                    if key in exact:exact[key]=[a+b for a,b in zip(exact[key],sums)]
+                    else:exact[key]=sums
+                for key,sums in exact.items():
+                    for i,frozen in enumerate(sums):
+                        got=D.from_float(obs[fields[policy]][key][i])
+                        ref=D.from_float(cases[obs["name"]]["oracle"]["grads"][key][i])
+                        rows.append(dict(case=obs["name"],policy=policy,key=key,index=i,
+                            local_error=str(got-frozen),inherited_vs_rounded_oracle=str(frozen-ref),
+                            total_vs_rounded_oracle=str(got-ref),local_correct_round=(float(frozen)==float(got))))
+    assert rows
+    return {"schema":1,"scope":"Decimal85 sum of exact binary64 frozen adjoints; inherited includes forward and upstream VJP errors plus binary64 rounding of published Decimal oracle; not full stage attribution","rows":rows}
+
 
 if __name__=="__main__":
-    report=(summarize_backward if sys.argv[3:]==["--backward"] else
+    report=(summarize_bias_trace if sys.argv[3:]==["--bias-trace"] else
+            summarize_lm57 if sys.argv[3:]==["--lm57"] else
+            (lambda path:summarize_lot56(path,tuned=True)) if sys.argv[3:]==["--lot57"] else
+            summarize_backward if sys.argv[3:]==["--backward"] else
             summarize_lot56 if sys.argv[3:]==["--lot56"] else summarize)
     Path(sys.argv[2]).write_text(json.dumps(report(sys.argv[1]),indent=2)+"\n")

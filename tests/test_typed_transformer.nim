@@ -4,7 +4,7 @@ import nimml/nn/typed_transformer
 import nimml/optim/typed_optimizer
 import nimml/runtime/execution_context
 import nimml/backend/dispatch
-import nimml/backend/precision/ordered_attention
+import nimml/backend/precision/[ordered_attention,ordered_contract]
 import nimml/ops/[typed_attention,typed_reduce]
 
 let cases=parseFile("tests/fixtures/typed_transformer.json")
@@ -78,6 +78,11 @@ proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;pr
     aff(c["head"]),F,tieEmbeddings=c["tied"].getBool())
   result.stack=newTypedTransformer(cfg,blocks,F)
 
+proc traceJson[F:SomeFloat](batch:TypedLanguageBatch[F]):JsonNode =
+  result=newJArray()
+  for stage in batch.biasAdjoints:
+    result.add(%*{"key":stage.key,"shape":stage.upstream.shape,"upstream":asJson(stage.upstream)})
+
 proc qualify[F:SomeFloat](_:typedesc[F]) =
   for c in cases:
     let name=c["name"].getStr();let b=c["b"].getInt();let t=c["t"].getInt()
@@ -88,8 +93,10 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
     let r=c["oracle"];let sr=c["stackOracle"]
     let pred=m.predict(ids)
     check(pred,r["output"],name & " LM inference")
-    let loss=m.accumulateLanguageLoss(ids,labels)
+    let loss=m.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64))
     doAssert loss.accepted and loss.tokens==b*t
+    when F is float64:doAssert loss.biasAdjoints.len>0
+    else:doAssert loss.biasAdjoints.len==0
     check(loss.logits,r["output"],name & " LM train output")
     check(fullOf[F]([1],loss.sumLoss),%*[r["loss"]],name & " loss")
     var grads=newJObject()
@@ -117,7 +124,7 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
           inc gradCounts[idx];gradAbs[idx]+=ea;gradNativeAbs[idx]+=eb
           gradMax[idx]=max(gradMax[idx],ea);gradNativeMax[idx]=max(gradNativeMax[idx],eb)
     let accurate=build(c,F,products=tgpAccurate).model
-    let preciseLoss=accurate.accumulateLanguageLoss(ids,labels)
+    let preciseLoss=accurate.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64))
     doAssert preciseLoss.accepted
     doAssert asJson(preciseLoss.logits)==asJson(pred)
     var accurateGrads=newJObject()
@@ -135,10 +142,13 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
     var oldProducts=parseJson($preciseState)
     oldProducts["config"].delete("gradientProducts")
     doAssert restoreTypedLanguageCheckpoint(oldProducts,F).model.config.gradientProducts==tgpRounded
+    var traces=newJObject()
+    traces["tgpRounded"]=traceJson(loss)
+    traces["tgpAccurate"]=traceJson(preciseLoss)
     var ablations=newJObject()
-    for policy in [tgpAffineOnly,tgpNormOnly]:
+    for policy in [tgpAffineOnly,tgpNormOnly,tgpNormResidual,tgpAccurateResidual]:
       let isolated=build(c,F,products=policy).model
-      let isolatedLoss=isolated.accumulateLanguageLoss(ids,labels)
+      let isolatedLoss=isolated.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64))
       doAssert isolatedLoss.accepted and asJson(isolatedLoss.logits)==asJson(pred)
       var isolatedGrads=newJObject()
       for p in isolated.parameters:
@@ -147,9 +157,14 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
           check(g,r["grads"][p.stableKey],name & " " & $policy & " " & p.stableKey)
           isolatedGrads[p.stableKey]=asJson(g)
       ablations[$policy]=isolatedGrads
+      traces[$policy]=traceJson(isolatedLoss)
+      if policy in {tgpNormResidual,tgpAccurateResidual}:
+        let opt=newTypedOptimizer(typedAdamWConfig(),isolated.parameters)
+        doAssert restoreTypedLanguageCheckpoint(isolated.typedLanguageCheckpoint(opt),F).model.config.gradientProducts==policy
     obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
       "output":asJson(pred),"loss":float64(loss.sumLoss),"grads":grads,"nativeGradients":nativeGrads,"accurateGradients":accurateGrads,"affineAccurateGradients":ablations["tgpAffineOnly"],
-      "normAccurateGradients":ablations["tgpNormOnly"]})
+      "normAccurateGradients":ablations["tgpNormOnly"],
+      "normResidualGradients":ablations["tgpNormResidual"],"accurateResidualGradients":ablations["tgpAccurateResidual"],"biasAdjoints":traces})
     doAssert m.accumulateLanguageLoss(ids,labels,lossScale=2.0).accepted
     doAssert m.accumulateLanguageLoss(ids,labels).accepted
     for p in m.parameters:
@@ -406,3 +421,50 @@ proc productParallel[F:SomeFloat](_:typedesc[F]) =
   echo "accurate contraction complete-cell parallel parity ", (when F is float64:"f64" else:"f32")
 productParallel(float32)
 productParallel(float64)
+
+proc realContractTuning[F:SomeFloat](_:typedesc[F]) =
+  let m=33;let k=49;let n=53
+  let a=emptyOf[F]([m,k]);let b=emptyOf[F]([k,n])
+  for i in 0..<a.numel:a.basePtr[i]=F(i mod 19-9)/F(64)
+  for i in 0..<b.numel:b.basePtr[i]=F(i mod 23-11)/F(128)
+  let scalar=newExecutionContext(threads=1,backend=backendScalar)
+  var refs:array[2,TensorOf[F]]
+  withContext(scalar):
+    refs[0]=matmulAs(a,b,F,F,F)
+    refs[1]=matmulProductAccurate(a,b)
+  scalar.shutdown()
+  let ctx=newExecutionContext(threads=2)
+  withContext(ctx):
+    var settled:array[2,CpuIsa]
+    for i in 0..OrderedTuneCalls+1:
+      for p in 0..1:
+        let g=if p==0:matmulAs(a,b,F,F,F) else:matmulProductAccurate(a,b)
+        let st=lastTypedContractionStats()
+        for j in 0..<g.numel:doAssert g.basePtr[j]==refs[p].basePtr[j]
+        if ctx.isa==isaAvx512Fma and orderedTuningAllowed():
+          doAssert st.tuning.completed==min(i+1,OrderedTuneCalls)
+          if i<2:doAssert st.tuning.phase==otpWarmup
+          elif i<OrderedTuneCalls:doAssert st.tuning.phase==otpSample
+          else:
+            doAssert st.tuning.phase==otpSettled
+            doAssert st.tuning.avx2Ns>0 and st.tuning.avx512Ns>0
+            if i==OrderedTuneCalls:settled[p]=st.isa
+            else:doAssert st.isa==settled[p]
+        else:doAssert st.tuning.phase==otpBypass
+  ctx.shutdown()
+  # A failed sample must not consume a calibration slot or leave it busy.
+  if resolveBackend(backendAuto)==isaAvx512Fma and orderedTuningAllowed():
+    let key:OrderedTuneKey=[99,ord(F is float64),0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    var t=beginOrderedTune(key,isaAvx512Fma,true)
+    doAssert t.stats.completed==0
+    startOrderedTune(t)
+    discard finishOrderedTune(t,false)
+    t=beginOrderedTune(key,isaAvx512Fma,true)
+    doAssert t.stats.completed==0 and t.stats.phase==otpWarmup
+    cancelOrderedTune(t)
+    t=beginOrderedTune(key,isaAvx512Fma,true)
+    doAssert t.stats.phase==otpAbandoned and t.stats.failures==2 and t.isa==isaAvx512Fma
+  echo "Real contraction tuning: independent rounded/accurate policies and failure cleanup PASS"
+
+realContractTuning(float32)
+realContractTuning(float64)

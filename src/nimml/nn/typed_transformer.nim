@@ -10,7 +10,8 @@ import ../data/rng
 
 type
   TypedFfnActivation* = enum tfaRelu, tfaGelu
-  TypedGradientProducts* = enum tgpRounded, tgpAccurate, tgpAffineOnly, tgpNormOnly
+  TypedGradientProducts* = enum tgpRounded, tgpAccurate, tgpAffineOnly, tgpNormOnly,
+    tgpNormResidual, tgpAccurateResidual # append only: checkpoint ordinals stable
   TypedTransformerConfig* = object
     d*, heads*, kvHeads*, hidden*: int
     causal*: bool
@@ -51,11 +52,15 @@ type
   TypedTransformerGradResult*[F] = object
     accepted*:bool
     output*,inputGradient*:TensorOf[F]
+  TypedBiasAdjoint*[F] = object
+    key*:string
+    upstream*:TensorOf[F] ## owned snapshot, opt-in diagnostic only
   TypedLanguageBatch*[F] = object
     accepted*:bool
     sumLoss*:F
     tokens*:int
     logits*:TensorOf[F]
+    biasAdjoints*:seq[TypedBiasAdjoint[F]] ## empty unless requested
   TypedLanguageTrainResult*[F] = object
     batch*:TypedLanguageBatch[F]
     update*:TypedStepResult
@@ -393,8 +398,9 @@ proc residualGradient3[F:SomeFloat](a,b,c:TensorOf[F];accumulation:TypedGradient
   ensureFinite(result)
 
 proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
-    x,g:TensorOf[F];grads:var seq[TensorOf[F]]):TensorOf[F] =
-  let accurate=m.cfg.gradientProducts in {tgpAccurate,tgpAffineOnly}
+    x,g:TensorOf[F];grads:var seq[TensorOf[F]];
+    biasTrace:ptr seq[TypedBiasAdjoint[F]]=nil):TensorOf[F] =
+  let accurate=m.cfg.gradientProducts in {tgpAccurate,tgpAffineOnly,tgpAccurateResidual}
   if m.owners[s.w].isTrainable:
     let a=if s.transpose:unsafeTranspose(g) else:unsafeTranspose(x)
     let b=if s.transpose:x else:g
@@ -402,33 +408,38 @@ proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
     stage(grads,s.w,dw)
   if s.b>=0 and m.owners[s.b].isTrainable:
     let db=gradientRowSum(g)
+    if biasTrace!=nil:
+      biasTrace[].add(TypedBiasAdjoint[F](key:m.owners[s.b].stableKey,upstream:g.to(F)))
     stage(grads,s.b,db)
   result=readParameterMatmul(r[s.w],g,not s.transpose,accurateProducts=accurate)
   ensureFinite(result)
 
 proc normVjp[F:SomeFloat](m:TypedTransformer[F];s:Norm;cache:TypedNormCache[F];
     g:TensorOf[F];grads:var seq[TensorOf[F]]):TensorOf[F] =
-  let back=if m.cfg.gradientProducts in {tgpAccurate,tgpNormOnly}:typedNormBackwardAccurate(cache,g)
-           else:typedNormBackward(cache,g)
+  let back=case m.cfg.gradientProducts
+    of tgpNormResidual,tgpAccurateResidual:typedNormBackwardAccurate(cache,g,residualProjection=true)
+    of tgpAccurate,tgpNormOnly:typedNormBackwardAccurate(cache,g)
+    else:typedNormBackward(cache,g)
   if m.owners[s.gamma].isTrainable: stage(grads,s.gamma,back.dGamma)
   if m.owners[s.beta].isTrainable: stage(grads,s.beta,back.dBeta)
   back.dx
 
 proc blockVjp[F:SomeFloat](m:TypedTransformer[F];s:BlockSpec;r:seq[TypedRead[F]];
-    tape:BlockTape[F];g:TensorOf[F];b,t:int;grads:var seq[TensorOf[F]]):TensorOf[F] =
+    tape:BlockTape[F];g:TensorOf[F];b,t:int;grads:var seq[TensorOf[F]];
+    biasTrace:ptr seq[TypedBiasAdjoint[F]]=nil):TensorOf[F] =
   let c=m.cfg;let dh=c.d div c.heads
-  let ga=affineVjp(m,r,s.down,tape.act,g,grads)
+  let ga=affineVjp(m,r,s.down,tape.act,g,grads,biasTrace)
   let gp=activationVjp(ga,tape.pre,c.activation)
-  let gn2=affineVjp(m,r,s.up,tape.h,gp,grads)
+  let gn2=affineVjp(m,r,s.up,tape.h,gp,grads,biasTrace)
   let gz=residual(g,normVjp(m,s.n2,tape.n2,gn2,grads))
-  let gm=affineVjp(m,r,s.o,tape.merged,gz,grads)
+  let gm=affineVjp(m,r,s.o,tape.merged,gz,grads,biasTrace)
   let da=typedAttentionBackward(tape.attention,headView(gm,b,t,c.heads,dh))
   let dq=mergeHeads(da.dq);let dk=mergeHeads(da.dk);let dv=mergeHeads(da.dv)
   rotate(dq,b,t,c.heads,dh,0,F(c.ropeBase),true)
   rotate(dk,b,t,c.kvHeads,dh,0,F(c.ropeBase),true)
-  let aq=affineVjp(m,r,s.q,tape.a,dq,grads)
-  let ak=affineVjp(m,r,s.k,tape.a,dk,grads)
-  let av=affineVjp(m,r,s.v,tape.a,dv,grads)
+  let aq=affineVjp(m,r,s.q,tape.a,dq,grads,biasTrace)
+  let ak=affineVjp(m,r,s.k,tape.a,dk,grads,biasTrace)
+  let av=affineVjp(m,r,s.v,tape.a,dv,grads,biasTrace)
   result=residual(gz,normVjp(m,s.n1,tape.n1,residualGradient3(aq,ak,av,c.gradientAccumulation),grads))
 
 proc predict*[F:SomeFloat](m:TypedTransformer[F]; x:TensorOf[F]):TensorOf[F] =
@@ -499,9 +510,11 @@ proc predict*[F:SomeFloat](m:TypedLanguageModel[F];ids:TokenIds):TensorOf[F] =
   y
 
 proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:TokenIds;
-    lossScale=1.0):TypedLanguageBatch[F] =
+    lossScale=1.0;captureBiasAdjoints=false):TypedLanguageBatch[F] =
   ## SUM token CE, no implicit shifting, padding or division. Stage every
   ## gradient incl. tied embedding/head before committing any owner.
+  ## Optional diagnostics snapshot each affine bias upstream before its
+  ## reduction; normal execution holds no extra activation tensors.
   checkIds(m,ids);checkIds(m,labels)
   if ids.shape!=labels.shape or not finite(F(lossScale)) or F(lossScale)<=F(0):
     invalid("typed LM labels/loss scale")
@@ -519,10 +532,11 @@ proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:Tok
       for i in 0..<g.numel: g.basePtr[i]*=F(lossScale)
       ensureFinite(g)
       var grads=newSeq[TensorOf[F]](m.body.owners.len)
-      let gn=affineVjp(m.body,r,m.head,fw.finalX,g,grads)
+      let trace=if captureBiasAdjoints:addr batch.biasAdjoints else:nil
+      let gn=affineVjp(m.body,r,m.head,fw.finalX,g,grads,trace)
       var dx=normVjp(m.body,m.finalNorm,fw.norm,gn,grads)
       for i in countdown(m.body.blocks.high,0):
-        dx=blockVjp(m.body,m.body.blocks[i],r,fw.tapes[i],dx,b,t,grads)
+        dx=blockVjp(m.body,m.body.blocks[i],r,fw.tapes[i],dx,b,t,grads,trace)
         fw.tapes[i]=BlockTape[F]()
       if m.body.owners[m.embedding].isTrainable:
         # Adopt the head-owned gradient if tied, otherwise allocate once.
@@ -530,6 +544,7 @@ proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:Tok
         accumulateEmbeddingRows(grads[m.embedding],dx,ids.data,m.body.cfg.gradientAccumulation)
       batch.accepted=finite(batch.sumLoss) and commitReadGradients(r,grads))
   except TypedNumericalError: batch.accepted=false
+  if not batch.accepted:batch.biasAdjoints.setLen(0)
   batch
 
 proc checkBinding[F](m:TypedLanguageModel[F]; o:TypedOptimizer; clean:bool) =

@@ -21,6 +21,7 @@ type
     nativeCells*, scalarCells*, replayedCells*: int
     nativeF16Conversion*: bool
     tileTasks*: int ## logical independent tile ranges; 1 = serial
+    tuning*:OrderedTuneStats
   Compensated[F] = object
     total, correction: F
 
@@ -346,6 +347,21 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
     result.scalarCells += counts[t].scalarCells
     result.replayedCells += counts[t].replayedCells
 
+proc tunedStrictTiles[F:SomeFloat](ap,bp,cp:ptr UncheckedArray[F];
+    ao,bo,m,k,n,ar,ac,br,bc:int;add,accurate:bool):TypedContractionStats =
+  var dispatch=strictTileDispatch(F is float64,accurate)
+  if dispatch.kernel==nil or (m<dispatch.lanes and n<dispatch.lanes):return
+  var trial:OrderedTuneTicket
+  if dispatch.isa==isaAvx512Fma and float64(m)*float64(k)*float64(n)>=65536.0:
+    let key:OrderedTuneKey=[2,ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
+      ord(add),parallelCapacity(),0,0,0,0,0]
+    trial=beginOrderedTune(key,dispatch.isa,orderedTuningAllowed())
+    if trial.isa==isaAvx2Fma:dispatch=strictTileDispatch(F is float64,accurate,isaAvx2Fma)
+  defer:cancelOrderedTune(trial)
+  startOrderedTune(trial)
+  result=strictTiles(ap,bp,cp,ao,bo,m,k,n,ar,ac,br,bc,add,dispatch,accurate)
+  result.tuning=finishOrderedTune(trial,successful=result.replayedCells==0)
+
 proc contractionShape[A,B](a: TensorOf[A]; b: TensorOf[B]; vector: static bool): seq[int] =
   checkTensor(a)
   checkTensor(b)
@@ -401,10 +417,9 @@ proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
   # shapes retain the reference path and never create a pool submission.
   when A is F and B is F and C is F and R is F:
     if k >= 8 and float64(m)*float64(n)*float64(k)>=strictTileWork:
-      let dispatch = strictTileDispatch(F is float64)
-      if dispatch.kernel != nil and (m >= dispatch.lanes or n >= dispatch.lanes):
-        lastContraction = strictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,
-                                     ar,ac,br,bc,add,dispatch)
+      let stats=tunedStrictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,add,false)
+      if stats.nativeCells+stats.scalarCells>0:
+        lastContraction=stats
         return
   # Compact (or F32) storage, FP32 products and compensated accumulation.
   when C is float32 and F is float32 and R is float32 and
@@ -520,9 +535,9 @@ proc matmulProductAccurate*[F:SomeFloat](a,b:TensorOf[F]):TensorOf[F] =
   let ap=a.unsafeStorage.data;let bp=b.unsafeStorage.data;let cp=result.basePtr
   let ar=a.strides[0];let ac=a.strides[1];let br=b.strides[0];let bc=b.strides[1]
   if k>=8 and float64(m)*float64(n)*float64(k)>=strictTileWork:
-    let dispatch=strictTileDispatch(F is float64,accurate=true)
-    if dispatch.kernel!=nil and (m>=dispatch.lanes or n>=dispatch.lanes):
-      lastContraction=strictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,false,dispatch,accurate=true)
+    let stats=tunedStrictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,false,true)
+    if stats.nativeCells+stats.scalarCells>0:
+      lastContraction=stats
       return
   for i in 0..<m:
     for j in 0..<n:
