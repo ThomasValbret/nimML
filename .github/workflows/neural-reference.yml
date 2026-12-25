@@ -5,6 +5,11 @@ on:
       - 'tools/neural_reference.py'
       - 'tools/autograd64_oracle.py'
       - 'tools/typed_mlp_oracle.py'
+      - 'tools/typed_attention_oracle.py'
+      - 'tools/run_typed_attention.sh'
+      - 'tests/test_typed_attention.nim'
+      - 'tests/fixtures/typed_attention.json'
+      - 'src/nimml/ops/typed_attention.nim'
       - 'tools/typed_norm_logits_oracle.py'
       - 'tools/run_typed_norm_logits.sh'
       - 'tests/test_typed_norm_logits.nim'
@@ -85,6 +90,11 @@ jobs:
           bash tools/run_typed_norm_logits.sh release
           python tools/typed_norm_logits_oracle.py --nim build/typed-norm-logits/release/observations.json \
             --output build/typed-norm-logits/release/torch-comparison.json
+      - name: Check typed attention forward and gradients against actual CPU PyTorch SDPA
+        run: |
+          bash tools/run_typed_attention.sh release
+          python tools/typed_attention_oracle.py --nim build/typed-attention/release/observations.json \
+            --output build/typed-attention/release/torch-comparison.json
       - name: Paired CPU timings on the same runner (no compilation in timings)
         run: |
           bash tools/run_typed_mlp.sh bench
@@ -105,6 +115,8 @@ jobs:
             build/typed-mlp/release/torch-comparison.json
             build/typed-norm-logits/release/observations.json
             build/typed-norm-logits/release/torch-comparison.json
+            build/typed-attention/release/observations.json
+            build/typed-attention/release/torch-comparison.json
             build/typed-mlp/bench/samples.csv
             build/typed-mlp/bench/torch-timing.json
           if-no-files-found: warn
