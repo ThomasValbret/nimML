@@ -64,11 +64,12 @@ PRECISION_LEAVES = frozenset({
     "src/nimml/ops/typed_reduce.nim",
     "src/nimml/ops/autograd64.nim",
     "src/nimml/optim/typed_optimizer.nim",
+    "src/nimml/nn/typed_mlp.nim",
     "src/nimml/backend/precision/ordered_contract.nim",
     "src/nimml/backend/precision/ordered_contract.c",
     "tools/bench_precision_matmul.nim",
 })
-PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile", "test_autograd64", "test_typed_optimizer"})
+PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile", "test_autograd64", "test_typed_optimizer", "test_typed_mlp"})
 SENTINELS = frozenset({"tensor_safety", "ci_robustesse", "mixed_precision", "layer_ctx", "isa_dispatch", "parameter_accum", "checkpoint_resume"})
 STR = r'"(?:[^"\\]|\\.)*"'
 EXPR = re.compile(rf"(?:{STR}|san)(?:\s*&\s*(?:{STR}|san))*\Z")
@@ -136,7 +137,7 @@ def precision_leaves_isolated():
                        r"resolvePrecision|precisionCapability|matmulPrecision|"
                        r"sumPrecision|dotPrecision|sumPrecisionAs|dotPrecisionAs|momentsPrecisionAs|logSumExpPrecisionAs|"
                        r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs|matmulAs|matvecAs|matmulIntoAs|matvecIntoAs|"
-                       r"autograd64|typedoptimizer|typedparameter|parameterprecision|typedsgdconfig|typedadamwconfig|trackedvalue|accumulatetracked|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
+                       r"autograd64|typedmlp|newtypedmlp|typeddense|accumulatemse|trainmsestep|withtypedreads|readparametermatmul|commitreadgradients|typedoptimizer|typedparameter|parameterprecision|typedsgdconfig|typedadamwconfig|trackedvalue|accumulatetracked|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
     sources = list((ROOT / "src/nimml").rglob("*.nim"))
     if not sources:
         return False

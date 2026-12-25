@@ -4,6 +4,12 @@ on:
     paths:
       - 'tools/neural_reference.py'
       - 'tools/autograd64_oracle.py'
+      - 'tools/typed_mlp_oracle.py'
+      - 'tools/run_typed_mlp.sh'
+      - 'tools/bench_typed_mlp.nim'
+      - 'tools/typed_mlp_torch_bench.py'
+      - 'tests/test_typed_mlp.nim'
+      - 'tests/fixtures/typed_mlp.json'
       - 'tests/fixtures/autograd64.json'
       - 'src/nimml/ops/autograd64.nim'
       - 'tools/neural_precision.py'
@@ -60,6 +66,17 @@ jobs:
             --output build/precision/comparison.json \
             --detail build/precision/comparison.csv
           git rev-parse HEAD >> build/precision/versions.txt
+      - name: Record actual typed MLP trajectories (FP32 and FP64, both backward modes)
+        run: bash tools/run_typed_mlp.sh release
+      - name: Pair typed MLP trajectories with actual PyTorch CPU SGD/AdamW and Decimal75
+        run: |
+          python tools/typed_mlp_oracle.py --nim build/typed-mlp/release/observations.json \
+            --output build/typed-mlp/release/torch-comparison.json
+      - name: Paired CPU timings on the same runner (no compilation in timings)
+        run: |
+          bash tools/run_typed_mlp.sh bench
+          python tools/typed_mlp_torch_bench.py --nim build/typed-mlp/bench/samples.csv \
+            --output build/typed-mlp/bench/torch-timing.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -71,4 +88,8 @@ jobs:
             build/precision/comparison.csv
             build/precision/nim-proof/2
             build/precision/nim-proof/3
+            build/typed-mlp/release/observations.json
+            build/typed-mlp/release/torch-comparison.json
+            build/typed-mlp/bench/samples.csv
+            build/typed-mlp/bench/torch-timing.json
           if-no-files-found: warn

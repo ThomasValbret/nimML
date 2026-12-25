@@ -427,3 +427,23 @@ Ne pas relancer 1533 : ses preuves restent valides pour son SHA.
   precision policies, with explicit incompatibility/fallback diagnostics
   and memory-constrained mixed training. Qualify native ISA optimizer paths
   after measuring the scalar contract.
+
+### Lot 51A — strict typed MLP training
+
+- [1540: 6/6 at exact lot-50 SHA](https://github.com/ThomasValbret/Omnitest/blob/72efd26384a92ef9362148f230727944e27d1b04/runs/run-20261225T065150-a005b9a85129fb26/report.md),
+  97.965 s cumulative attempts, no retries. Identical proof on four profiles;
+  64 configurations per optimizer, 360 oracle/dyadic comparisons, max
+  absolute error 2.220446049250313e-16. CI 44 jobs green including ARM.
+- [Typed MLP](TYPED_MLP.md) is the strict F32/F64 Dense/activation/MSE
+  vertical (manual and true Autograd, SGD/AdamW). Synchronous scoped immutable
+  owner reads without copied weights; tied contributions staged once per
+  owner, atomic gradient commit on finite preflight, retained public cloning
+  API, actual all-dtype counted tensor allocation telemetry. Old F32-only
+  buffer counter unchanged; optimizer allocation assertions corrected.
+- Reference CI now checks actual FP32/F64 PyTorch trajectories and matched
+  CPU timings on the same runner, not only existing neural fixtures.
+  Local qualification uses independent Decimal75, all four profiles.
+- Next 51B: LayerNorm/BatchNorm, stable logits/softmax-crossentropy,
+  typed policies, running statistics, numeric cancellation/variance
+  adversaries; measure optimizer scalar bottleneck and specialize if
+  supported by same-contract timings. No automatic dtype demotion.
