@@ -1,0 +1,43 @@
+{
+  "number": 1541,
+  "version": "ab778ce82db751f2e1f3ed5c959fdf16232dc9c9",
+  "commands": [
+    [
+      "python3",
+      "tools/ci/test_plan.py"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "legacy"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "bench"
+    ]
+  ],
+  "timeout_seconds": 1800,
+  "stop_on_error": false,
+  "redo": false
+}
