@@ -227,3 +227,7 @@ Benchmarks keep identical storage and numerical contracts when comparing
 scalar and SIMD, report raw warm samples and actual native cells. ARM
 execution requires native CI/campaign evidence. No universal speedup or
 automatic precision demotion is implied.
+
+Lot 49 adds an explicit tracked FP64 `mm`/`mv` wrapper over these raw
+kernels, including their transposed derivatives. The raw entry points
+remain untracked; see [AUTOGRAD64.md](AUTOGRAD64.md).

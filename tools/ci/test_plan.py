@@ -86,13 +86,15 @@ class Planner(unittest.TestCase):
             src = root / "src/nimml"
             src.mkdir(parents=True)
             file = src / "some_layer.nim"
-            file.write_text("import nimml\n")
+            file.write_text("import std/math\n")
             with patch.object(plan, "ROOT", root):
                 self.assertTrue(plan.precision_leaves_isolated())
-                file.write_text("import nimml\nlet p: Precision_Policy\n")
+                file.write_text("import nimml\n")
                 self.assertFalse(plan.precision_leaves_isolated())
-                for name in ("matmul_As", "matvecPrecisionAs", "matmulPrecisionInto", "matvecIntoAs", "ordered_dispatch", "lastTypedContractionStats", "precisionTypedCpu"):
-                    file.write_text("import nimml\nlet f = " + name + "\n")
+                file.write_text("import std/math\nlet p: Precision_Policy\n")
+                self.assertFalse(plan.precision_leaves_isolated())
+                for name in ("matmul_As", "matvecPrecisionAs", "matmulPrecisionInto", "matvecIntoAs", "ordered_dispatch", "lastTypedContractionStats", "precisionTypedCpu", "autograd_64"):
+                    file.write_text("import std/math\nlet f = " + name + "\n")
                     self.assertFalse(plan.precision_leaves_isolated(), name)
 
     def test_fail_closed_scope(self):

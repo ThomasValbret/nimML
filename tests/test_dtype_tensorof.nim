@@ -54,12 +54,10 @@ block no_grad_on_int:
   doAssert raised
   doAssert t.requiresGrad == false
 
-block only_f32_autograd:
+block f64_autograd:
   var t = zerosOf[float64]([2])
-  var raised = false
-  try: t.requiresGrad = true
-  except TensorError: raised = true
-  doAssert raised
+  t.requiresGrad = true
+  doAssert t.requiresGrad
   static: doAssert not compiles(zerosOf[string]([1]))
 
 block storage_compat:

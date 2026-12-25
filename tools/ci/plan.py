@@ -62,11 +62,12 @@ PRECISION_LEAVES = frozenset({
     "src/nimml/runtime/precision_policy.nim",
     "src/nimml/ops/precision_ops.nim",
     "src/nimml/ops/typed_reduce.nim",
+    "src/nimml/ops/autograd64.nim",
     "src/nimml/backend/precision/ordered_contract.nim",
     "src/nimml/backend/precision/ordered_contract.c",
     "tools/bench_precision_matmul.nim",
 })
-PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile"})
+PRECISION_CASES = frozenset({"test_precision_policy", "test_precision_primitives", "test_neural_reference", "test_cpu_profile", "test_autograd64"})
 SENTINELS = frozenset({"tensor_safety", "ci_robustesse", "mixed_precision", "layer_ctx", "isa_dispatch"})
 STR = r'"(?:[^"\\]|\\.)*"'
 EXPR = re.compile(rf"(?:{STR}|san)(?:\s*&\s*(?:{STR}|san))*\Z")
@@ -134,7 +135,7 @@ def precision_leaves_isolated():
                        r"resolvePrecision|precisionCapability|matmulPrecision|"
                        r"sumPrecision|dotPrecision|sumPrecisionAs|dotPrecisionAs|momentsPrecisionAs|logSumExpPrecisionAs|"
                        r"typedreduce|sumAs|dotAs|momentsAs|logSumExpAs|matmulAs|matvecAs|matmulIntoAs|matvecIntoAs|"
-                       r"matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
+                       r"autograd64|matmulPrecisionAs|matvecPrecisionAs|matmulPrecisionInto|matvecPrecisionInto|orderedcontract|orderedDispatch|lastTypedContractionStats|TypedContractionStats|precisionTypedCpu)\b", re.I)
     sources = list((ROOT / "src/nimml").rglob("*.nim"))
     if not sources:
         return False
@@ -142,7 +143,11 @@ def precision_leaves_isolated():
         path = source.relative_to(ROOT).as_posix()
         if path in PRECISION_LEAVES or path == "src/nimml/init.nim":
             continue
-        if names.search(source.read_text(encoding="utf-8").replace("_", "")):
+        content = source.read_text(encoding="utf-8")
+        # A facade import can resolve an overloaded mm/add/etc. to FP64
+        # without naming the new module. Conservatively forbid pruning.
+        if (names.search(content.replace("_", "")) or
+                re.search(r"^\s*(?:import|from)\s+(?:\[\s*)?nimml(?=\s|,|\]|$)", content, re.M)):
             return False
     return True
 

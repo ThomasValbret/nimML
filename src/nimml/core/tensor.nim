@@ -12,6 +12,7 @@ type
     reads*, writes*: seq[TensorOf[T]]
     owner*: pointer ## exclusive mutable compute state (nil for pure ops)
     work*: float64
+  CrossParentLink = ref object of RootObj
   TensorOf*[T] = ref object
     ## Champs non exportés : accès lecture via getters ; écriture Autograd
     ## via `attachOp` / setters ; géométrie brute via `tensor_unsafe`.
@@ -20,13 +21,18 @@ type
     strides: seq[int]
     offset: int
     device: Device
-    # ---- autograd (nil/false when not tracing; float32 only) ----
+    # ---- autograd (nil/false when not tracing; FP32/FP64) ----
     requiresGrad: bool
     grad: TensorOf[T]
     parents: seq[TensorOf[T]]
     backwardFn: proc(g: TensorOf[T]) {.gcsafe, closure.}
     prepareFn: proc(g: TensorOf[T]): BackwardCommit {.gcsafe, closure.}
     footprintFn: proc(): BackwardFootprint[T] {.gcsafe, closure.}
+    when T is float32 or T is float64:
+      crossLink: CrossParentLink
+
+  TypedCrossParent[T] = ref object of CrossParentLink
+    value: TensorOf[T]
 
   Tensor* = TensorOf[float32]
   TensorF32* = TensorOf[float32]
@@ -51,9 +57,11 @@ type
     sliceB*: int
 
   TrackViewFn* = proc(view, parent: Tensor; meta: ViewMeta) {.gcsafe.}
+  TrackView64Fn* = proc(view, parent: TensorF64; meta: ViewMeta) {.gcsafe.}
 
 ## Enregistré par `autograd` au chargement du module (évite le cycle d'import).
 var trackViewImpl*: TrackViewFn
+var trackView64Impl*: TrackView64Fn
 
 # ---- Accesseurs publics (lecture) / setters Autograd ----
 
@@ -65,11 +73,11 @@ proc layout*[T](t: TensorOf[T]): TensorLayout {.inline.} =
   layoutOf(t.shape, t.strides, t.offset)
 proc requiresGrad*[T](t: TensorOf[T]): bool {.inline.} = t.requiresGrad
 proc `requiresGrad=`*[T](t: TensorOf[T]; v: bool) {.inline.} =
-  when T is float32:
+  when T is float32 or T is float64:
     t.requiresGrad = v
   else:
     if v:
-      raise newException(TensorError, "requiresGrad: Autograd is supported only for Float32")
+      raise newException(TensorError, "requiresGrad: Autograd is supported only for Float32/Float64")
     t.requiresGrad = false
 proc grad*[T](t: TensorOf[T]): TensorOf[T] {.inline.} = t.grad
 proc `grad=`*[T](t: TensorOf[T]; g: TensorOf[T]) {.inline.} = t.grad = g
@@ -77,14 +85,35 @@ proc parents*[T](t: TensorOf[T]): lent seq[TensorOf[T]] {.inline.} = t.parents
 proc backwardFn*[T](t: TensorOf[T]): proc(g: TensorOf[T]) {.gcsafe, closure.} {.inline.} =
   t.backwardFn
 
-proc attachOp*(d: Tensor; parents: seq[Tensor];
-              bwd: proc(g: Tensor) {.gcsafe, closure.}) {.inline.} =
-  ## Écriture centralisée parents/backwardFn/requiresGrad (ex-makeOp). F32 only.
+proc attachOp*[T](d: TensorOf[T]; parents: seq[TensorOf[T]];
+              bwd: proc(g: TensorOf[T]) {.gcsafe, closure.}) {.inline.} =
+  ## Typed same-precision edge. Reduced storage remains untracked.
+  when not (T is float32 or T is float64):
+    {.error: "attachOp supports FP32/FP64 only".}
+  d.crossLink = nil
   d.parents = parents
   d.backwardFn = bwd
   d.prepareFn = nil
   d.footprintFn = nil
   d.requiresGrad = true
+
+proc attachCastOp*[T,U](d: TensorOf[T]; parent: TensorOf[U];
+    bwd: proc(g: TensorOf[T]) {.gcsafe, closure.}) =
+  ## A strong, type-checked cross-precision parent, never an erased raw pointer.
+  when not ((T is float32 and U is float64) or (T is float64 and U is float32)):
+    {.error: "attachCastOp requires distinct FP32/FP64 types".}
+  if d == nil or parent == nil or bwd == nil:
+    raise newException(TensorError,"invalid cast edge")
+  attachOp(d,newSeq[TensorOf[T]](),bwd)
+  d.crossLink = TypedCrossParent[U](value:parent)
+
+proc crossParent*(t: Tensor): TensorF64 {.inline.} =
+  if t.crossLink != nil: TypedCrossParent[float64](t.crossLink).value
+  else: nil
+
+proc crossParent*(t: TensorF64): Tensor {.inline.} =
+  if t.crossLink != nil: TypedCrossParent[float32](t.crossLink).value
+  else: nil
 
 proc prepareBackwardFn*(t: Tensor): proc(g: Tensor): BackwardCommit {.gcsafe, closure.} {.inline.} =
   t.prepareFn
@@ -308,13 +337,17 @@ proc `[]=`*[T](t: TensorOf[T], idx: varargs[int], v: T) =
     raise newException(TensorError, "ecriture hors buffer")
   t.storage.data[off] = v
 
-proc maybeTrackView(view, parent: Tensor; meta: ViewMeta) {.inline, gcsafe.} =
+proc maybeTrackView[T](view, parent: TensorOf[T]; meta: ViewMeta) {.inline, gcsafe.} =
   ## `trackViewImpl` est un global enregistré par autograd ; cast gcsafe
   ## volontaire (même modèle que les closures `makeOp` existantes).
   if parent == nil or not parent.requiresGrad: return
   {.cast(gcsafe).}:
-    let fn = trackViewImpl
-    if fn != nil: fn(view, parent, meta)
+    when T is float32:
+      let fn = trackViewImpl
+      if fn != nil: fn(view, parent, meta)
+    elif T is float64:
+      let fn = trackView64Impl
+      if fn != nil: fn(view, parent, meta)
 
 # ---------------------------------------------------------------------------
 # Vues géométriques sans Autograd (contrat expert : géométrie déjà valide)
@@ -359,7 +392,7 @@ proc unsafeTensor*(buf: Buffer; shape, strides: openArray[int]; offset: int): Te
   unsafeTensorOf[float32](buf, shape, strides, offset)
 
 # ---------------------------------------------------------------------------
-# API publique : validation + Autograd via hook (F32 tracked)
+# API publique : validation + Autograd via hook (F32/F64 tracked)
 # ---------------------------------------------------------------------------
 
 proc reshape*[T](t: TensorOf[T], shape: openArray[int]): TensorOf[T] =
@@ -371,7 +404,7 @@ proc reshape*[T](t: TensorOf[T], shape: openArray[int]): TensorOf[T] =
   validateGeometry(t.storage, shape, strides, t.offset)
   result = TensorOf[T](storage: t.storage, shape: @shape, strides: strides,
                        offset: t.offset, device: t.device)
-  when T is float32:
+  when T is float32 or T is float64:
     maybeTrackView(result, t, ViewMeta(kind: voReshape))
 
 proc transpose*[T](t: TensorOf[T]): TensorOf[T] =
@@ -382,7 +415,7 @@ proc transpose*[T](t: TensorOf[T]): TensorOf[T] =
   validateGeometry(t.storage, sh, st, t.offset)
   result = TensorOf[T](storage: t.storage, shape: @sh, strides: @st,
                        offset: t.offset, device: t.device)
-  when T is float32:
+  when T is float32 or T is float64:
     maybeTrackView(result, t, ViewMeta(kind: voTranspose))
 
 proc slice*[T](t: TensorOf[T], dim, a, b: int): TensorOf[T] =
@@ -396,7 +429,7 @@ proc slice*[T](t: TensorOf[T], dim, a, b: int): TensorOf[T] =
   validateGeometry(t.storage, sh, t.strides, off)
   result = TensorOf[T](storage: t.storage, shape: sh, strides: t.strides,
                        offset: off, device: t.device)
-  when T is float32:
+  when T is float32 or T is float64:
     maybeTrackView(result, t, ViewMeta(kind: voSlice, sliceDim: dim, sliceA: a, sliceB: b))
 
 proc contiguous*[T](t: TensorOf[T]): TensorOf[T] =
@@ -404,7 +437,7 @@ proc contiguous*[T](t: TensorOf[T]): TensorOf[T] =
   if t.isContiguous: return t
   result = newTensorOf[T](t.shape)
   if t.numel == 0:
-    when T is float32:
+    when T is float32 or T is float64:
       maybeTrackView(result, t, ViewMeta(kind: voContiguous))
     return
   var idx = newSeq[int](t.shape.len)
@@ -421,7 +454,7 @@ proc contiguous*[T](t: TensorOf[T]): TensorOf[T] =
       if idx[k] < t.shape[k]: break
       idx[k] = 0; dec k
     if k < 0: break
-  when T is float32:
+  when T is float32 or T is float64:
     maybeTrackView(result, t, ViewMeta(kind: voContiguous))
 
 proc copyInto*[T](dst, src: TensorOf[T]) =
@@ -472,7 +505,7 @@ proc broadcastTo*[T](t: TensorOf[T], shape: openArray[int]): TensorOf[T] =
   validateGeometry(t.storage, shape, st, t.offset)
   result = TensorOf[T](storage: t.storage, shape: @shape, strides: st,
                        offset: t.offset, device: t.device)
-  when T is float32:
+  when T is float32 or T is float64:
     maybeTrackView(result, t, ViewMeta(kind: voBroadcast))
 
 type TensorReadCursor*[T] = object
@@ -529,7 +562,7 @@ template convertElement(T,U: typedesc; value: untyped): untyped =
   else: U(value)
 
 proc to*[T, U](t: TensorOf[T]; _: typedesc[U]): TensorOf[U] =
-  ## Explicit raw cast (not a differentiable cast yet). Contiguous fast path,
+  ## Explicit raw cast (deliberately untracked; use castTracked for autograd). Contiguous fast path,
   ## logical view traversal otherwise; no full-size source materialization.
   ## Existing integer conversion rules retained.
   checkTensor(t)
