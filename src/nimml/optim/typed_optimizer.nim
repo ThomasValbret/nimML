@@ -2,6 +2,7 @@
 ## The legacy Parameter/Optimizer path is intentionally unchanged.
 import std/[math, tables, json, strutils]
 import ../core/[tensor, dtype]
+import ../ops/typed_reduce
 
 type
   TypedBuffer = object
@@ -24,6 +25,7 @@ type
     value, master, gradient: TypedBuffer
     pending: bool
     generation: uint64
+    readPins: int ## synchronous scoped readers; no concurrent owner mutation
 
   TypedOptKind* = enum typedSGD, typedAdamW
   TypedOptimizerConfig* = object
@@ -44,6 +46,11 @@ type
     status*: TypedStepStatus
     updated*: int
     failedKey*: string
+
+  TypedRead*[F] = ref object
+    owner: TypedParameter
+    generation: uint64
+    active, committed: bool
 
   TypedLeaf*[F] = ref object
     owner: TypedParameter
@@ -151,6 +158,7 @@ proc newTypedParameter*[F: SomeFloat](key: string; initial: TensorOf[F];
 
 proc stableKey*(p: TypedParameter): string = p.key
 proc parameterTypes*(p: TypedParameter): ParameterPrecision = p.precision
+proc parameterShape*(p: TypedParameter): seq[int] = @(p.dims)
 proc isTrainable*(p: TypedParameter): bool = p.trainable
 proc hasGradient*(p: TypedParameter): bool = p.pending
 proc masterAs*[F](p: TypedParameter; _: typedesc[F]): TensorOf[F] =
@@ -162,12 +170,14 @@ proc gradientAs*[F](p: TypedParameter; _: typedesc[F]): TensorOf[F] =
   copyAs(p.gradient,p.dims,p.count,F,true)
 
 proc zeroGrad*(p: TypedParameter) =
+  if p.readPins != 0: fail("typed parameter gradient is read-pinned")
   if p.trainable: p.gradient.zero()
   p.pending = false
 
 proc accumulateGrad*[F: SomeFloat](p: TypedParameter; g: TensorOf[F]) =
   ## Sum in the declared gradient dtype; scale/normalization is applied once
   ## at step. Nonfinite values are deliberately retained for global detection.
+  if p.readPins != 0: fail("use staged gradient commit during scoped read")
   if not p.trainable: fail("cannot accumulate a frozen parameter")
   if g == nil or g.shape != p.dims: fail("gradient shape mismatch")
   g.checkTensor()
@@ -197,6 +207,101 @@ proc accumulateTracked*[F: SomeFloat](p: TypedParameter; leaf: TypedLeaf[F]) =
     fail("foreign, stale, consumed or unbackpropagated training leaf")
   p.accumulateGrad(leaf.value.grad)
   leaf.consumed = true
+
+# Scoped immutable parameter access. No Tensor or raw pointer to the owner
+# escapes this module; readers can only dispatch specific read operations.
+proc strictParameter*[F: SomeFloat](p: TypedParameter; _: typedesc[F]): bool =
+  if p == nil: return false
+  let d = dtypeOf(F)
+  let t = p.precision
+  t.storage == d and t.master == d and t.gradient == d and
+    t.state == d and t.compute == d
+
+proc checkedRead[F: SomeFloat](r: TypedRead[F]): TypedParameter =
+  if r == nil or not r.active or r.owner == nil or
+      r.generation != r.owner.generation or r.owner.readPins <= 0:
+    fail("expired typed parameter reader")
+  r.owner
+
+proc withTypedReads*[F: SomeFloat](parameters: openArray[TypedParameter];
+    _: typedesc[F]; body: proc(reads: seq[TypedRead[F]]) {.closure.}) =
+  ## Synchronous, exclusive owner protocol. Validate and allocate all handles
+  ## before pinning; finally invalidates even a retained handle on exceptions.
+  if body == nil: fail("nil typed reader callback")
+  var seen = initTable[string, bool]()
+  var reads: seq[TypedRead[F]]
+  for p in parameters:
+    if not strictParameter(p,F) or seen.hasKey(p.key):
+      fail("scoped read requires distinct strict-dtype owners")
+    if p.readPins != 0: fail("typed owner already read-pinned")
+    seen[p.key] = true
+    reads.add(TypedRead[F](owner:p,generation:p.generation))
+  for r in reads:
+    inc r.owner.readPins
+    r.active = true
+  try:
+    body(reads)
+  finally:
+    for r in reads:
+      r.active = false
+      dec r.owner.readPins
+      r.owner = nil
+
+proc readParameterMatmul*[F: SomeFloat](r: TypedRead[F]; x: TensorOf[F];
+    transposeWeight = false): TensorOf[F] =
+  ## Existing ordered SIMD/strided contraction, no full weight copy.
+  let p = checkedRead(r)
+  if p.dims.len != 2: fail("typed matmul: parameter must be a matrix")
+  let w = (when F is float64: p.value.f64 else: p.value.f32)
+  if transposeWeight:
+    matmulAs(x,unsafeTranspose(w),F,F,F)
+  else:
+    matmulAs(x,w,F,F,F)
+
+proc addParameterBias*[F: SomeFloat](r: TypedRead[F]; dst: TensorOf[F]) =
+  ## Writes only caller-owned output, never a canonical buffer.
+  let p = checkedRead(r)
+  let b = (when F is float64: p.value.f64 else: p.value.f32)
+  checkTensor(dst)
+  if p.dims.len != 1 or dst.shape.len != 2 or dst.shape[1] != p.dims[0] or
+      not dst.isContiguous or dst.requiresGrad or sameBuffer(dst,b):
+    fail("typed bias: incompatible output")
+  let n = p.dims[0]
+  let pb = b.basePtr
+  let pd = dst.basePtr
+  for i in 0..<dst.shape[0]:
+    for j in 0..<n: pd[i*n+j] += pb[j]
+
+proc commitReadGradients*[F: SomeFloat](reads: openArray[TypedRead[F]];
+    grads: openArray[TensorOf[F]]): bool =
+  ## Distinct pinned owners, one staged contribution each. Full preflight
+  ## validates accumulated values, including existing microbatch gradients;
+  ## no partial write if a late owner would overflow.
+  if reads.len != grads.len: fail("typed gradient slot mismatch")
+  var seen = initTable[string,bool]()
+  for k,r in reads:
+    let p = checkedRead(r)
+    if r.committed or seen.hasKey(p.key): fail("duplicate or already committed typed gradient owner")
+    seen[p.key] = true
+    let g = grads[k]
+    if g == nil: continue
+    checkTensor(g)
+    if not p.trainable or g.shape != p.dims or not g.isContiguous or g.requiresGrad:
+      fail("invalid staged typed gradient")
+    let pg = (when F is float64: p.gradient.f64.basePtr else: p.gradient.f32.basePtr)
+    let src = g.basePtr
+    for i in 0..<p.count:
+      if not finite(src[i]) or not finite(pg[i]+src[i]): return false
+  for k,r in reads:
+    let p = checkedRead(r)
+    let g = grads[k]
+    if g == nil: continue
+    let pg = (when F is float64: p.gradient.f64.basePtr else: p.gradient.f32.basePtr)
+    let src = g.basePtr
+    for i in 0..<p.count: pg[i] += src[i]
+    p.pending = true
+  for r in reads: r.committed = true
+  true
 
 proc typedSgdConfig*(lr = 0.01; momentum = 0.0; weightDecay = 0.0): TypedOptimizerConfig =
   TypedOptimizerConfig(kind:typedSGD,lr:lr,momentum:momentum,weightDecay:weightDecay)
@@ -303,6 +408,8 @@ proc step*(o: TypedOptimizer; lossScale = 1.0; divisor = 1.0;
   ## scratch, no allocation or state mutation before global preflight passes.
   if not finite(lossScale) or lossScale <= 0 or not finite(divisor) or divisor <= 0:
     fail("lossScale and divisor must be finite and positive")
+  for s in o.slots:
+    if s.owner.readPins != 0: fail("typed optimizer: parameter is read-pinned")
   for s in o.slots.mitems:
     let p = s.owner
     if not p.trainable or not p.pending: continue

@@ -32,9 +32,9 @@ for kind in ["sgd","adamw"]:
     let row = oracle[kind][i]
     p.accumulateGrad(fullOf[float64]([1],row["grad"].getFloat*8))
     p.accumulateGrad(fullOf[float64]([1],row["grad"].getFloat*8))
-    resetBufferAllocCount()
+    resetTensorAllocationCount()
     doAssert o.step(lossScale=8,divisor=2).status == typedApplied
-    doAssert bufferAllocCount() == 0
+    doAssert tensorAllocationCount() == 0
     close(p.masterAs(float64)[0],row["weight"].getFloat)
     close(o.momentAs(p,false,float64)[0],row["m"].getFloat)
     if kind == "adamw": close(o.momentAs(p,true,float64)[0],row["v"].getFloat)
@@ -62,9 +62,13 @@ for storage in [dtFloat16,dtBFloat16,dtFloat32,dtFloat64]:
                   else: newTypedParameter("p",fullOf[float64]([1],4.0),spec)
           let o = newTypedOptimizer(typedSgdConfig(0.5,0.5),[p])
           p.accumulateGrad(fullOf[float64]([1],2.0))
+          resetTensorAllocationCount()
           doAssert o.step().status == typedApplied
+          doAssert tensorAllocationCount() == 0
           p.accumulateGrad(fullOf[float32]([1],2'f32))
+          resetTensorAllocationCount()
           doAssert o.step().status == typedApplied
+          doAssert tensorAllocationCount() == 0
           close(if master==dtFloat32: float64(p.masterAs(float32)[0]) else: p.masterAs(float64)[0],1.5)
           case storage
           of dtFloat16: close(toFloat64(p.valueAs(Float16)[0]),1.5)
@@ -76,7 +80,9 @@ for storage in [dtFloat16,dtBFloat16,dtFloat32,dtFloat64]:
           doAssert restoreTypedOptimizer(parseJson($o.typedSnapshot())).typedSnapshot()==o.typedSnapshot()
           let adam = newTypedOptimizer(typedAdamWConfig(0.5,0.0,0.0,1.0,0.0),[p])
           p.accumulateGrad(fullOf[float64]([1],1.0))
+          resetTensorAllocationCount()
           doAssert adam.step().status == typedApplied
+          doAssert tensorAllocationCount() == 0
           close(if master==dtFloat32: float64(p.masterAs(float32)[0]) else: p.masterAs(float64)[0],1.25)
           close(if state==dtFloat32: float64(adam.momentAs(p,true,float32)[0]) else:adam.momentAs(p,true,float64)[0],1.0)
           doAssert restoreTypedOptimizer(parseJson($adam.typedSnapshot())).typedSnapshot()==adam.typedSnapshot()
@@ -169,14 +175,14 @@ block memory:
   proc run() =
     withContext(ctx):
       let init = onesOf[float32]([1024])
-      resetBufferAllocCount()
+      resetTensorAllocationCount()
       let p = newTypedParameter("same",init,p32)
-      doAssert bufferAllocCount()==2 # same dtype shares storage and master
+      doAssert tensorAllocationCount()==2 # same dtype shares storage and master
       let f = newTypedParameter("frozen",init,p32,false)
       let o = newTypedOptimizer(typedAdamWConfig(),[p,f])
       p.accumulateGrad(init)
-      resetBufferAllocCount()
-      doAssert o.step().status==typedApplied and bufferAllocCount()==0
+      resetTensorAllocationCount()
+      doAssert o.step().status==typedApplied and tensorAllocationCount()==0
   try:
     run()
     doAssert memoryUsed(ctx)==0

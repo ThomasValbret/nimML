@@ -29,6 +29,8 @@ const
 
 ## Compteur thread-local pour mesurer les allocations (tests prepareOptimizations).
 var gBufferAllocCount {.threadvar.}: int
+## All-dtype tensor allocation telemetry; legacy bufferAllocCount remains F32-only.
+var gTensorAllocCount {.threadvar.}: int
 ## Compteur / plafond du contexte d'exécution courant (nil / 0 = désactivé).
 var tlMemory {.threadvar.}: ThreadMemoryState
 
@@ -37,6 +39,9 @@ proc resetBufferAllocCount*() =
 
 proc bufferAllocCount*(): int =
   gBufferAllocCount
+
+proc resetTensorAllocationCount*() = gTensorAllocCount = 0
+proc tensorAllocationCount*(): int = gTensorAllocCount
 
 proc threadMemoryState*(): ThreadMemoryState {.inline.} = tlMemory
 
@@ -107,6 +112,7 @@ proc newStorage*[T](n: int, alignment: int = DefaultAlign,
   # ni une adresse alignée sur une page. Backend mmap optionnel à qualifier.
   let rawAddr = cast[uint](raw)
   let aligned = (rawAddr + uint(alignment)) and not uint(alignment - 1)
+  if countAllocation: inc gTensorAllocCount
   when T is float32:
     if countAllocation: inc gBufferAllocCount
   Storage[T](base: raw, data: cast[ptr UncheckedArray[T]](aligned), len: n,
