@@ -9,6 +9,8 @@ let cases=parseFile("tests/fixtures/typed_attention.json")
 var obs=newJArray()
 var counts:array[2,int]
 var maxima:array[2,float64]
+var gradCounts:array[2,int]
+var gradAbs,gradNativeAbs,gradMax,gradNativeMax:array[2,float64]
 
 template reject(body:untyped) =
   block:
@@ -75,8 +77,23 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
       doAssert inference.cache==nil and tensorAllocationCount()==1
       doAssert asJson(inference.output)==asJson(fw.output)
       if not views:
+        # Same inputs, dtype and binary: retain both policies in the proof
+        # and compare each coefficient against the unchanged Decimal oracle.
+        var nativeCfg=cfg;nativeCfg.gradientAccumulation=tgaNative
+        let native=typedAttentionBackward(typedAttentionForward(q,k,v,nativeCfg).cache,strided(dy))
+        let ndq=asJson(native.dq);let ndk=asJson(native.dk);let ndv=asJson(native.dv)
+        const idx=(when F is float64:1 else:0)
+        const tol=(when F is float64:1e-11 else:4e-5)
+        for (quantity,a,b) in [("dq",asJson(d.dq),ndq),("dk",asJson(d.dk),ndk),("dv",asJson(d.dv),ndv)]:
+          for i in 0..<a.len:
+            let e=r[quantity][i].getFloat()
+            let ea=abs(a[i].getFloat()-e);let eb=abs(b[i].getFloat()-e)
+            doAssert eb<=tol*max(1.0,abs(e))
+            inc gradCounts[idx];gradAbs[idx]+=ea;gradNativeAbs[idx]+=eb
+            gradMax[idx]=max(gradMax[idx],ea);gradNativeMax[idx]=max(gradNativeMax[idx],eb)
         obs.add(%*{"name":name,"dtype":(when F is float64: "f64" else: "f32"),
-          "output":asJson(fw.output),"dq":asJson(d.dq),"dk":asJson(d.dk),"dv":asJson(d.dv)})
+          "output":asJson(fw.output),"dq":asJson(d.dq),"dk":asJson(d.dk),"dv":asJson(d.dv),
+          "nativeGradients":{"dq":ndq,"dk":ndk,"dv":ndv}})
     let x=q.to(F); let w=k.to(F); let z=v.to(F)
     x.requiresGrad=true; w.requiresGrad=true; z.requiresGrad=true
     let outp=typedAttention(x,w,z,cfg)
@@ -324,16 +341,117 @@ proc wideQualify[F:SomeFloat](_:typedesc[F]) =
   sched.shutdown()
   echo "compensated cancellation and adaptive launch ",(when F is float64:"FP64" else:"FP32")," PASS"
 
+proc backwardCancellation[F:SomeFloat](_:typedesc[F]) =
+  # Exact dyadic products, exact uniform softmax: isolated cancellation in
+  # all three gradients, including dQ across the key-tile boundary.
+  let big=(when F is float64:F(18014398509481984.0) else:F(33554432.0))
+  let q=zerosOf[F]([1,1,1,64]);let k=zerosOf[F]([1,1,128,64])
+  let v=zerosOf[F]([1,1,128,67]);let gy=zerosOf[F]([1,1,1,67])
+  k.basePtr[0]=big;k.basePtr[63*64]=F(1);k.basePtr[64*64]= -big
+  for j in [0,63,64]:v.basePtr[j*67]=F(1)
+  v.basePtr[127*67]=F(-3);gy.basePtr[0]=F(128)
+  let ctx=newExecutionContext(threads=4,deterministic=true)
+  withContext(ctx):
+    for accum in [tgaCompensated,tgaNative]:
+      let expected=if accum==tgaCompensated:F(1) else:F(0)
+      let refCfg=typedAttentionConfig(scale=1,kernel=takScalar,gradientAccumulation=accum)
+      let cfg=typedAttentionConfig(scale=1,gradientAccumulation=accum)
+      let fw=typedAttentionForward(q,k,v,cfg)
+      let refD=typedAttentionBackward(typedAttentionForward(q,k,v,refCfg).cache,gy)
+      let grad=typedAttentionBackward(fw.cache,gy)
+      let st=lastTypedAttentionBackwardStats()
+      doAssert grad.dq.basePtr[0]==expected and refD.dq.basePtr[0]==expected
+      doAssert st.scoreVectorKeys+st.scoreScalarKeys==128
+      doAssert st.dpVectorKeys+st.dpScalarKeys==128
+      doAssert st.deltaBytes==float64(sizeof(F))
+      doAssert st.correctionBytes==(if accum==tgaCompensated:
+        float64((64+64*(64+67))*sizeof(F)) else:0.0)
+      if orderedAttentionDispatch(F is float64).scores!=nil:
+        doAssert st.scoreVectorKeys>0 and st.updateVectorTiles>0 and st.updateScalarTiles>0
+      sameOrdered(grad.dq,refD.dq,"cancellation Q");sameOrdered(grad.dk,refD.dk,"cancellation K")
+      sameOrdered(grad.dv,refD.dv,"cancellation V")
+      let stridedGrad=typedAttentionBackward(fw.cache,strided(gy))
+      doAssert lastTypedAttentionBackwardStats().updateVectorTiles==0
+      sameOrdered(stridedGrad.dq,grad.dq,"strided upstream Q")
+      sameOrdered(stridedGrad.dk,grad.dk,"strided upstream K")
+      sameOrdered(stridedGrad.dv,grad.dv,"strided upstream V")
+      # Across shared query heads: dK is (+big, 1, -big) times ±1.
+      let q2=zerosOf[F]([1,3,1,64]);let k2=zerosOf[F]([1,1,2,64])
+      let v2=zerosOf[F]([1,1,2,64]);let g2=zerosOf[F]([1,3,1,64])
+      for i,x in [big,F(1),-big]:q2.basePtr[i*64]=x;g2.basePtr[i*64]=F(2)
+      v2.basePtr[0]=F(1);v2.basePtr[64]=F(-1)
+      let d2=typedAttentionBackward(typedAttentionForward(q2,k2,v2,cfg).cache,g2)
+      doAssert d2.dk.basePtr[0]==expected and d2.dk.basePtr[64] == (-expected)
+      # Single key: p=1 exactly, dV sums across queries and shared heads.
+      let q3=zerosOf[F]([1,3,1,64]);let k3=zerosOf[F]([1,1,1,64])
+      let v3=zerosOf[F]([1,1,1,64]);let g3=zerosOf[F]([1,3,1,64])
+      for i,x in [big,F(1),-big]:
+        for z in 0..<64:g3.basePtr[i*64+z]=x
+      let d3=typedAttentionBackward(typedAttentionForward(q3,k3,v3,cfg).cache,g3)
+      for z in 0..<64:doAssert d3.dv.basePtr[z]==expected
+    # A zero probability must not use a speculative, overflowing dP.
+    let zq1=zerosOf[F]([1,1,1,64]);zq1.basePtr[0]=F(1)
+    let zk1=zerosOf[F]([1,1,64,64]);let zv1=zerosOf[F]([1,1,64,64])
+    let large=(when F is float64:F(1e308) else:F(3e38))
+    for j in 1..<64:zk1.basePtr[j*64]=F(-1000);zv1.basePtr[j*64]=large
+    let zg=zerosOf[F]([1,1,1,64]);zg.basePtr[0]=large
+    let zeroCfg=typedAttentionConfig(scale=1)
+    let zeroD=typedAttentionBackward(typedAttentionForward(zq1,zk1,zv1,zeroCfg).cache,zg)
+    doAssert zeroD.dv.basePtr[0]==large and zeroD.dv.basePtr[64]==F(0)
+    # Backward score overflow recovery must exercise the same strict replay.
+    let huge=(when F is float64:F(1e200) else:F(1e20))
+    let small=(when F is float64:1e-200 else:1e-20)
+    let rq=fullOf[F]([1,1,1,64],huge);let rk=fullOf[F]([1,1,64,64],huge)
+    let rv=patterned([1,1,64,64],7,F);let rg=patterned([1,1,1,64],3,F)
+    let fastR=typedAttentionBackward(typedAttentionForward(rq,rk,rv,typedAttentionConfig(scale=small)).cache,rg)
+    let replay=lastTypedAttentionBackwardStats()
+    if orderedAttentionDispatch(F is float64).scores!=nil:
+      doAssert replay.scoreReplayKeys==64 and replay.scoreVectorKeys==0
+    let refR=typedAttentionBackward(typedAttentionForward(rq,rk,rv,
+      typedAttentionConfig(scale=small,kernel=takScalar)).cache,rg)
+    sameOrdered(fastR.dq,refR.dq,"backward score replay dQ")
+    sameOrdered(fastR.dk,refR.dk,"backward score replay dK")
+    sameOrdered(fastR.dv,refR.dv,"backward score replay dV")
+    # Finite input but an unrepresentable gradient must reject; no
+    # published partial output or fallback to a different precision.
+    let u=fullOf[F]([1,2,1,64],(when F is float64:F(1e308) else:F(3e38)))
+    let zq=zerosOf[F]([1,2,1,64]);let zk=zerosOf[F]([1,1,1,64])
+    let fw=typedAttentionForward(zq,zk,zk)
+    reject:discard typedAttentionBackward(fw.cache,u)
+  ctx.shutdown()
+  # VJP allocations obey memory limits, releasing partial scratch on error.
+  let fw=typedAttentionForward(q,k,v)
+  let probe=newExecutionContext(threads=1,memoryLimit=1_000_000)
+  withContext(probe):discard typedAttentionBackward(fw.cache,gy)
+  let peak=probe.memoryPeakUsed
+  doAssert peak>1 and probe.memoryUsed==0
+  probe.shutdown()
+  let tight=newExecutionContext(threads=1,memoryLimit=peak-1)
+  var failed=false
+  withContext(tight):
+    try:discard typedAttentionBackward(fw.cache,gy)
+    except MemoryLimitError:failed=true
+  doAssert failed and tight.memoryUsed==0
+  tight.shutdown()
+  echo "Exact cancellation dQ/dK/dV, bounded correction, strided fallback, overflow and budget ",
+    (when F is float64:"FP64" else:"FP32")," PASS"
+
 qualify(float32)
 qualify(float64)
 echo "FP32 coefficients checked: ",counts[0]," max abs: ",maxima[0]
 echo "FP64 coefficients checked: ",counts[1]," max abs: ",maxima[1]
+for i in 0..1:
+  echo "Attention gradient policy FP",(if i==0:32 else:64)," n=",gradCounts[i],
+    " native MAE=",gradNativeAbs[i]/float64(gradCounts[i])," compensated MAE=",gradAbs[i]/float64(gradCounts[i]),
+    " native max=",gradNativeMax[i]," compensated max=",gradMax[i]
 echo "Typed attention: Decimal, autograd, views, KV lifecycle, allocation rollback and worker repeatability PASS"
 # Keep separate maxima/counts; small immutable fixture is directly comparable
 # with the previous campaign and still provides the original Torch observations.
 counts=[0,0];maxima=[0.0,0.0]
 wideQualify(float32)
 wideQualify(float64)
+backwardCancellation(float32)
+backwardCancellation(float64)
 echo "Wide FP32 Decimal coefficients checked: ",counts[0]," max abs: ",maxima[0]
 echo "Wide FP64 Decimal coefficients checked: ",counts[1]," max abs: ",maxima[1]
 if paramCount()>0: writeFile(paramStr(1),$obs & "\n")

@@ -81,6 +81,63 @@ ATTR void NAME(T *out,const T *values,const T *weights,int64_t count, \
     } \
 }
 
+/* Backward update: each lane is an independent feature. The caller
+ * owns whole KV groups and intersects a bounded key tile with its mask.
+ * dQ stays in registers across the tile. No horizontal reduction, FMA,
+ * atomics, approximate probabilities or padding reads. The scalar tail
+ * stays in Nim. Correction pointers are either all nonnull or all null.
+ */
+#define LOAD(v,p) memcpy(&(v),(p),sizeof(v))
+#define STORE(p,v) memcpy((p),&(v),sizeof(v))
+#define GRAD_BODY(T,V,U,L,COMP) do { \
+    for(int64_t z=0;z+L<=kw;z+=L){ \
+        V a,qv,c={0}; LOAD(a,dq+z); LOAD(qv,q+z); \
+        if(COMP) LOAD(c,cq+z); \
+        for(int64_t t=0;t<count;t++){ \
+            if(prob[t]==(T)0)continue; \
+            V kv,b,e={0}; LOAD(kv,k+t*kw+z); LOAD(b,dk+t*kw+z); \
+            V x=kv*ds[t],y=qv*ds[t]; \
+            if(COMP){ LOAD(e,ck+t*kw+z); STEP(V,U,a,c,x); STEP(V,U,b,e,y); STORE(ck+t*kw+z,e); } \
+            else { a+=x; b+=y; } \
+            STORE(dk+t*kw+z,b); \
+        } \
+        STORE(dq+z,a); if(COMP) STORE(cq+z,c); \
+    } \
+    for(int64_t z=0;z+L<=vw;z+=L){ \
+        V g; LOAD(g,gy+z); \
+        for(int64_t t=0;t<count;t++){ \
+            if(prob[t]==(T)0)continue; \
+            V b,e={0}; LOAD(b,dv+t*vw+z); V x=g*prob[t]; \
+            if(COMP){ LOAD(e,cv+t*vw+z); STEP(V,U,b,e,x); STORE(cv+t*vw+z,e); } \
+            else b+=x; \
+            STORE(dv+t*vw+z,b); \
+        } \
+    } \
+} while(0)
+#define GRAD(A,NAME,T,V,U,L) \
+A void NAME(T*dq,T*dk,T*dv,T*cq,T*ck,T*cv,const T*q,const T*k,const T*gy, \
+            const T*prob,const T*ds,int64_t count,int64_t kw,int64_t vw){ \
+    if(cq){ GRAD_BODY(T,V,U,L,1); } else { GRAD_BODY(T,V,U,L,0); } \
+}
+
+/* Ordered row reductions for projection bias and grouped embedding
+ * scatter. Each feature is independent; indices == NULL means dense
+ * source rows. Caller validates every index and handles scalar tails,
+ * strided features and overflow replay for bias reductions.
+ */
+#define ROWS(A,NAME,T,V,U,L) \
+A void NAME(T*out,const T*src,const int64_t*indices,int64_t count, \
+            int64_t width,int64_t step,int add){ \
+    for(int64_t z=0;z+L<=width;z+=L){ \
+        V sum={0},corr={0}; if(add) LOAD(sum,out+z); \
+        for(int64_t i=0;i<count;i++){ \
+            V x; LOAD(x,src+(indices?indices[i]:i)*step+z); \
+            STEP(V,U,sum,corr,x); \
+        } \
+        V res=sum+corr; STORE(out+z,res); \
+    } \
+}
+
 #if defined(__x86_64__)
 #include <immintrin.h>
 typedef float f8 __attribute__((vector_size(32)));
@@ -155,9 +212,17 @@ TRANS_SCORE(A2,nml_attn_scores_avx2_f64,double,d4,u4,4,4,trans4d)
 TRANS_SCORE(A5,nml_attn_scores_avx512_f32,float,f16,u16,16,8,trans16f)
 TRANS_SCORE(A5,nml_attn_scores_avx512_f64,double,d8,ud8,8,4,trans8d)
 VALUE(A2,nml_attn_values_avx2_f32,float,f8,8)
+GRAD(A2,nml_attn_grad_avx2_f32,float,f8,u8,8)
+ROWS(A2,nml_grad_rows_avx2_f32,float,f8,u8,8)
 VALUE(A2,nml_attn_values_avx2_f64,double,d4,4)
+GRAD(A2,nml_attn_grad_avx2_f64,double,d4,u4,4)
+ROWS(A2,nml_grad_rows_avx2_f64,double,d4,u4,4)
 VALUE(A5,nml_attn_values_avx512_f32,float,f16,16)
+GRAD(A5,nml_attn_grad_avx512_f32,float,f16,u16,16)
+ROWS(A5,nml_grad_rows_avx512_f32,float,f16,u16,16)
 VALUE(A5,nml_attn_values_avx512_f64,double,d8,8)
+GRAD(A5,nml_attn_grad_avx512_f64,double,d8,ud8,8)
+ROWS(A5,nml_grad_rows_avx512_f64,double,d8,ud8,8)
 #elif defined(__aarch64__)
 typedef float f4 __attribute__((vector_size(16)));
 typedef uint32_t u4 __attribute__((vector_size(16)));
@@ -169,5 +234,9 @@ typedef uint64_t u2 __attribute__((vector_size(16)));
 SCORE(,nml_attn_scores_neon_f32,float,f4,u4,4,EMPTY_INDEX,G4)
 SCORE(,nml_attn_scores_neon_f64,double,d2,u2,2,EMPTY_INDEX,G2)
 VALUE(,nml_attn_values_neon_f32,float,f4,4)
+GRAD(,nml_attn_grad_neon_f32,float,f4,u4,4)
+ROWS(,nml_grad_rows_neon_f32,float,f4,u4,4)
 VALUE(,nml_attn_values_neon_f64,double,d2,2)
+GRAD(,nml_attn_grad_neon_f64,double,d2,u2,2)
+ROWS(,nml_grad_rows_neon_f64,double,d2,u2,2)
 #endif
