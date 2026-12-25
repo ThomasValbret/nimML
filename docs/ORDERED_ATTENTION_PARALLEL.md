@@ -1,0 +1,147 @@
+# Lot 58 — CPU attention backward: bounded query/key ownership
+
+## Problem and compatibility
+
+The ordered backward of lots 55–57 gives each worker whole (batch, KV-head)
+groups. This preserves gradient order, but MQA exposes only one task per
+batch and GQA often exposes fewer tasks than the thread budget. The forward
+path and the pre-existing FP32/FP64 formulas, rounding and gradient policies
+are unchanged. Legacy layers are unchanged.
+
+`typedAttentionConfig(backwardSchedule=tbsAuto, backwardScratchBytes=0)`
+is the default. `tbsGroups` selects the original group-owned path;
+`tbsSplit` requests intra-group ownership (including diagnostic one-thread
+runs). A request cannot override ISA availability, feature-stride support,
+the nested-pool restriction or memory limits. `backwardScratchBytes=0`
+uses the built-in 4 MiB maximum staging payload; positive values lower
+that maximum and negative values are rejected. The Transformer uses auto
+through its existing attention configuration; its checkpoint format is
+unchanged.
+
+## Exact decomposition
+
+Each wave consists of consecutive complete 64-key tiles plus the final
+tail. One row owner calculates its saved-output delta once, reconstructs
+each visible probability and score adjoint once, and updates dQ in
+increasing key order. Stage only p and ds for the current wave, zero the
+masked probabilities, and never read ds if p == 0. Query position mirroring
+balances the causal triangle without changing any element's sum order.
+
+After a synchronous pool barrier, one key owner reduces dK and dV in
+ascending query-head then query-position order. C kernels keep each
+feature-vector's sum and Neumaier correction in registers and finalize
+the key once. Head/token strides of the upstream gradient are passed
+directly (including token-major views and unaligned base offsets).
+Nonunit feature strides, scalar/unsupported backends and explicit
+script isolation modes keep the group path. The second barrier makes
+staging reusable. No atomic floating-point updates, tree reductions,
+unordered partial-gradient merges or duplicate score/exp evaluations.
+
+Runtime dispatch uses separate strict AVX2, AVX-512 and AArch64 NEON
+query/KV kernels. Full vector groups use independent features as lanes;
+the scalar remainder preserves the original product and addition order.
+The old group kernel retains its feature-major dV loop except for the
+measured favorable candidates: native FP64 width 64 on x86 AVX2/512 and
+compensated FP32 width 128 on AVX-512. These use contiguous key-major dV
+updates, with no change to any individual feature's contribution order.
+No global ISA flag, FMA, fast-math, approximate exp or precision reduction.
+Local object disassembly was checked for FMA instructions. The NEON path
+requires native CI qualification; x86 local tests do not establish ARM
+performance.
+
+## Bounded memory and fallback
+
+Let R = B × H × Tq and S = wave slots (integer number of logical key
+tiles, possibly with an unused tail). The staging payload is 2 × R × S
+× sizeof(dtype), capped at 4 MiB independently of Tk; there is one
+aligned, allocator-accounted allocation before launching workers.
+Choose S by division before multiplication, also respecting available
+ExecutionContext memory after gradient outputs, dQ corrections and
+deltas. If one tile cannot fit or a concurrent reservation fails, use
+the original group path. Compensated split uses full dQ correction
+only, no dK/dV correction arrays; baseline retains one correction tile
+per KV group. Memory accounting is allocator payload + alignment,
+not RSS or all Nim runtime metadata. Numerical or memory failure never
+exposes partial gradients. Scalar fallback and nested pool calls do
+not use split staging.
+
+## Real-call scheduling
+
+Auto considers split only when at least two threads are available,
+KV groups occupy at most half the capacity, rows >= 4 × capacity,
+estimated work >= 1e6, and the visible span is substantial
+(at least 32 and at least a quarter of the keys). These are admission
+heuristics, not speed guarantees. A 128-entry non-evicting TLS cache
+keys exact geometry, dtype, accumulation, mask, upstream strides,
+capacity, wave slots and baseline ISA/tuning permission.
+
+The first 8 *real* VJPs are two warmups followed by three alternating
+group/split pairs. No extra inference or gradient run is executed.
+Choose split only if its median is more than 10% faster by the
+ratio comparison and it wins the same margin in at least two pairs.
+Otherwise retain groups. Failures/replays do not count as successful
+samples; two failed trials abandon the key, full cache retains groups.
+The baseline ISA is held fixed during schedule trials. After settling,
+the existing separate ISA tuner uses a distinct key for the actual
+group or split wave size. Explicit schedules bypass schedule
+calibration, explicit ISA selection remains respected. Selection is
+timing dependent but the arithmetic is order-equivalent.
+
+`lastTypedAttentionBackwardStats()` adds actual schedule, schedule
+trial samples/phase/completed, staging bytes, waves, query/KV closure
+invocations, KV key-owner kernel counts and split phase wall times.
+The historical update tile counts refer to query tiles on split;
+KV key counts are separate. Phase timing includes pool barriers,
+not a pure microkernel duration. Worker chunks count actual closure
+invocations, not unique threads. Split candidates can lose because of
+scratch traffic, synchronization, cache topology or CPU contention;
+qualification records losses as well as wins.
+
+## Qualification
+
+- Existing Decimal85 and historical precision policy witnesses;
+  new exact same-ISA bitwise gradient comparisons for both native and
+  compensated modes, MQA/GQA/MHA, batch > 1, asymmetric lengths,
+  causal suffix and window, noncausal masks, odd widths, multiple
+  waves, dense/token-major/nonunit feature strides, 1/4/8 threads.
+- Exact cancellations across tiles and shared heads, zero probability
+  suppressing overflowing dP, score replay, nonfinite gradient
+  rejection and successful retry, memory cap and rollback.
+- Explicit scheduling and stable sample-selection rule; no hard speed
+  gate on shared CI runners.
+- `bash tools/bench_ordered_attention.sh lot58`: paired group/split/auto
+  cached backward with 1/2/4/8 threads, FP32/64, 128/512 tokens and
+  bounded 1024-token MQA; explicit available ISA controls at width 128
+  in both gradient policies. Alternate measured schedules after
+  warmup; validate all gradients and geometry/counts on every sample.
+  The Python report independently checks the schedule decision,
+  scratch/wave bounds, and pair completeness. Optional installed
+  PyTorch compares default SDPA policy and forced math SDPA on CPU;
+  different saved-forward caches, actual default kernel not traced,
+  no installation or fabricated result if unavailable. Warm backward
+  only; not an end-to-end training or RSS comparison.
+
+Local exploratory microkernel measurements were noisy on the shared
+EPYC 9V74 host; do not infer a general speedup or a PyTorch victory
+from them. The real-call tuner deliberately keeps the group path if
+split fails its margin. Omnitest raw samples and native ARM CI are the
+remaining platform evidence.
+
+### Local receipt (25 December 2026)
+
+On the shared EPYC 9V74, Nim 2.4.0, GCC, 9 logical CPUs available:
+162 schedule groups × 5 samples = 810 measured backward calls,
+plus warmups, in 185 seconds wall including report generation
+(no PyTorch installed). All sample gradient checks, wave/cap counts
+and schedule decisions passed. Peak staging payload 4,194,304 bytes;
+up to 16 waves (FP64 1024-token MQA). Among the 22 auto-admitted
+geometries in the automatic-backend grid, 11 settled on split, but
+only 8 explicit split medians beat their group counterpart in the
+subsequent measurement; median group/split ratio 0.963 and group/auto
+0.965. Illustrative FP32 8-thread MQA: 128 tokens 9.17→5.13 ms and
+512 tokens 173.37→97.74 ms; FP64 4-thread 1024 tokens 312.14→411.35 ms,
+so auto retained groups. These are exploratory wall timings in a
+contended VM (qualification jobs were concurrently running);
+they establish exercised mechanisms and mixed performance, not a
+general improvement. Campaign 1552 will repeat the same grid on VPS
+with available PyTorch and emit the raw CSV and validated JSON.
