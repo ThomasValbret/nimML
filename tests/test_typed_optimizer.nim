@@ -270,6 +270,25 @@ proc strictRollback[F: SomeFloat](backend:BackendKind; _:typedesc[F]) =
       doAssert o.step().status==typedApplied and o.stepCount(a)==1 and o.stepCount(b)==1
   finally: shutdown(ctx)
 
+proc firstSnapshotDifference(a,b: JsonNode; path = "snapshot"): string =
+  ## Report a single exact failing coefficient, not thousands of JSON fields.
+  if a == b: return ""
+  if a.kind != b.kind: return path & ": kind " & $a.kind & " != " & $b.kind
+  case a.kind
+  of JArray:
+    if a.len != b.len: return path & ": length mismatch"
+    for i in 0..<a.len:
+      let diff = firstSnapshotDifference(a[i],b[i],path & "[" & $i & "]")
+      if diff.len > 0: return diff
+  of JObject:
+    if a.len != b.len: return path & ": field count mismatch"
+    for key,value in a:
+      if not b.hasKey(key): return path & "." & key & ": missing field"
+      let diff = firstSnapshotDifference(value,b[key],path & "." & key)
+      if diff.len > 0: return diff
+  else: return path & ": scalar=" & $a & ", native=" & $b
+  path & ": unequal"
+
 var strictChecks=0
 for cfg in [typedSgdConfig(-0.0,0.0,-0.0),typedSgdConfig(0.013,0.0,0.025),typedSgdConfig(0.013,0.83,0.025),
             typedAdamWConfig(0.013,0.83,0.979,1e-8,0.025)]:
@@ -277,8 +296,12 @@ for cfg in [typedSgdConfig(-0.0,0.0,-0.0),typedSgdConfig(0.013,0.0,0.025),typedS
     let ref32=strictTrajectory(backendScalar,n,cfg,float32)
     let ref64=strictTrajectory(backendScalar,n,cfg,float64)
     for backend in [backendAuto,backendAvx2,backendAvx512,backendNeon]:
-      doAssert strictTrajectory(backend,n,cfg,float32)==ref32
-      doAssert strictTrajectory(backend,n,cfg,float64)==ref64
+      let actual32 = strictTrajectory(backend,n,cfg,float32)
+      doAssert actual32==ref32, "FP32 backend=" & $backend & " n=" & $n &
+        " config=" & $cfg & " " & firstSnapshotDifference(ref32,actual32)
+      let actual64 = strictTrajectory(backend,n,cfg,float64)
+      doAssert actual64==ref64, "FP64 backend=" & $backend & " n=" & $n &
+        " config=" & $cfg & " " & firstSnapshotDifference(ref64,actual64)
       strictChecks+=2
 for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
   strictRollback(backend,float32)

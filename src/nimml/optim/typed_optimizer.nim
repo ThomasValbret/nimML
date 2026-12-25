@@ -6,6 +6,14 @@ import ../ops/typed_reduce
 import ../backend/dispatch
 import ../backend/precision/strict_optimizer
 
+# This reference defines separately rounded operations, just like the C SIMD
+# kernels. Some hosted GCC targets enable FMA contraction by default (including
+# ARM64); without a translation-unit-local flag, the scalar fallback can fuse
+# weight decay/Adam updates and disagree by an ULP with the strict kernels.
+# Do not change flags for the application, legacy optimizer or other modules.
+when defined(gcc) or defined(clang):
+  {.localPassC: "-ffp-contract=off".}
+
 type
   TypedBuffer = object
     case dtype: DType
