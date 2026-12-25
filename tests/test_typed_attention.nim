@@ -3,7 +3,7 @@ import nimml/core/[tensor, autograd, alloc]
 import nimml/ops/typed_attention
 import nimml/runtime/execution_context
 import nimml/backend/dispatch
-import nimml/backend/precision/ordered_attention
+import nimml/backend/precision/[ordered_attention,ordered_contract]
 
 let cases=parseFile("tests/fixtures/typed_attention.json")
 var obs=newJArray()
@@ -455,3 +455,43 @@ backwardCancellation(float64)
 echo "Wide FP32 Decimal coefficients checked: ",counts[0]," max abs: ",maxima[0]
 echo "Wide FP64 Decimal coefficients checked: ",counts[1]," max abs: ",maxima[1]
 if paramCount()>0: writeFile(paramStr(1),$obs & "\n")
+
+proc realCallTuning[F:SomeFloat](_:typedesc[F]) =
+  # Odd causal offset and sliding window; no proxy or second VJP.
+  let q=patterned([1,4,19,64],11,F)
+  let k=patterned([1,2,47,64],12,F)
+  let v=patterned([1,2,47,128],13,F)
+  let dy=patterned([1,4,19,128],14,F)
+  let ctx=newExecutionContext(threads=2,backend=backendAuto)
+  for window in [23,31]:
+    let config=typedAttentionConfig(causal=true,queryStart=13,window=window)
+    let refc=typedAttentionConfig(causal=true,queryStart=13,window=window,kernel=takScalar)
+    let cache=typedAttentionForward(q,k,v,config).cache
+    let expected=typedAttentionBackward(typedAttentionForward(q,k,v,refc).cache,dy)
+    withContext(ctx):
+      var settled:CpuIsa
+      for i in 0..OrderedTuneCalls+1:
+        let g=typedAttentionBackward(cache,dy)
+        let st=lastTypedAttentionBackwardStats()
+        sameOrdered(g.dq,expected.dq,"real-call dQ")
+        sameOrdered(g.dk,expected.dk,"real-call dK")
+        sameOrdered(g.dv,expected.dv,"real-call dV")
+        if ctx.isa==isaAvx512Fma and orderedTuningAllowed():
+          doAssert st.tuning.completed==min(i+1,OrderedTuneCalls)
+          if i<2:doAssert st.tuning.phase==otpWarmup
+          elif i<OrderedTuneCalls:doAssert st.tuning.phase==otpSample
+          else:
+            doAssert st.tuning.phase==otpSettled and st.tuning.avx2Ns>0 and st.tuning.avx512Ns>0
+            if i==OrderedTuneCalls:settled=st.isa
+            else:doAssert st.isa==settled
+        else:doAssert st.tuning.phase==otpBypass
+    let fixed=newExecutionContext(threads=2,backend=backendAvx512)
+    withContext(fixed):
+      discard typedAttentionBackward(cache,dy)
+      doAssert lastTypedAttentionBackwardStats().tuning.phase==otpBypass
+    fixed.shutdown()
+  ctx.shutdown()
+  echo "Real backward tuning: isolated window keys, completed trials, stable selection and explicit bypass PASS"
+
+realCallTuning(float32)
+realCallTuning(float64)

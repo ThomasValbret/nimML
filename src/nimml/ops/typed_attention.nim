@@ -4,9 +4,8 @@
 import std/[math, atomics]
 import ../core/[tensor, autograd]
 import ../parallel/pool
-import ../backend/precision/ordered_attention
+import ../backend/precision/[ordered_attention,ordered_contract]
 import ../backend/dispatch
-import ../runtime/[execution_context,thread_state]
 import ./typed_normalization
 
 # The reference and SIMD paths implement separately rounded operations.
@@ -26,6 +25,7 @@ type
     scoreVectorKeys*,scoreScalarKeys*,scoreReplayKeys*:int
     dpVectorKeys*,dpScalarKeys*,dpReplayKeys*:int
     updateVectorTiles*,updateScalarTiles*,workerChunks*:int
+    tuning*:OrderedTuneStats
     correctionBytes*,deltaBytes*:float64 ## payload, excluding allocator metadata
   TypedAttentionStats* = object
     isa*: CpuIsa
@@ -354,15 +354,21 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   let cvp=if comp:vc.basePtr else:nil
   let deltas=emptyOf[F]([rows])
   let dp=deltas.basePtr
-  # Context auto permits per-operation tuning. A manually forced TLS ISA
-  # or explicit backend remains authoritative; forward stays unchanged.
-  let override=threadIsaOverride()
-  let adaptive=if runtimeThreadState.context!=nil:
-      currentExecutionContext().backend==backendAuto and override.isa==currentExecutionContext().isa
-    else:not override.enabled
+  # Exact geometry includes causal/window/start, strides and scheduling.
+  # Each trial is the actual successful VJP, not an extra proxy invocation.
   let span=if s.window>0:min(s.window,s.keys) else:s.keys
-  var resolved=if s.kernel!=takScalar:orderedAttentionBackwardDispatch(F,s.dk,s.dv,span,comp,adaptive and s.kernel==takAuto)
+  let work=float64(rows)*float64(span)*(float64(s.dk)+float64(s.dv))
+  var resolved=if s.kernel!=takScalar:orderedAttentionDispatch(F is float64)
                else:OrderedAttentionDispatch(isa:isaScalar)
+  var trial:OrderedTuneTicket
+  if resolved.isa==isaAvx512Fma and s.kernel==takAuto and gs==1 and
+      s.dk in [64,128] and s.dv in [64,128] and span>=16 and work>=65536.0:
+    let key:OrderedTuneKey=[1,ord(F is float64),ord(comp),s.batch,s.heads,s.groups,
+      s.queries,s.keys,s.dk,s.dv,s.start,s.window,ord(s.causal),
+      upstream.strides[0],upstream.strides[1],upstream.strides[2],parallelCapacity()]
+    trial=beginOrderedTune(key,resolved.isa,orderedTuningAllowed())
+    if trial.isa==isaAvx2Fma:resolved=orderedAttentionDispatch(F is float64,isaAvx2Fma)
+  defer:cancelOrderedTune(trial)
   if s.kernel==takScoreOnly:resolved.gradients=nil
   if s.kernel==takValuesOnly:resolved.scores=nil
   let dispatch=resolved
@@ -382,8 +388,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
       else: sum+=x
   # Per-element ordering is unchanged: dQ visits increasing key indices,
   # dK/dV increasing query head/position. Groups never share output rows.
-  let work=float64(rows)*float64(if s.window>0:min(s.window,s.keys) else:s.keys)*
-    (float64(s.dk)+float64(s.dv))
+  startOrderedTune(trial)
   parallelForWork(groups,work,proc(first,last:int) {.gcsafe.} =
     var scores,products,probs,derivs:array[TypedAttentionTile,F]
     var nsv,nss,nsr,npv,nps,npr,nuv,nus:int
@@ -499,6 +504,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     scoreVectorKeys:nsv,scoreScalarKeys:ss.load(moRelaxed),scoreReplayKeys:sr.load(moRelaxed),
     dpVectorKeys:npv,dpScalarKeys:ps.load(moRelaxed),dpReplayKeys:pr.load(moRelaxed),
     updateVectorTiles:nuv,updateScalarTiles:us.load(moRelaxed),workerChunks:chunks.load(moRelaxed),
+    tuning:finishOrderedTune(trial, successful=sr.load(moRelaxed)==0 and pr.load(moRelaxed)==0),
     correctionBytes:(if comp:(float64(q.numel)+float64(kc.numel)+float64(vc.numel))*float64(sizeof(F)) else:0.0),
     deltaBytes:float64(rows)*float64(sizeof(F)))
 

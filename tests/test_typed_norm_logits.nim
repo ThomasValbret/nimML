@@ -68,6 +68,7 @@ proc normCases[F:SomeFloat](_:typedesc[F]) =
       checkArray(ajson(r.output),c["oracle"]["output"],c["name"].getStr() & " output",F)
       checkGrad(typedNormBackward(r.cache,strided(dy)),c,F)
       checkGrad(typedNormBackwardAccurate(r.cache,strided(dy)),c,F)
+      checkGrad(typedNormBackwardAccurate(r.cache,strided(dy),residualProjection=true),c,F)
       let y=typedLayerNormForward(view,g,b,eps,false)
       doAssert y.cache==nil and ajson(y.output)==ajson(r.output)
     let xt=x.to(F); let gt=g.to(F); let bt=b.to(F)
@@ -93,6 +94,7 @@ proc normCases[F:SomeFloat](_:typedesc[F]) =
     checkArray(ajson(r.output),c["oracle"]["output"],"BN output",F)
     checkGrad(typedNormBackward(r.cache,strided(dy)),c,F)
     checkGrad(typedNormBackwardAccurate(r.cache,strided(dy)),c,F)
+    checkGrad(typedNormBackwardAccurate(r.cache,strided(dy),residualProjection=true),c,F)
     if i==0: first=r.cache; firstDy=dy
     let stats=state.runningStats
     checkArray(ajson(stats.mean),c["runningMean"],"BN mean",F)
@@ -139,6 +141,8 @@ proc normCases[F:SomeFloat](_:typedesc[F]) =
   let constant=typedLayerNormForward(onesOf[F]([1,2]),onesOf[F]([2]),zerosOf[F]([2]),eps)
   let dsub=typedNormBackward(constant.cache,fullOf[F]([1,2],sub))
   doAssert dsub.dx.basePtr[0]==F(0) and dsub.dx.basePtr[1]==F(0)
+  let rsub=typedNormBackwardAccurate(constant.cache,fullOf[F]([1,2],sub),residualProjection=true)
+  doAssert rsub.dx.basePtr[0]==F(0) and rsub.dx.basePtr[1]==F(0)
 
 
 proc logitCases[F:SomeFloat](_:typedesc[F]) =
@@ -324,6 +328,32 @@ logitCases(float32); logitCases(float64)
 modelCases(float32); modelCases(float64)
 transactions(float32); transactions(float64)
 tiedAndMemory(float32); tiedAndMemory(float64)
+# Frozen forward cache: xhat=0, invStd=1, gamma=1. The mean is
+# 1+ulp/3, which cannot be stored as a single FP64 value. Reference is
+# analytic (exact dyadic input, rational division), no adjusted tolerance.
+proc meanResidualWitness[F:SomeFloat](_:typedesc[F]) =
+  let delta=F(pow(2.0,(when F is float64: -52.0 else: -23.0)))
+  let x=zerosOf[F]([1,3]);let gamma=onesOf[F]([3]);let beta=zerosOf[F]([3])
+  let dy=onesOf[F]([1,3]);dy.basePtr[0]+=delta
+  let fw=typedLayerNormForward(x,gamma,beta,epsilon=F(1))
+  let legacy=typedNormBackward(fw.cache,dy)
+  let precise=typedNormBackwardAccurate(fw.cache,dy,residualProjection=true)
+  let expected=[F(2)*delta/F(3),-delta/F(3),-delta/F(3)]
+  for i in 0..<3:
+    # The low quotient itself is binary64, so one last-bit rounding of
+    # the rational result is permitted. Legacy loses the entire component.
+    when F is float64:
+      let got=cast[uint64](precise.dx.basePtr[i])
+      let want=cast[uint64](expected[i])
+      doAssert max(got,want)-min(got,want)<=1
+    else:doAssert precise.dx.basePtr[i]==expected[i]
+    doAssert precise.dGamma.basePtr[i]==F(0)
+    doAssert precise.dBeta.basePtr[i]==dy.basePtr[i]
+  doAssert legacy.dx.basePtr[1]==F(0)
+  echo "Frozen normalization projection ",(when F is float64:"FP64" else:"FP32"),
+    ": rounded=",legacy.dx.basePtr[1]," precise=",precise.dx.basePtr[1]," exact=",expected[1]
+meanResidualWitness(float32)
+meanResidualWitness(float64)
 if paramCount()>0: writeFile(paramStr(1),$observations & "\n")
 echo "PASS typed norm/logits: FP32 values=",checked32," max_abs=",max32,
   "; FP64 values=",checked64," max_abs=",max64,

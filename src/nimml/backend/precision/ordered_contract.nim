@@ -2,6 +2,8 @@
 ## Contract: validated complete groups; writes finite lanes only; return
 ## successful lane bitset so caller can replay exceptional lanes exactly.
 import ../dispatch
+import std/[monotimes,times,hashes]
+import ../../runtime/[execution_context,thread_state]
 
 type
   OrderedKernel* = proc(dst, broadcast, lanes: pointer;
@@ -90,9 +92,9 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     tileDeclaration(nml_accurate_neon_f32)
     tileDeclaration(nml_accurate_neon_f64)
 
-proc strictTileDispatch*(wide: bool; accurate=false): StrictTileDispatch =
+proc strictTileDispatch*(wide: bool; accurate=false; requested=activeIsa()): StrictTileDispatch =
   when not defined(nimmlForceScalar):
-    let isa = resolveForcedIsa(activeIsa())
+    let isa = resolveForcedIsa(requested)
     when defined(amd64) and (defined(gcc) or defined(clang)):
       if isa == isaAvx512Fma:
         return StrictTileDispatch(isa:isa,lanes:(if wide or accurate: 8 else: 16),
@@ -114,3 +116,122 @@ proc strictTileDispatch*(wide: bool; accurate=false): StrictTileDispatch =
                   else:
                      (if wide:nml_strict_neon_f64 else:nml_strict_neon_f32)))
   StrictTileDispatch(isa:isaScalar)
+
+# Online tuning of real calls. Each initiating thread owns a bounded cache;
+# no allocation, locks, synthetic work, user-data inspection or extra VJP.
+# Exact keys avoid conflating different tails, masks or scheduling policies.
+type
+  OrderedTunePhase* = enum otpBypass, otpWarmup, otpSample, otpSettled, otpFull, otpAbandoned
+  OrderedTuneKey* = array[17,int]
+  OrderedTuneStats* = object
+    phase*:OrderedTunePhase
+    completed*:int ## 2 warm + 6 measured successful calls
+    failures*:int ## two rejected/replayed trials abandon this key
+    avx2Ns*,avx512Ns*:int64 ## median real-call samples once settled
+    avx2SamplesNs*,avx512SamplesNs*:array[3,int64] ## alternating paired timings
+  OrderedTuneTicket* = object
+    isa*:CpuIsa
+    stats*:OrderedTuneStats
+    slot,step:int
+    started:MonoTime
+  OrderedTuneEntry = object
+    used,busy:bool
+    key:OrderedTuneKey
+    step,failures:int
+    chosen:CpuIsa
+    narrow,wide:array[3,int64]
+
+const OrderedTuneCalls* = 8
+const OrderedTuneSlots = 256
+when defined(amd64) and (defined(gcc) or defined(clang)):
+  var orderedTuneCache {.threadvar.}:array[OrderedTuneSlots,OrderedTuneEntry]
+
+proc orderedTuningAllowed*():bool {.inline.} =
+  when defined(amd64) and (defined(gcc) or defined(clang)) and
+      not (defined(nimmlForceScalar) or defined(nimmlForceAvx2) or
+           defined(nimmlForceAvx512) or defined(nimmlForceNeon)):
+    let o=threadIsaOverride()
+    if runtimeThreadState.context!=nil:
+      let ctx=currentExecutionContext()
+      return ctx.backend==backendAuto and o.enabled and o.isa==ctx.isa
+    return not o.enabled
+  else:false
+
+func median3(a:array[3,int64]):int64 {.inline.} =
+  max(min(a[0],a[1]),min(max(a[0],a[1]),a[2]))
+
+proc beginOrderedTune*(key:OrderedTuneKey;baseline:CpuIsa;allowed:bool):OrderedTuneTicket =
+  result.isa=baseline
+  when defined(amd64) and (defined(gcc) or defined(clang)):
+    if not allowed or baseline!=isaAvx512Fma:return
+    let start=int(cast[uint](hash(key)) mod uint(OrderedTuneSlots))
+    # No eviction: when saturated, keep the baseline for unseen shapes.
+    # This prevents adversarial shape churn from causing endless sampling.
+    for offset in 0..<OrderedTuneSlots:
+      let i=(start+offset) mod OrderedTuneSlots
+      let e=addr orderedTuneCache[i]
+      if not e.used:
+        e.used=true;e.key=key;e.chosen=baseline
+      elif e.key!=key:continue
+      if e.busy:return # same-thread nested invocation, no sample
+      result.stats.completed=e.step
+      result.stats.failures=e.failures
+      if e.failures>=2:
+        result.stats.phase=otpAbandoned
+        return
+      if e.step==OrderedTuneCalls:
+        result.isa=e.chosen
+        result.stats.phase=otpSettled
+        result.stats.avx2Ns=median3(e.narrow)
+        result.stats.avx512Ns=median3(e.wide)
+        result.stats.avx2SamplesNs=e.narrow
+        result.stats.avx512SamplesNs=e.wide
+        return
+      # Warm each ISA once; then three alternating AB/BA/AB pairs.
+      const narrowSchedule=[false,true,true,false,false,true,true,false]
+      result.isa=if narrowSchedule[e.step]:isaAvx2Fma else:baseline
+      result.stats.phase=if e.step<2:otpWarmup else:otpSample
+      result.slot=i+1;result.step=e.step
+      e.busy=true
+      return
+    result.stats.phase=otpFull
+
+proc startOrderedTune*(t:var OrderedTuneTicket) {.inline.} =
+  if t.slot!=0:t.started=getMonoTime()
+
+proc cancelOrderedTune*(t:OrderedTuneTicket) {.inline.} =
+  when defined(amd64) and (defined(gcc) or defined(clang)):
+    if t.slot!=0:
+      let e=addr orderedTuneCache[t.slot-1]
+      if e.step==t.step and e.busy:
+        e.busy=false
+        inc e.failures
+
+proc finishOrderedTune*(t:var OrderedTuneTicket;successful=true):OrderedTuneStats =
+  result=t.stats
+  when defined(amd64) and (defined(gcc) or defined(clang)):
+    if t.slot==0:return
+    let e=addr orderedTuneCache[t.slot-1]
+    let ns=(getMonoTime()-t.started).inNanoseconds
+    e.busy=false
+    t.slot=0
+    if not successful or ns<=0:
+      inc e.failures
+      result.failures=e.failures
+      return
+    if e.step>=2:
+      let pair=(e.step-2) div 2
+      if t.isa==isaAvx2Fma:e.narrow[pair]=ns
+      else:e.wide[pair]=ns
+    inc e.step
+    result.completed=e.step
+    if e.step==OrderedTuneCalls:
+      result.avx2Ns=median3(e.narrow)
+      result.avx512Ns=median3(e.wide)
+      result.avx2SamplesNs=e.narrow
+      result.avx512SamplesNs=e.wide
+      var votes=0
+      for i in 0..<3:
+        if float64(e.narrow[i])*1.05<float64(e.wide[i]):inc votes
+      if votes>=2 and float64(result.avx2Ns)*1.05<float64(result.avx512Ns):
+        e.chosen=isaAvx2Fma

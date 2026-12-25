@@ -253,12 +253,21 @@ proc addProduct(s:var NormSum[float64];a,b:float64) {.inline.} =
   s.add(prod)
   s.add(normFma(a,b,-prod))
 
+proc dividedMean(s:NormSum[float64];n:float64):tuple[hi,lo:float64] {.inline.} =
+  # Avoid rounding total+correction before division. FMA recovers the
+  # division residual of the high component, including non-power-of-two n.
+  result.hi=s.total/n
+  result.lo=(normFma(-result.hi,n,s.total)+s.correction)/n
+
 proc typedNormBackwardAccurate*[F:SomeFloat](cache:TypedNormCache[F];
-    upstream:TensorOf[F]):TypedNormGradients[F] =
+    upstream:TensorOf[F];residualProjection:static bool=false):TypedNormGradients[F] =
   ## Same cached forward and output dtype. Full FP64 working arithmetic
   ## for FP32, and explicit product residuals for FP64. Only O(features)
   ## working state, never a promoted activation tensor. Exceptional
   ## intermediate overflow replays the established normalization VJP.
+  ## residualProjection retains the low quotient and projection components.
+  ## It is deliberately opt-in: improved local projection does not guarantee
+  ## improved end-to-end error after inherited forward rounding.
   requireFloat(F)
   raw(upstream)
   if cache==nil or cache.xhat==nil or cache.gamma==nil or cache.invStd==nil or
@@ -285,9 +294,15 @@ proc typedNormBackwardAccurate*[F:SomeFloat](cache:TypedNormCache[F];
         let he=normFma(dy,ga,-h)
         hsum.add(h);hsum.add(he)
         hxsum.addProduct(h,xh);hxsum.addProduct(he,xh)
-    let mh=hsum.value/float64(width)
-    let mhx=hxsum.value/float64(width)
-    if not finite(mh) or not finite(mhx):
+    when residualProjection:
+      let mh=dividedMean(hsum,float64(width))
+      let mhx=dividedMean(hxsum,float64(width))
+      let meansFinite=finite(mh.hi) and finite(mh.lo) and finite(mhx.hi) and finite(mhx.lo)
+    else:
+      let mh=hsum.value/float64(width)
+      let mhx=hxsum.value/float64(width)
+      let meansFinite=finite(mh) and finite(mhx)
+    if not meansFinite:
       result=TypedNormGradients[F]()
       return typedNormBackward(cache,upstream)
     let inv=float64(cache.invStd.basePtr[group])
@@ -298,12 +313,26 @@ proc typedNormBackwardAccurate*[F:SomeFloat](cache:TypedNormCache[F];
       let h=normProduct(dy,ga)
       var dx:float64
       if cache.fixedStats:
-        dx=normFma(normFma(dy,ga,-h),inv,h*inv)
+        when residualProjection:
+          var product:NormSum[float64]
+          product.addProduct(h,inv)
+          product.addProduct(normFma(dy,ga,-h),inv)
+          dx=product.value
+        else:dx=normFma(normFma(dy,ga,-h),inv,h*inv)
       else:
         var center:NormSum[float64]
         center.add(h);center.add(normFma(dy,ga,-h))
-        center.add(-mh);center.addProduct(-float64(ph[i*c+j]),mhx)
-        dx=center.value*inv
+        when residualProjection:
+          center.add(-mh.hi);center.add(-mh.lo)
+          center.addProduct(-float64(ph[i*c+j]),mhx.hi)
+          center.addProduct(-float64(ph[i*c+j]),mhx.lo)
+          var product:NormSum[float64]
+          product.addProduct(center.total,inv)
+          product.addProduct(center.correction,inv)
+          dx=product.value
+        else:
+          center.add(-mh);center.addProduct(-float64(ph[i*c+j]),mhx)
+          dx=center.value*inv
       let d=F(dx)
       if not finite(d):
         result=TypedNormGradients[F]()

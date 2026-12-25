@@ -3,11 +3,13 @@
 ## score/value phase ablations and explicit hardware-backed ISA comparisons.
 ## Timed regions exclude compilation, setup and validation.
 import std/[monotimes,times,math,os]
-import nimml/core/tensor
+import nimml/core/[tensor,dtype,token_ids]
+import nimml/nn/typed_transformer
+import nimml/optim/typed_optimizer
 import nimml/ops/[typed_attention,typed_reduce]
 import nimml/runtime/execution_context
 import nimml/backend/dispatch
-import nimml/backend/precision/ordered_attention
+import nimml/backend/precision/[ordered_attention,ordered_contract]
 
 proc patterned[F:SomeFloat](dims:openArray[int];seed:int;_:typedesc[F]):TensorOf[F] =
   result=emptyOf[F](dims)
@@ -144,6 +146,10 @@ proc pairedBackends():seq[BackendKind] =
   if resolveBackend(backendAvx512)==isaAvx512Fma:result.add(backendAvx512)
   if resolveBackend(backendNeon)==isaNeon:result.add(backendNeon)
 
+proc tuningSamples(st:OrderedTuneStats):string =
+  for ns in st.avx2SamplesNs:result.add("," & $ns)
+  for ns in st.avx512SamplesNs:result.add("," & $ns)
+
 proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
   const dtype=(when F is float64:"f64" else:"f32")
   let backends=pairedBackends()
@@ -165,6 +171,13 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
             if i==0:refg=g
             else:
               assertSame(g.dq,refg.dq);assertSame(g.dk,refg.dk);assertSame(g.dv,refg.dv)
+        # Eight successful real calls per auto key before the settled
+        # measurement. Alternate explicit competitors during warmup too.
+        for warm in 1..<OrderedTuneCalls:
+          for j in 0..<contexts.len:
+            let i=if warm mod 2==0:j else:contexts.high-j
+            withContext(contexts[i]):
+              discard typedAttentionBackward(cache,dy)
         for rep in 0..<5:
           for j in 0..<contexts.len:
             let i=if rep mod 2==0:j else:contexts.high-j
@@ -175,7 +188,8 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
               let ms=elapsed(start);let st=lastTypedAttentionBackwardStats()
               echo "attention,",dtype,",",threads,",",n,",",width,",",width,",",groups,",",
                 backends[i],",compensated,",st.isa,",",rep,",",ms,",",st.scoreVectorKeys,",",
-                st.scoreScalarKeys,",",st.workerChunks,",",st.correctionBytes+st.deltaBytes
+                st.scoreScalarKeys,",",st.workerChunks,",",st.correctionBytes+st.deltaBytes,",",
+                st.tuning.phase,",",st.tuning.completed,",",st.tuning.avx2Ns,",",st.tuning.avx512Ns,tuningSamples(st.tuning)
     for (m,k,n) in [(33,65,129),(128,128,128),(128,256,256)]:
       let a=patterned([m,k],3,F);let b=patterned([k,n],4,F)
       var refs:array[2,TensorOf[F]]
@@ -186,6 +200,13 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
             let g=if p==0:matmulAs(a,b,F,F,F) else:matmulProductAccurate(a,b)
             if i==0:refs[p]=g
             else:assertSame(g,refs[p])
+      for warm in 1..<OrderedTuneCalls:
+        for j in 0..<contexts.len*2:
+          let idx=if warm mod 2==0:j else:contexts.len*2-1-j
+          let i=idx div 2;let p=idx mod 2
+          withContext(contexts[i]):
+            if p==0:discard matmulAs(a,b,F,F,F)
+            else:discard matmulProductAccurate(a,b)
       for rep in 0..<5:
         for j in 0..<contexts.len*2:
           let idx=if rep mod 2==0:j else:contexts.len*2-1-j
@@ -198,11 +219,71 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
             doAssert st.nativeCells+st.scalarCells==m*n
             echo "contraction,",dtype,",",threads,",",m,",",k,",",n,",0,",
               backends[i],",",(if p==0:"rounded" else:"accurate"),",",st.isa,",",rep,",",ms,",",
-              st.nativeCells,",",st.scalarCells,",",st.tileTasks,",0"
+              st.nativeCells,",",st.scalarCells,",",st.tileTasks,",0,",
+              st.tuning.phase,",",st.tuning.completed,",",st.tuning.avx2Ns,",",st.tuning.avx512Ns,tuningSamples(st.tuning)
     for ctx in contexts:ctx.shutdown()
 
-if paramCount()==1 and paramStr(1)=="--lot56":
-  echo "phase,dtype,threads,rows,inner,cols,kv_heads,backend,policy,isa,rep,ms,native_cells,scalar_cells,chunks,scratch_payload_bytes"
+proc benchLanguage[F:SomeFloat](_:typedesc[F]) =
+  # Larger than the Decimal fixtures; performance only, no claim of
+  # high-precision reference on this synthetic model.
+  const d=256;const hidden=384;const vocab=128;const n=32
+  const dtype=(when F is float64:"f64" else:"f32")
+  const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
+  proc build(policy:TypedGradientProducts):TypedLanguageModel[F] =
+    let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
+    var salt=0
+    proc param(key:string;shape:openArray[int];gamma=false):TypedParameter =
+      inc salt
+      let x=patterned(shape,salt,F)
+      if gamma:
+        for i in 0..<x.numel:x.basePtr[i]+=F(1)
+      newTypedParameter(key,x,pp)
+    proc aff(key:string;ni,no:int):TypedAffineSpec =
+      typedAffine(param(key&".w",[ni,no]),param(key&".b",[no]))
+    proc norm(key:string):TypedNormSpec =
+      typedNorm(param(key&".gamma",[d],true),param(key&".beta",[d]))
+    var blocks:seq[TypedTransformerBlockSpec]
+    for i in 0..<2:
+      let p="b" & $i
+      blocks.add(TypedTransformerBlockSpec(norm1:norm(p&".n1"),norm2:norm(p&".n2"),
+        q:aff(p&".q",d,d),k:aff(p&".k",d,d div 2),v:aff(p&".v",d,d div 2),
+        outProj:aff(p&".o",d,d),ffIn:aff(p&".up",d,hidden),ffOut:aff(p&".down",hidden,d)))
+    let emb=param("emb",[vocab,d])
+    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy),
+      n,emb,blocks,norm("final"),typedAffine(emb,param("head.b",[vocab])),F,tieEmbeddings=true)
+  var input,target:seq[int]
+  for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
+  let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
+  var models:seq[TypedLanguageModel[F]]
+  for policy in policies:models.add(build(policy))
+  let expected=models[0].predict(ids)
+  for threads in [1,4]:
+    var contexts:seq[ExecutionContext]
+    for _ in policies:contexts.add(newExecutionContext(threads=threads,memoryLimit=128*1024*1024))
+    for rep in -2..<3:
+      for j in 0..<policies.len:
+        let i=if rep mod 2==0:j else:policies.high-j
+        let m=models[i]
+        let ctx=contexts[i]
+        withContext(ctx):
+          for p in m.parameters:p.zeroGrad()
+          let start=getMonoTime()
+          let batch=m.accumulateLanguageLoss(ids,labels)
+          let ms=elapsed(start)
+          doAssert batch.accepted and batch.tokens==n
+          assertSame(batch.logits,expected)
+          if rep>=0:
+            echo dtype,",",threads,",",d,",",hidden,",",n,",2,4,2,",vocab,",",policies[i],",",rep,",",ms,",",
+              batch.sumLoss,",",ctx.memoryPeakUsed
+          for p in m.parameters:p.zeroGrad()
+    for ctx in contexts:ctx.shutdown()
+
+if paramCount()==1 and paramStr(1)=="--lm57":
+  echo "dtype,threads,d,hidden,tokens,layers,heads,kv_heads,vocab,policy,rep,ms,sum_loss,accounted_peak_bytes"
+  benchLanguage(float32)
+  benchLanguage(float64)
+elif paramCount()==1 and paramStr(1) in ["--lot56","--lot57"]:
+  echo "phase,dtype,threads,rows,inner,cols,kv_heads,backend,policy,isa,rep,ms,native_cells,scalar_cells,chunks,scratch_payload_bytes,tuning_phase,tuning_completed,tuning_avx2_ns,tuning_avx512_ns,avx2_pair0_ns,avx2_pair1_ns,avx2_pair2_ns,avx512_pair0_ns,avx512_pair1_ns,avx512_pair2_ns"
   lot56Bench(float32)
   lot56Bench(float64)
 elif paramCount()==1 and paramStr(1)=="--backward":
