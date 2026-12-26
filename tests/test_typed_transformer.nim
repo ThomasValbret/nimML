@@ -11,6 +11,8 @@ let cases=parseFile("tests/fixtures/typed_transformer.json")
 var obs=newJArray()
 when defined(nimmlOperatorTrace):
   var operatorObs=newJArray()
+when defined(nimmlOperatorTrace63):
+  var forwardObs=newJArray()
 var counts:array[2,int]
 var maxima:array[2,float64]
 var gradCounts:array[2,int]
@@ -56,7 +58,7 @@ proc strided[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
       for z in 0..<d:backing.basePtr[(i*d+z)*(t+1)+j+1]=x.basePtr[(i*t+j)*d+z]
   unsafeTensorOf(backing.unsafeStorage,x.shape,[d*(t+1),1,t+1],1)
 
-proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded):
+proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded;forwardAccurate=false):
     tuple[model:TypedLanguageModel[F],stack:TypedTransformer[F]] =
   var owners=initTable[string,TypedParameter]()
   let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
@@ -75,7 +77,7 @@ proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;pr
   let cfg=typedTransformerConfig(p["d"].getInt(),p["heads"].getInt(),p["hidden"].getInt(),
     kvHeads=p["kvHeads"].getInt(),causal=p["causal"].getBool(),window=p["window"].getInt(),
     epsilon=p["epsilon"].getFloat(),ropeBase=p["ropeBase"].getFloat(),
-    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products)
+    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products,accurateForwardAffine=forwardAccurate)
   result.model=newTypedLanguageModel(cfg,16,owner(c["embedding"]),blocks,nor(c["finalNorm"]),
     aff(c["head"]),F,tieEmbeddings=c["tied"].getBool())
   result.stack=newTypedTransformer(cfg,blocks,F)
@@ -87,7 +89,8 @@ proc traceJson[F:SomeFloat](batch:TypedLanguageBatch[F]):JsonNode =
 
 when defined(nimmlOperatorTrace):
   proc recordOperators[F:SomeFloat](name,policy:string;batch:TypedLanguageBatch[F];blocks:int) =
-    doAssert batch.operatorAdjoints.len==1+7*blocks
+    when defined(nimmlOperatorTrace63):doAssert batch.operatorAdjoints.len==4+28*blocks
+    else:doAssert batch.operatorAdjoints.len==1+7*blocks
     var records=newJArray()
     for stage in batch.operatorAdjoints:
       var inputs,outputs=newJArray()
@@ -177,6 +180,47 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
       if policy in {tgpNormResidual,tgpAccurateResidual}:
         let opt=newTypedOptimizer(typedAdamWConfig(),isolated.parameters)
         doAssert restoreTypedLanguageCheckpoint(isolated.typedLanguageCheckpoint(opt),F).model.config.gradientProducts==policy
+    # Opt-in prototype: all affine forward contractions use the existing
+    # product-residual native path. Everything else, including optimizer
+    # policy, stays identical to accurateResidual.
+    let forwardModel=build(c,F,products=tgpAccurateResidual,forwardAccurate=true).model
+    let fw=forwardModel.accumulateLanguageLoss(ids,labels)
+    doAssert fw.accepted and asJson(fw.logits)==asJson(forwardModel.predict(ids))
+    check(fw.logits,r["output"],name & " accurate forward logits")
+    check(fullOf[F]([1],fw.sumLoss),%*[r["loss"]],name & " accurate forward loss")
+    when defined(nimmlOperatorTrace63):
+      var fwGrads=newJObject()
+    for p in forwardModel.parameters:
+      if p.isTrainable:
+        let g=p.gradientAs(F)
+        check(g,r["grads"][p.stableKey],name & " accurate forward " & p.stableKey)
+        when defined(nimmlOperatorTrace63):fwGrads[p.stableKey]=asJson(g)
+      else:doAssert not p.hasGradient
+    let fwOpt=newTypedOptimizer(typedAdamWConfig(),forwardModel.parameters)
+    let fwState=forwardModel.typedLanguageCheckpoint(fwOpt)
+    let fwResume=restoreTypedLanguageCheckpoint(fwState,F)
+    let fwRestored=fwResume.model
+    doAssert fwRestored.config.accurateForwardAffine and asJson(fwRestored.predict(ids))==asJson(fw.logits)
+    let fwRow=raw[0..<t]
+    let fwDense=fwRestored.predict(tokenIds(fwRow))
+    for page in [1,2,4]:
+      let sess=newTypedGenerationSession(fwRestored,t,pageSize=page)
+      check(sess.appendTypedTokens(fwRow[0..0],allLogits=true),asJson(unsafeSlice(fwDense,1,0,1)),name & " accurate forward prefill")
+      check(sess.appendTypedTokens(fwRow[1..^1],allLogits=true),asJson(unsafeSlice(fwDense,1,1,t)),name & " accurate forward cache")
+    # Resume pending gradients with the opt-in policy and compare optimizer
+    # state, not just the configuration bit.
+    doAssert fwOpt.step(divisor=float64(b*t)).status==typedApplied
+    doAssert fwResume.optimizer.step(divisor=float64(b*t)).status==typedApplied
+    doAssert forwardModel.typedLanguageCheckpoint(fwOpt)==fwRestored.typedLanguageCheckpoint(fwResume.optimizer)
+    var oldForward=parseJson($fwState)
+    oldForward["config"].delete("accurateForwardAffine")
+    doAssert not restoreTypedLanguageCheckpoint(oldForward,F).model.config.accurateForwardAffine
+    var badForward=parseJson($fwState)
+    badForward["config"]["accurateForwardAffine"] = %1
+    reject:discard restoreTypedLanguageCheckpoint(badForward,F)
+    when defined(nimmlOperatorTrace63):
+      forwardObs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
+        "logits":asJson(fw.logits),"loss":float64(fw.sumLoss),"grads":fwGrads})
     obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
       "output":asJson(pred),"loss":float64(loss.sumLoss),"grads":grads,"nativeGradients":nativeGrads,"accurateGradients":accurateGrads,"affineAccurateGradients":ablations["tgpAffineOnly"],
       "normAccurateGradients":ablations["tgpNormOnly"],
@@ -487,3 +531,6 @@ realContractTuning(float64)
 
 when defined(nimmlOperatorTrace):
   if paramCount()>0:writeFile(paramStr(1) & ".operators.json",$operatorObs & "\n")
+
+when defined(nimmlOperatorTrace63):
+  if paramCount()>0:writeFile(paramStr(1) & ".forward.json",$forwardObs & "\n")

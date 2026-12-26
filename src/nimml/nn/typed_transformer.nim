@@ -8,6 +8,9 @@ import ../backend/precision/ordered_attention
 import ../optim/typed_optimizer
 import ../data/rng
 
+when defined(nimmlOperatorTrace63):
+  static:doAssert defined(nimmlOperatorTrace),"extended operator trace requires nimmlOperatorTrace"
+
 type
   TypedFfnActivation* = enum tfaRelu, tfaGelu
   TypedGradientProducts* = enum tgpRounded, tgpAccurate, tgpAffineOnly, tgpNormOnly,
@@ -20,6 +23,7 @@ type
     activation*: TypedFfnActivation
     gradientAccumulation*:TypedGradientAccumulation
     gradientProducts*:TypedGradientProducts ## affine and normalization VJP; no forward change
+    accurateForwardAffine*:bool ## opt-in product-residual contractions in forward; bias add unchanged
   TypedAffineSpec* = object
     weight*, bias*: TypedParameter ## bias optional
   TypedNormSpec* = object
@@ -94,10 +98,12 @@ func finite[F:SomeFloat](x:F):bool {.inline.} =
 
 proc typedTransformerConfig*(d,heads,hidden:int; kvHeads=0; causal=true;
     window=0; epsilon=1e-5; ropeBase=10000.0;
-    activation=tfaGelu;gradientAccumulation=tgaCompensated;gradientProducts=tgpRounded):TypedTransformerConfig =
+    activation=tfaGelu;gradientAccumulation=tgaCompensated;gradientProducts=tgpRounded;
+    accurateForwardAffine=false):TypedTransformerConfig =
   TypedTransformerConfig(d:d,heads:heads,kvHeads:(if kvHeads==0:heads else:kvHeads),
     hidden:hidden,causal:causal,window:window,epsilon:epsilon,ropeBase:ropeBase,
-    activation:activation,gradientAccumulation:gradientAccumulation,gradientProducts:gradientProducts)
+    activation:activation,gradientAccumulation:gradientAccumulation,gradientProducts:gradientProducts,
+    accurateForwardAffine:accurateForwardAffine)
 
 proc checkedConfig[F:SomeFloat](c:TypedTransformerConfig; _:typedesc[F]) =
   when not (F is float32 or F is float64):
@@ -204,16 +210,33 @@ proc residual[F:SomeFloat](a,b:TensorOf[F]):TensorOf[F] =
     result.basePtr[i]=a.basePtr[i]+b.basePtr[i]
   ensureFinite(result)
 
-proc affine[F:SomeFloat](r:seq[TypedRead[F]]; s:Affine;x:TensorOf[F]):TensorOf[F] =
-  result=readParameterMatmul(r[s.w],x,s.transpose)
+proc affine[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]]; s:Affine;x:TensorOf[F];
+    operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):TensorOf[F] =
+  result=readParameterMatmul(r[s.w],x,s.transpose,accurateProducts=m.cfg.accurateForwardAffine)
   if s.b>=0: addParameterBias(r[s.b],result)
   ensureFinite(result)
+  when defined(nimmlOperatorTrace63):
+    if operatorTrace!=nil:
+      let weight=m.owners[s.w].valueAs(F)
+      let w=if s.transpose:unsafeTranspose(weight).to(F) else:weight
+      let bias=if s.b>=0:m.owners[s.b].valueAs(F) else:zerosOf[F]([w.shape[1]])
+      let alternative=if m.cfg.accurateForwardAffine:result.to(F)
+                      else:readParameterMatmul(r[s.w],x,s.transpose,accurateProducts=true)
+      if s.b>=0 and not m.cfg.accurateForwardAffine:addParameterBias(r[s.b],alternative)
+      ensureFinite(alternative)
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.w].stableKey,kind:"affineForward",
+        inputs: @[x.to(F),w,bias],outputs: @[result.to(F),alternative]))
 
 proc normFw[F:SomeFloat](m:TypedTransformer[F]; s:Norm;x:TensorOf[F];
-    capture:bool):TypedNormForward[F] =
+    capture:bool;operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):TypedNormForward[F] =
   # Small feature vectors only; no copies of dense weight matrices.
-  typedLayerNormForward(x,m.owners[s.gamma].valueAs(F),m.owners[s.beta].valueAs(F),
-    F(m.cfg.epsilon),capture)
+  let gamma=m.owners[s.gamma].valueAs(F);let beta=m.owners[s.beta].valueAs(F)
+  result=typedLayerNormForward(x,gamma,beta,F(m.cfg.epsilon),capture)
+  when defined(nimmlOperatorTrace63):
+    if operatorTrace!=nil:
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.gamma].stableKey,kind:"normForward",
+        inputs: @[x.to(F),gamma,beta,fullOf[F]([1],F(m.cfg.epsilon))],
+        outputs: @[result.output.to(F)]))
 
 proc headView[F:SomeFloat](x:TensorOf[F]; b,t,h,d:int):TensorOf[F] =
   # The affine output is token-major; expose [B,H,T,D] without copying.
@@ -233,7 +256,7 @@ proc mergeHeads[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
           for z in 0..<d: result.basePtr[dst+z]=x.basePtr[src+z*x.strides[3]]
 
 proc rotate[F:SomeFloat](x:TensorOf[F]; b,t,heads,width,start:int;
-    base:F; reverse=false) =
+    base:F; reverse=false;coefficients:TensorOf[F]=nil) =
   # Interleaved rotary pairs. Angles and both products have the tensor dtype.
   if base==F(0): return
   var freq=newSeq[F](width div 2)
@@ -243,6 +266,10 @@ proc rotate[F:SomeFloat](x:TensorOf[F]; b,t,heads,width,start:int;
       let angle=F(start+j)*freq[p]
       let c=cos(angle)
       let s=if reverse: -sin(angle) else: sin(angle)
+      when defined(nimmlOperatorTrace63):
+        if coefficients!=nil:
+          let pos=(j*(width div 2)+p)*2
+          coefficients.basePtr[pos]=c;coefficients.basePtr[pos+1]=s
       for i in 0..<b:
         for h in 0..<heads:
           let k=((i*t+j)*heads+h)*width+2*p
@@ -250,6 +277,31 @@ proc rotate[F:SomeFloat](x:TensorOf[F]; b,t,heads,width,start:int;
           x.basePtr[k]=a*c-z*s
           x.basePtr[k+1]=a*s+z*c
   ensureFinite(x)
+
+template ropeTraceKey(m,s:untyped):string =
+  when defined(nimmlOperatorTrace63):m.owners[s.w].stableKey
+  else:""
+
+proc rotateObserved[F:SomeFloat](x:TensorOf[F];b,t,heads,width,start:int;
+    base:F;reverse:bool;key:string;operatorTrace:ptr seq[TypedOperatorAdjoint[F]]) =
+  when defined(nimmlOperatorTrace63):
+    if operatorTrace!=nil:
+      let original=x.to(F)
+      # A zero base is an exact identity, also for odd head widths.
+      let meta=fullOf[F]([1],base)
+      if base==F(0):
+        operatorTrace[].add(TypedOperatorAdjoint[F](key:key,
+          kind:(if reverse:"ropeBackward" else:"ropeForward"),
+          inputs: @[original,meta],outputs: @[x.to(F)]))
+      else:
+        let coeff=emptyOf[F]([t,width div 2,2])
+        rotate(x,b,t,heads,width,start,base,reverse,coeff)
+        operatorTrace[].add(TypedOperatorAdjoint[F](key:key,
+          kind:(if reverse:"ropeBackward" else:"ropeForward"),
+          inputs: @[original,meta,coeff,fullOf[F]([1],F(start))],
+          outputs: @[x.to(F)]))
+      return
+  rotate(x,b,t,heads,width,start,base,reverse)
 
 proc activate[F:SomeFloat](x:TensorOf[F]; mode:TypedFfnActivation):TensorOf[F] =
   result=emptyOf[F](x.shape)
@@ -284,14 +336,14 @@ proc activationVjp[F:SomeFloat](g,x:TensorOf[F]; mode:TypedFfnActivation):Tensor
   ensureFinite(result)
 
 proc blockFw[F:SomeFloat](m:TypedTransformer[F]; s:BlockSpec;r:seq[TypedRead[F]];
-    x:TensorOf[F]; b,t,start:int; capture:bool; cache:TypedKvCache[F]=nil):
+    x:TensorOf[F]; b,t,start:int; capture:bool; cache:TypedKvCache[F]=nil;operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):
     tuple[y:TensorOf[F],tape:BlockTape[F]] =
   let c=m.cfg; let dh=c.d div c.heads
-  let n1=normFw(m,s.n1,x,capture)
-  let q=affine(r,s.q,n1.output); let k=affine(r,s.k,n1.output)
-  let v=affine(r,s.v,n1.output)
-  rotate(q,b,t,c.heads,dh,start,F(c.ropeBase))
-  rotate(k,b,t,c.kvHeads,dh,start,F(c.ropeBase))
+  let n1=normFw(m,s.n1,x,capture,operatorTrace)
+  let q=affine(m,r,s.q,n1.output,operatorTrace); let k=affine(m,r,s.k,n1.output,operatorTrace)
+  let v=affine(m,r,s.v,n1.output,operatorTrace)
+  rotateObserved(q,b,t,c.heads,dh,start,F(c.ropeBase),false,ropeTraceKey(m,s.q),operatorTrace)
+  rotateObserved(k,b,t,c.kvHeads,dh,start,F(c.ropeBase),false,ropeTraceKey(m,s.k),operatorTrace)
   let qh=headView(q,b,t,c.heads,dh)
   let kh=headView(k,b,t,c.kvHeads,dh)
   let vh=headView(v,b,t,c.kvHeads,dh)
@@ -306,11 +358,21 @@ proc blockFw[F:SomeFloat](m:TypedTransformer[F]; s:BlockSpec;r:seq[TypedRead[F]]
     let fw=typedAttentionForward(qh,kh,vh,attCfg,capture)
     a=fw.output;att=fw.cache
   let merged=mergeHeads(a)
-  let z=residual(x,affine(r,s.o,merged))
-  let n2=normFw(m,s.n2,z,capture)
-  let pre=affine(r,s.up,n2.output)
+  let projected=affine(m,r,s.o,merged,operatorTrace)
+  let z=residual(x,projected)
+  let n2=normFw(m,s.n2,z,capture,operatorTrace)
+  let pre=affine(m,r,s.up,n2.output,operatorTrace)
   let act=activate(pre,c.activation)
-  result.y=residual(z,affine(r,s.down,act))
+  let down=affine(m,r,s.down,act,operatorTrace)
+  result.y=residual(z,down)
+  when defined(nimmlOperatorTrace63):
+    if operatorTrace!=nil:
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.o.w].stableKey,kind:"residualForward",
+        inputs: @[x.to(F),projected.to(F)],outputs: @[z.to(F)]))
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.up.w].stableKey,kind:"activationForward",
+        inputs: @[pre.to(F)],outputs: @[act.to(F)]))
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.down.w].stableKey,kind:"residualForward",
+        inputs: @[z.to(F),down.to(F)],outputs: @[result.y.to(F)]))
   if capture:
     result.tape=BlockTape[F](n1:n1.cache,n2:n2.cache,attention:att,
       a:n1.output,merged:merged,h:n2.output,pre:pre,act:act)
@@ -404,7 +466,8 @@ proc residualGradient3[F:SomeFloat](a,b,c:TensorOf[F];accumulation:TypedGradient
 
 proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
     x,g:TensorOf[F];grads:var seq[TensorOf[F]];
-    biasTrace:ptr seq[TypedBiasAdjoint[F]]=nil):TensorOf[F] =
+    biasTrace:ptr seq[TypedBiasAdjoint[F]]=nil;
+    operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):TensorOf[F] =
   let accurate=m.cfg.gradientProducts in {tgpAccurate,tgpAffineOnly,tgpAccurateResidual}
   if m.owners[s.w].isTrainable:
     let a=if s.transpose:unsafeTranspose(g) else:unsafeTranspose(x)
@@ -418,6 +481,17 @@ proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
     stage(grads,s.b,db)
   result=readParameterMatmul(r[s.w],g,not s.transpose,accurateProducts=accurate)
   ensureFinite(result)
+  when defined(nimmlOperatorTrace63):
+    if operatorTrace!=nil:
+      let weight=m.owners[s.w].valueAs(F)
+      let w=if s.transpose:weight else:unsafeTranspose(weight).to(F)
+      let other=readParameterMatmul(r[s.w],g,not s.transpose,accurateProducts=not accurate)
+      ensureFinite(other)
+      # Same actual frozen input, alternate native product kernel; order
+      # of outputs is always actual, rounded, accurate.
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.w].stableKey,kind:"affineDx",
+        inputs: @[g.to(F),w],outputs: @[result.to(F),
+          (if accurate:other else:result.to(F)),(if accurate:result.to(F) else:other)]))
 
 proc normVjp[F:SomeFloat](m:TypedTransformer[F];s:Norm;cache:TypedNormCache[F];
     g:TensorOf[F];grads:var seq[TensorOf[F]];
@@ -439,9 +513,9 @@ proc blockVjp[F:SomeFloat](m:TypedTransformer[F];s:BlockSpec;r:seq[TypedRead[F]]
     biasTrace:ptr seq[TypedBiasAdjoint[F]]=nil;
     operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):TensorOf[F] =
   let c=m.cfg;let dh=c.d div c.heads
-  let ga=affineVjp(m,r,s.down,tape.act,g,grads,biasTrace)
+  let ga=affineVjp(m,r,s.down,tape.act,g,grads,biasTrace,operatorTrace)
   let gp=activationVjp(ga,tape.pre,c.activation)
-  let gn2=affineVjp(m,r,s.up,tape.h,gp,grads,biasTrace)
+  let gn2=affineVjp(m,r,s.up,tape.h,gp,grads,biasTrace,operatorTrace)
   let n2=normVjp(m,s.n2,tape.n2,gn2,grads,operatorTrace)
   let gz=residual(g,n2)
   when defined(nimmlOperatorTrace):
@@ -450,7 +524,7 @@ proc blockVjp[F:SomeFloat](m:TypedTransformer[F];s:BlockSpec;r:seq[TypedRead[F]]
         inputs: @[tape.pre.to(F),ga.to(F)],outputs: @[gp.to(F)]))
       operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.n2.gamma].stableKey,kind:"residual2",
         inputs: @[g.to(F),n2.to(F)],outputs: @[gz.to(F)]))
-  let gm=affineVjp(m,r,s.o,tape.merged,gz,grads,biasTrace)
+  let gm=affineVjp(m,r,s.o,tape.merged,gz,grads,biasTrace,operatorTrace)
   let attentionUpstream=headView(gm,b,t,c.heads,dh)
   let da=typedAttentionBackward(tape.attention,attentionUpstream)
   when defined(nimmlOperatorTrace):
@@ -459,11 +533,11 @@ proc blockVjp[F:SomeFloat](m:TypedTransformer[F];s:BlockSpec;r:seq[TypedRead[F]]
         inputs:attentionTraceInputs(tape.attention) & @[attentionUpstream.to(F)],
         outputs: @[da.dq.to(F),da.dk.to(F),da.dv.to(F)]))
   let dq=mergeHeads(da.dq);let dk=mergeHeads(da.dk);let dv=mergeHeads(da.dv)
-  rotate(dq,b,t,c.heads,dh,0,F(c.ropeBase),true)
-  rotate(dk,b,t,c.kvHeads,dh,0,F(c.ropeBase),true)
-  let aq=affineVjp(m,r,s.q,tape.a,dq,grads,biasTrace)
-  let ak=affineVjp(m,r,s.k,tape.a,dk,grads,biasTrace)
-  let av=affineVjp(m,r,s.v,tape.a,dv,grads,biasTrace)
+  rotateObserved(dq,b,t,c.heads,dh,0,F(c.ropeBase),true,ropeTraceKey(m,s.q),operatorTrace)
+  rotateObserved(dk,b,t,c.kvHeads,dh,0,F(c.ropeBase),true,ropeTraceKey(m,s.k),operatorTrace)
+  let aq=affineVjp(m,r,s.q,tape.a,dq,grads,biasTrace,operatorTrace)
+  let ak=affineVjp(m,r,s.k,tape.a,dk,grads,biasTrace,operatorTrace)
+  let av=affineVjp(m,r,s.v,tape.a,dv,grads,biasTrace,operatorTrace)
   let joined=residualGradient3(aq,ak,av,c.gradientAccumulation)
   let n1=normVjp(m,s.n1,tape.n1,joined,grads,operatorTrace)
   result=residual(gz,n1)
@@ -518,20 +592,21 @@ proc checkIds[F](m:TypedLanguageModel[F];ids:TokenIds) =
   for id in ids.data: discard checkedTokenId(id,m.vocab)
 
 proc lmFw[F:SomeFloat](m:TypedLanguageModel[F];r:seq[TypedRead[F]];
-    ids:TokenIds;start:int;capture:bool; caches:seq[TypedKvCache[F]];lastOnly:bool):
+    ids:TokenIds;start:int;capture:bool; caches:seq[TypedKvCache[F]];lastOnly:bool;
+    operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):
     tuple[logits,finalX:TensorOf[F],norm:TypedNormCache[F],tapes:seq[BlockTape[F]]] =
   let b=ids.shape[0];let t=ids.shape[1]
   var h=readParameterRows(r[m.embedding],ids.data)
   for i,s in m.body.blocks:
-    let fw=blockFw(m.body,s,r,h,b,t,start,capture,(if caches.len==0:nil else:caches[i]))
+    let fw=blockFw(m.body,s,r,h,b,t,start,capture,(if caches.len==0:nil else:caches[i]),operatorTrace)
     h=fw.y
     if capture: result.tapes.add(fw.tape)
   if lastOnly:
     if b!=1 or capture: invalid("last-only typed LM path requires one inference sequence")
     h=unsafeSlice(h,0,t-1,t)
-  let n=normFw(m.body,m.finalNorm,h,capture)
+  let n=normFw(m.body,m.finalNorm,h,capture,operatorTrace)
   result.finalX=n.output;result.norm=n.cache
-  result.logits=affine(r,m.head,n.output)
+  result.logits=affine(m.body,r,m.head,n.output,operatorTrace)
 
 proc predict*[F:SomeFloat](m:TypedLanguageModel[F];ids:TokenIds):TensorOf[F] =
   checkIds(m,ids)
@@ -558,7 +633,11 @@ proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:Tok
   var batch=TypedLanguageBatch[F](tokens:labs.len)
   try:
     withTypedReads(m.body.owners,F,proc(r:seq[TypedRead[F]]) =
-      var fw=lmFw(m,r,ids,0,true,@[],false)
+      when captureOperatorAdjoints:
+        let operatorTrace=addr batch.operatorAdjoints
+      else:
+        let operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil
+      var fw=lmFw(m,r,ids,0,true,@[],false,operatorTrace)
       batch.logits=fw.logits.reshape([b,t,m.vocab])
       let loss=crossEntropyLogitsRaw(fw.logits,labs)
       batch.sumLoss=loss.sumLoss
@@ -567,11 +646,7 @@ proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:Tok
       ensureFinite(g)
       var grads=newSeq[TensorOf[F]](m.body.owners.len)
       let trace=if captureBiasAdjoints:addr batch.biasAdjoints else:nil
-      let gn=affineVjp(m.body,r,m.head,fw.finalX,g,grads,trace)
-      when captureOperatorAdjoints:
-        let operatorTrace=addr batch.operatorAdjoints
-      else:
-        let operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil
+      let gn=affineVjp(m.body,r,m.head,fw.finalX,g,grads,trace,operatorTrace)
       var dx=normVjp(m.body,m.finalNorm,fw.norm,gn,grads,operatorTrace)
       for i in countdown(m.body.blocks.high,0):
         dx=blockVjp(m.body,m.body.blocks[i],r,fw.tapes[i],dx,b,t,grads,trace,operatorTrace)
@@ -739,7 +814,7 @@ proc typedLanguageCheckpoint*[F:SomeFloat](m:TypedLanguageModel[F];o:TypedOptimi
   result= %*{"schema":"nimml-typed-language/v1","dtype":ord(dtypeOf(F)),
     "config":{"d":c.d,"heads":c.heads,"kvHeads":c.kvHeads,"hidden":c.hidden,
       "causal":c.causal,"window":c.window,"epsilon":c.epsilon,"ropeBase":c.ropeBase,
-      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts)},"maxTokens":m.maxTokens,
+      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts),"accurateForwardAffine":c.accurateForwardAffine},"maxTokens":m.maxTokens,
     "embedding":key(m.embedding),"blocks":blocks,"finalNorm":nor(m.finalNorm),
     "head":aff(m.head),"tied":m.head.transpose,"optimizer":typedSnapshot(o)}
 
@@ -770,10 +845,11 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let gp=if c.hasKey("gradientProducts"):field(c,"gradientProducts",{JInt}).getInt(-1) else:ord(tgpRounded)
   if gp<ord(low(TypedGradientProducts)) or gp>ord(high(TypedGradientProducts)):
     invalid("typed LM checkpoint gradient products")
+  let af=if c.hasKey("accurateForwardAffine"):field(c,"accurateForwardAffine",{JBool}).getBool() else:false
   let cfg=TypedTransformerConfig(d:c["d"].getInt(),heads:c["heads"].getInt(),
     kvHeads:c["kvHeads"].getInt(),hidden:c["hidden"].getInt(),causal:c["causal"].getBool(),
     window:c["window"].getInt(),epsilon:c["epsilon"].getFloat(),ropeBase:c["ropeBase"].getFloat(),
-    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp))
+    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp),accurateForwardAffine:af)
   checkedConfig(cfg,F)
   let o=restoreTypedOptimizer(field(j,"optimizer",{JObject}))
   var byKey=initTable[string,TypedParameter]()

@@ -726,14 +726,21 @@ def summarize_lot61(path, quick=False):
     return {"schema":1,"scope":"Same host paired fixed ISA and layout: scalar/native delta, dense/sparse staging. Probability writes are logical element stores including dense row initialization, not hardware traffic. Producer/consumer timings include barriers. Auto cyclic/ranked share new kernels; diagnostic recheck period 9 (production 64), two rechecks minimum. Torch compares separately timed settled square causal auto subset. No speed gate.",
             "geometries":result,"torch":torch}
 
-def summarize_lot62(path, dtype, quick=False):
+def summarize_lot62(path, dtype, quick=False, lot63=False):
     keys=("dtype","threads","context","keys","head_width","kv_heads","window","causal")
     grid=[(31,31,64,4,1,0,1),(65,65,128,1,4,0,1),(128,128,64,1,4,0,1),
           (128,128,64,4,8,0,1),(257,257,128,1,4,0,1),(512,512,64,1,8,0,1),
           (1024,1024,64,1,4,0,1),(129,513,64,1,4,17,1),(65,513,64,2,8,1,1),
           (513,2049,64,1,8,17,1),(257,1025,128,2,4,65,1),
           (65,129,64,2,4,0,0),(257,513,64,2,8,0,0),(17,19,64,2,4,1,1)]
-    if quick:grid=[v for v in grid if v[0] in (31,129,17) or (v[0]==65 and v[1] in (129,513))]
+    if lot63:
+        grid=[(31,31,64,4,1,0,1),(512,512,64,1,8,0,1),(1024,1024,64,1,4,0,1),
+              (65,129,64,2,4,0,0),(257,513,64,2,8,0,0),
+              (129,513,64,1,4,17,1),(65,513,64,2,8,1,1),(513,2049,64,1,8,17,1),
+              (257,1025,128,2,4,65,1),(127,513,64,1,4,4,1),(128,513,64,1,4,4,1),
+              (65,129,64,1,4,31,1),(65,129,64,1,4,32,1)]
+        if quick:grid=[v for v in grid if v[0] in (31,127,128) or v[:2]==(65,129)]
+    elif quick:grid=[v for v in grid if v[0] in (31,129,17) or (v[0]==65 and v[1] in (129,513))]
     data=defaultdict(lambda:defaultdict(dict))
     for r in csv.DictReader(Path(path).open(newline="")):
         geom=tuple(r[k] for k in keys);arm=(r["backend"],r["arm"],r["phase"]);rep=int(r["rep"])
@@ -757,7 +764,11 @@ def summarize_lot62(path, dtype, quick=False):
         n,m,w,h,t,win,c=map(int,(g["context"],g["keys"],g["head_width"],g["kv_heads"],g["threads"],g["window"],g["causal"]))
         work=4*n*(win or m)*2*w
         narrow=win>0 and min(n,win+1)<=n//2
-        long=t>1 and 4*n>=t*4 and h<=t//2 and (work>=1000000 or narrow and work>=262144)
+        long=t>1 and 4*n>=t*4 and h<=t//2 and (work>=1000000 and
+            (not lot63 or not win or win>=32 and win>=m//4) or narrow and work>=262144)
+        fixed_reps=12 if lot63 else 9
+        stream_reps=(54 if lot63 else 34) if long else fixed_reps
+        auto_names=(["legacy","auto","aa"]+([] if c else ["legacy-rect"])) if lot63 else ["old","auto"]
         spans=[(max(0,m-n+i+1-win) if c and win else 0,m-n+i+1 if c else m) for i in range(n)]
         visible=4*sum(hi-lo for lo,hi in spans)
         packed=4*sum(min(m,((hi+1)//2)*2)-(lo//2)*2 for lo,hi in spans)
@@ -766,28 +777,29 @@ def summarize_lot62(path, dtype, quick=False):
         assert backends and backends<={"backendAvx2","backendAvx512","backendNeon"}
         if native_set is None:native_set=backends
         assert backends==native_set
-        names=["groups"]
+        names=["groups"]+(["groups-repeat"] if lot63 else [])
         if t>1:
             names+=["rows-rect","pairs-rect"]
             if win or not c:names+=["rows-new","pairs-new"]
             if not c:names+=["rows-dense","pairs-dense"]
         expected={(b,a,p) for b in backends for a in names for p in ("warm","fixed")}
-        expected|={("backendAuto",a,p) for a in ("old","auto") for p in ("cold","stream")}
+        expected|={("backendAuto",a,p) for a in auto_names for p in ("cold","stream")}
         assert set(arms)==expected
         for (b,a,p),reps in arms.items():
-            assert set(reps)==set(range({"warm":2,"fixed":9,"cold":36 if long else 12,"stream":34 if long else 9}[p]))
+            assert set(reps)==set(range({"warm":2,"fixed":fixed_reps,"cold":36 if long else 12,"stream":stream_reps}[p]))
             for r in reps.values():
                 stage,waves,pwrites,tiles,empty,dn,compact,full,pairs,singles,skip,fail=map(int,
                     (r[k] for k in ("staging_bytes","waves","pwrites","tiles","empty_tiles","delta_native","compact","full_span","kv_pairs","kv_singles","skipped_keys","failures")))
                 assert fail==0 and dn==4*n and 0<=stage<=4*1024*1024
                 split=r["schedule"]=="tbsSplit"; pair=r["layout"]=="tblPairs"; dense=a.endswith("-dense")
                 if b!="backendAuto":
-                    assert split==(a!="groups") and pair==a.startswith("pairs-")
+                    assert split==(a not in ("groups","groups-repeat")) and pair==a.startswith("pairs-")
                 if not split:
                     assert stage==waves==pwrites==tiles==empty==compact==full==pairs==singles==skip==0
                     continue
-                want_compact=bool(win and (a.endswith("-new") or a=="auto" and narrow))
-                assert compact==want_compact and full==int(not c and (a.endswith("-new") or a=="auto"))
+                want_compact=bool(win and (a.endswith("-new") or (a in auto_names and a!="old") and narrow))
+                want_full=not c and (a.endswith("-new") or a==("legacy" if lot63 else "auto"))
+                assert compact==want_compact and full==int(want_full)
                 assert pwrites==(4*n*m+(0 if pair else visible) if dense else packed if pair else visible)
                 assert tiles==(4*n*((m+63)//64) if dense else live) and empty==tiles-live
                 tile=min(64,m); lo=max(0,m-n+1-win) if compact else 0
@@ -800,9 +812,17 @@ def summarize_lot62(path, dtype, quick=False):
                 covered=h*(m-((lo//2)*2 if pair else lo))
                 assert 2*pairs+singles==covered and skip==h*m-covered
                 assert int(r["query_ns"])>0 and int(r["kv_ns"])>0
-        fixed={}; comparisons=[]
+        fixed={}; comparisons=[];aa_fixed={}
+        def noise(x,y):
+            assert len(x)==len(y)>0
+            r=[abs(math.log(float(a["ms"])/float(b["ms"]))) for a,b in zip(x,y)]
+            r.sort()
+            return dict(samples=len(r),paired_ratio=ratio(x,y),median_abs_log=statistics.median(r),
+                        p90_abs_log=r[math.ceil(0.9*len(r))-1],max_abs_log=r[-1])
         for b in sorted(backends):
-            rows={a:[arms[b,a,"fixed"][i] for i in range(9)] for a in names}
+            rows={a:[arms[b,a,"fixed"][i] for i in range(fixed_reps)] for a in names}
+            if lot63:
+                aa_fixed[b]=noise(rows["groups"],rows["groups-repeat"])
             fixed.update({b+"/"+a:stats(v) for a,v in rows.items()})
             for layout in ("rows","pairs"):
                 old,new=layout+"-rect",layout+"-new"
@@ -813,30 +833,73 @@ def summarize_lot62(path, dtype, quick=False):
                         old_bytes=int(x[0]["staging_bytes"]),new_bytes=int(y[0]["staging_bytes"]),
                         skipped_keys=int(y[0]["skipped_keys"])))
         modes={}; streams={}
-        for a in ("old","auto"):
-            cold=list(arms["backendAuto",a,"cold"].values())
-            stream=[arms["backendAuto",a,"stream"][i] for i in range(34 if long else 9)]
+        for a in auto_names:
+            cold=[arms["backendAuto",a,"cold"][i] for i in range(36 if long else 12)]
+            stream=[arms["backendAuto",a,"stream"][i] for i in range(stream_reps)]
             trace=cold+stream; count=int(trace[0]["arms"])
             assert count in (0,3,6)
             assert all(int(r["arms"])==count for r in trace)
             if count:
                 initial=[r for r in trace if r["joint_phase"] in ("jtpWarmup","jtpSample")]
                 assert len(initial)==6*count and all(sum(int(r["executed"])==i for r in initial)==6 for i in range(count))
-                assert max(int(r["rechecks"]) for r in trace)>=2
+                assert max(int(r["rechecks"]) for r in trace)>=(3 if lot63 else 2)
+            if lot63:
+                assert bool(count)==long,(geom,a,count,long)
+                if count:
+                    assert [int(r["completed"]) for r in initial]==list(range(1,6*count+1))
+                    if a in ("auto","aa"):
+                        # The observed execution sequence must reflect the
+                        # paired forward/reverse ordering, not just counts.
+                        for j,r in enumerate(initial):
+                            rnd,i=divmod(j,count); rr=rnd-1
+                            want=i if rnd==0 else ((i if rr%2==0 else count-1-i)+rr//2)%count
+                            assert int(r["executed"])==want,(geom,a,j)
             stable=[r for r in stream if r["joint_phase"] in ("jtpSettled","jtpBypass")]
             assert stable
             modes[a]=dict(cold=stats(cold),stream=stats(stream),settled=stats(stable),arms=count,
                           rechecks=max(int(r["rechecks"]) for r in trace))
+            if lot63:
+                phases=("jtpWarmup","jtpSample","jtpProbeWarmup","jtpProbeSample","jtpSettled","jtpBypass")
+                modes[a]["phases"]={phase:stats(rows) for phase in phases if
+                    (rows:=[r for r in trace if r["joint_phase"]==phase])}
+                modes[a]["settled_chosen_arms"]={str(i):sum(int(r["chosen"])==i for r in stable) for i in range(count)}
             streams[a]=stream
             if a=="auto":
                 last=stable[-1]
                 torch_groups.append(g|dict(backend="backendAuto",requested="tbsAuto",median_ms=med(stable),
                                           schedule=last["schedule"],isa=last["isa"]))
-        modes["auto_over_old_speedup"]=ratio(streams["old"],streams["auto"])
-        result.append(g|dict(visible=visible,packed=packed,fixed=fixed,comparisons=comparisons,auto=modes))
+        if lot63:
+            def stable_pair(a,b):
+                return [(x,y) for x,y in zip(streams[a],streams[b])
+                        if x["joint_phase"] in ("jtpSettled","jtpBypass") and y["joint_phase"] in ("jtpSettled","jtpBypass")]
+            same=lambda x,y:all(x[k]==y[k] for k in ("isa","layout","schedule","compact","full_span"))
+            ab=stable_pair("legacy","auto");aa=stable_pair("auto","aa")
+            same_aa=[(a,b) for a,b in aa if same(a,b)]
+            modes["paired"]={"legacy_over_auto":ratio(streams["legacy"],streams["auto"]),
+                "legacy_over_auto_cold":ratio([arms["backendAuto","legacy","cold"][i] for i in range(36 if long else 12)],
+                                              [arms["backendAuto","auto","cold"][i] for i in range(36 if long else 12)]),
+                "legacy_over_auto_settled":ratio(*map(list,zip(*ab))) if ab else None,
+                "settled_matched_count":len(ab),
+                "aa_auto_stream":noise(streams["auto"],streams["aa"]),
+                "aa_auto_settled_same_path":noise(*map(list,zip(*same_aa))) if same_aa else None,
+                "aa_auto_settled_paths_matched":len(same_aa),"aa_auto_settled_total":len(aa)}
+            # Empirical break-even conditional on the paired settled samples;
+            # never claim a saving if the estimated steady difference is <=0.
+            cold_extra=sum(float(arms["backendAuto","auto","cold"][i]["ms"])-float(arms["backendAuto","legacy","cold"][i]["ms"])
+                           for i in range(36 if long else 12))
+            savings=statistics.median(float(a["ms"])-float(b["ms"]) for a,b in ab) if ab else None
+            modes["paired"].update(cold_extra_ms=cold_extra,settled_savings_ms=savings,
+                break_even_settled_calls=math.ceil(max(cold_extra,0)/savings) if savings is not None and savings>0 else None)
+            if not c:
+                modes["paired"]["legacy_full_span_over_legacy_rect"]=ratio(streams["legacy"],streams["legacy-rect"])
+                modes["paired"]["legacy_rect_over_auto"]=ratio(streams["legacy-rect"],streams["auto"])
+            result.append(g|dict(visible=visible,packed=packed,fixed=fixed,comparisons=comparisons,auto=modes,aa_fixed=aa_fixed))
+        else:
+            modes["auto_over_old_speedup"]=ratio(streams["old"],streams["auto"])
+            result.append(g|dict(visible=visible,packed=packed,fixed=fixed,comparisons=comparisons,auto=modes))
     torch={"status":"not requested (quick validation)"} if quick else optional_torch58(torch_groups,repetitions=9,max_context=2049)
-    print("Lot 62:",dtype,len(result),"geometries;",sum(len(v) for a in data.values() for v in a.values()),"validated samples")
-    return {"schema":1,"scope":"Paired cached VJP on fixed native ISA; compact/rectangular or full-span/rectangular controls. Timings include barriers. Staging bytes are actual payload, not total working set. Auto traces include calibration and rechecks; settled Torch comparison timed separately. No speed gate.",
+    print("Lot 63:" if lot63 else "Lot 62:",dtype,len(result),"geometries;",sum(len(v) for a in data.values() for v in a.values()),"validated samples")
+    return {"schema":2 if lot63 else 1,"scope":("Lot 63 adds exact lot-62 ranked calibration controls, independent auto replica and same fixed groups A/A; production recheck interval is 64, diagnostic is 9; A/A log dispersion is descriptive noise, not a significance threshold. Break-even is conditional on observed paired timings. " if lot63 else "")+"Paired cached VJP on fixed native ISA; compact/rectangular or full-span/rectangular controls. Timings include barriers. Staging bytes are actual payload, not total working set. Auto traces include calibration and rechecks; settled Torch comparison timed separately. No speed gate.",
             "geometries":result,"torch":torch}
 
 def summarize_stage_trace(path):
@@ -883,7 +946,7 @@ def summarize_stage_trace(path):
     return {"schema":1,"scope":"Decimal85 unrounded affine output adjoints; CE decomposition uses exact binary64 observed logits and independent Decimal softmax. Other stage errors combine inherited and local contributions, not a local operator attribution.",
             "stages":stages,"cross_entropy":ce}
 
-def summarize_operator_trace(path):
+def summarize_operator_trace(path, extended=False):
     """Decimal85 on frozen binary64 inputs; no claim of global derivatives."""
     from decimal import Decimal as D, localcontext
     fixture=Path("tests/fixtures/typed_transformer.json")
@@ -900,12 +963,53 @@ def summarize_operator_trace(path):
         errors=[abs(a-b) for a,b in zip(observed,reference)]
         return dict(count=len(errors),mae=str(sum(errors)/len(errors)),max_abs=str(max(errors)),
                     correctly_rounded=sum(float(a)==float(b) for a,b in zip(observed,reference)))
-    def attention(ins,conf,recompute):
+    def affine_dot(ins):
+        (xs,x),(ws,w)=ins[:2]
+        n,d=xs; wd,o=ws; assert d==wd
+        return [sum((x[i*d+k]*w[k*o+j] for k in range(d)),D(0)) for i in range(n) for j in range(o)], [n,o]
+    def sincos(x):
+        # Trace fixtures have short positions. Taylor in Decimal85 without
+        # float conversion; refuse a large angle rather than lose accuracy.
+        assert abs(x)<=32
+        sin,cos=x,D(1); ts,tc=x,D(1); xx=-x*x
+        for k in range(1,500):
+            ts*=xx/D((2*k)*(2*k+1));tc*=xx/D((2*k-1)*(2*k))
+            sin+=ts;cos+=tc
+            if max(abs(ts),abs(tc))<D("1e-82"):return sin,cos
+        raise AssertionError("Decimal trig failed to converge")
+    def rope(ins,conf,case,kind):
+        shape,values=ins[0]; base_shape,base=ins[1]
+        assert base_shape==[1] and base[0]==D.from_float(float(conf["ropeBase"]))
+        if not base[0]:
+            assert len(ins)==2
+            return values,values
+        assert len(ins)==4
+        (coeff_shape,coeff),(start_shape,start)=ins[2:]
+        b,t=case["b"],case["t"]; ct,pairs,two=coeff_shape
+        n,width=shape; assert ct==t and two==2 and n==b*t and width%(2*pairs)==0 and start_shape==[1]
+        dh=2*pairs; heads=width//dh
+        frozen=[]; fresh=[]; ref_coeff=[]
+        for j in range(t):
+            for p in range(pairs):
+                angle=(start[0]+j)*(-D(2*p)/dh*base[0].ln()).exp()
+                si,co=sincos(angle)
+                ref_coeff.extend([co,-si if kind=="ropeBackward" else si])
+        for i in range(n):
+            for h in range(heads):
+                for p in range(pairs):
+                    at=i*width+h*dh+2*p; a,z=values[at:at+2]; idx=2*((i%t)*pairs+p)
+                    co,si=coeff[idx:idx+2]; c0,s0=ref_coeff[idx:idx+2]
+                    frozen.extend([a*co-z*si,a*si+z*co])
+                    fresh.extend([a*c0-z*s0,a*s0+z*c0])
+        return frozen,fresh
+    def attention(ins,conf,recompute,output_only=False,mass_only=False):
+        assert not (output_only and mass_only) and not (recompute and (output_only or mass_only))
         (qs,q),(ks,k),(vs,v),(ys,y),(ss,stats),(sc,scale),(gs,gy)=ins
         b,h,n,d=qs; bk,g,m,dk=ks; bv,gv,mv,dv=vs
         assert b==bk==bv and g==gv and m==mv and d==dk and h%g==0
         assert ys==gs==[b,h,n,dv] and ss==[b,h,n,2] and sc==[1]
         dq=[D(0)]*len(q);dk=[D(0)]*len(k);dv_grad=[D(0)]*len(v)
+        fresh_y=[]; fresh_stats=[]
         def dot(a,b):return sum((x*z for x,z in zip(a,b)),D(0))
         for batch in range(b):
             for head in range(h):
@@ -916,20 +1020,30 @@ def summarize_operator_trace(path):
                     lo=max(0,hi-conf["window"]) if conf["causal"] and conf["window"] else 0
                     js=list(range(lo,hi)); assert js
                     scores=[dot(q[qi:qi+d],k[(group*m+j)*d:(group*m+j+1)*d])*scale[0] for j in js]
-                    peak=max(scores) if recompute else stats[2*row]
+                    peak=max(scores) if recompute or mass_only else stats[2*row]
                     weights=[(z-peak).exp() for z in scores]
-                    mass=sum(weights) if recompute else stats[2*row+1]
+                    mass=sum(weights) if recompute or mass_only else stats[2*row+1]
                     assert mass>0
                     probs=[z/mass for z in weights]
+                    fresh_stats.extend([peak,mass])
+                    fresh_y.extend(sum((p*v[(group*m+j)*dv+z] for j,p in zip(js,probs)),D(0)) for z in range(dv))
                     upstream=gy[yi:yi+dv]
                     dps=[dot(upstream,v[(group*m+j)*dv:(group*m+j+1)*dv]) for j in js]
-                    delta=dot(probs,dps) if recompute else dot(upstream,y[yi:yi+dv])
+                    if recompute:delta=dot(probs,dps)
+                    elif output_only:
+                        # Keep the actual saved probability normalization in
+                        # the VJP, but substitute only the ideal forward Y
+                        # in delta = dY dot Y. This is a counterfactual, not
+                        # the rounded kernel's internal intermediate.
+                        p0=max(scores);w0=[(z-p0).exp() for z in scores];m0=sum(w0)
+                        delta=dot([w/m0 for w in w0],dps)
+                    else:delta=dot(upstream,y[yi:yi+dv])
                     for j,p,dp in zip(js,probs,dps):
                         ds=p*(dp-delta)*scale[0]; ki=(group*m+j)*d; vi=(group*m+j)*dv
                         for z in range(d):
                             dq[qi+z]+=ds*k[ki+z];dk[ki+z]+=ds*q[qi+z]
                         for z in range(dv):dv_grad[vi+z]+=p*upstream[z]
-        return dq,dk,dv_grad
+        return (dq,dk,dv_grad),fresh_y,fresh_stats
     with localcontext() as ctx:
         ctx.prec=85
         for obs in source:
@@ -938,6 +1052,9 @@ def summarize_operator_trace(path):
             c=cases[name]; conf=c["config"]
             expected=defaultdict(int)
             expected[(c["finalNorm"]["gamma"],"norm")]+=1
+            if extended:
+                expected[(c["finalNorm"]["gamma"],"normForward")]+=1
+                for kind in ("affineForward","affineDx"):expected[(c["head"]["weight"],kind)]+=1
             for b in c["blocks"]:
                 for norm in ("norm1","norm2"):
                     expected[(b[norm]["gamma"],"norm")]+=1
@@ -945,12 +1062,21 @@ def summarize_operator_trace(path):
                 expected[(b["norm1"]["gamma"],"residual3")]+=1
                 expected[(b["ffIn"]["weight"],"tfaGelu" if conf["activation"]=="gelu" else "tfaRelu")]+=1
                 expected[(b["outProj"]["weight"],"attention")]+=1
+                if extended:
+                    for aff in ("q","k","v","outProj","ffIn","ffOut"):
+                        for kind in ("affineForward","affineDx"):expected[(b[aff]["weight"],kind)]+=1
+                    for aff in ("q","k"):
+                        for kind in ("ropeForward","ropeBackward"):expected[(b[aff]["weight"],kind)]+=1
+                    for norm in ("norm1","norm2"):expected[(b[norm]["gamma"],"normForward")]+=1
+                    for aff in ("outProj","ffOut"):expected[(b[aff]["weight"],"residualForward")]+=1
+                    expected[(b["ffIn"]["weight"],"activationForward")]+=1
             actual=defaultdict(int)
             for record in obs["records"]:
                 key,kind=record["key"],record["kind"]; actual[(key,kind)]+=1
                 ins=[tensor(x) for x in record["inputs"]];outs=[tensor(x) for x in record["outputs"]]
+                fresh=None
                 if kind.startswith("residual"):
-                    assert len(ins)==int(kind[-1]) and len(outs)==1 and all(x[0]==outs[0][0] for x in ins)
+                    assert len(ins)==(2 if kind=="residualForward" else int(kind[-1])) and len(outs)==1 and all(x[0]==outs[0][0] for x in ins)
                     refs=[list(map(sum,zip(*(v for _,v in ins))))]; labels=["sum"]
                 elif kind in ("tfaRelu","tfaGelu"):
                     assert len(ins)==2 and len(outs)==1 and ins[0][0]==ins[1][0]==outs[0][0]
@@ -966,6 +1092,48 @@ def summarize_operator_trace(path):
                             f=(1+z)/2+x*(1-z*z)*a*(1+3*b*x*x)/2
                         vals.append(dy*f)
                     refs=[vals];labels=["dx"]
+                elif kind in ("affineForward","affineDx"):
+                    dot,shape=affine_dot(ins)
+                    assert all(s==shape for s,_ in outs)
+                    if kind=="affineDx":
+                        assert len(ins)==2 and len(outs)==3
+                        accurate=policy in ("tgpAccurate","tgpAffineOnly","tgpAccurateResidual")
+                        assert outs[0]==outs[2 if accurate else 1]
+                        refs=[dot]*3;labels=["actual","rounded","accurate"]
+                    else:
+                        assert len(ins)==3 and len(outs)==2 and ins[2][0]==[shape[1]]
+                        bias=ins[2][1]
+                        exact=[d+bias[i%shape[1]] for i,d in enumerate(dot)]
+                        refs=[exact]*2;labels=["actual","accurate_candidate"]
+                        # Isolate the unavoidable second rounding of the
+                        # bias add from errors in dot-product computation.
+                        fresh=[D.from_float(float(d))+bias[i%shape[1]] for i,d in enumerate(dot)]
+                elif kind in ("ropeForward","ropeBackward"):
+                    assert len(outs)==1 and outs[0][0]==ins[0][0]
+                    frozen,fresh=rope(ins,conf,c,kind)
+                    refs=[frozen];labels=["rotation"]
+                elif kind=="normForward":
+                    (shape,x),(gsh,gamma),(bsh,beta),(esh,eps)=ins
+                    n,w=shape;assert gsh==bsh==[w] and esh==[1] and eps[0]>0
+                    assert len(outs)==1 and outs[0][0]==shape
+                    vals=[]
+                    for i in range(n):
+                        row=x[i*w:(i+1)*w];mu=sum(row)/w
+                        inv=(sum((a-mu)**2 for a in row)/w+eps[0]).sqrt()**-1
+                        vals.extend((a-mu)*inv*gamma[j]+beta[j] for j,a in enumerate(row))
+                    refs=[vals];labels=["output"]
+                elif kind=="activationForward":
+                    assert len(ins)==len(outs)==1 and ins[0][0]==outs[0][0]
+                    vals=[]
+                    a=D.from_float(0.79788456080286535588);b=D.from_float(0.044715)
+                    for x in ins[0][1]:
+                        if conf["activation"]=="relu":y=max(D(0),x)
+                        elif x>=20:y=x
+                        elif x<=-20:y=D(0)
+                        else:
+                            u=a*(x+b*x*x*x);e=(2*u).exp();y=x*e/(1+e)
+                        vals.append(y)
+                    refs=[vals];labels=["output"]
                 elif kind=="norm":
                     (shape,xhat),(ish,inv),(gsh,gamma),(dsh,dy)=ins
                     n,w=shape;assert dsh==shape and ish==[n] and gsh==[w]
@@ -981,8 +1149,16 @@ def summarize_operator_trace(path):
                 else:
                     assert kind=="attention" and len(ins)==7 and len(outs)==3
                     assert [x[0] for x in outs]==[x[0] for x in ins[:3]]
-                    refs=attention(ins,conf,False);labels=["dq","dk","dv"]
-                    forward_refs=attention(ins,conf,True)
+                    refs,_,_=attention(ins,conf,False);labels=["dq","dk","dv"]
+                    forward_refs,forward_y,forward_stats=attention(ins,conf,True)
+                    if extended:
+                        mass_refs,_,_=attention(ins,conf,False,mass_only=True)
+                        output_refs,_,_=attention(ins,conf,False,output_only=True)
+                        for label,got,ref in [("forward_y",ins[3][1],forward_y),
+                            ("forward_peak",ins[4][1][::2],forward_stats[::2]),
+                            ("forward_mass",ins[4][1][1::2],forward_stats[1::2])]:
+                            results.append(dict(case=name,policy=policy,key=key,kind="attentionForward",
+                                                output=label,local=metrics(got,ref)))
                 assert len(refs)==len(outs)==len(labels)
                 for j,(label,(_,got),ref) in enumerate(zip(labels,outs,refs)):
                     item=dict(case=name,policy=policy,key=key,kind=kind,output=label,
@@ -992,18 +1168,108 @@ def summarize_operator_trace(path):
                         # (observed - frozen cache) + (frozen cache - fresh).
                         fresh=forward_refs[j]
                         item.update(cache_inherited=metrics(ref,fresh),total_frozen_qkv=metrics(got,fresh))
+                        if extended:
+                            item.update(mass_only_effect=metrics(ref,mass_refs[j]),
+                                        output_only_effect=metrics(ref,output_refs[j]),
+                                        joint_minus_individual=metrics(fresh,[m+y-r for m,y,r in zip(mass_refs[j],output_refs[j],ref)]))
+                    elif kind in ("ropeForward","ropeBackward"):
+                        item.update(coefficient_inherited=metrics(ref,fresh),total_frozen_input=metrics(got,fresh))
+                    elif kind=="affineForward":
+                        item.update(two_step_reference=metrics(got,fresh),
+                                    bias_rounding_inherited=metrics(fresh,ref))
                     results.append(item)
             assert actual==expected,(name,policy,actual,expected)
     assert seen=={(n,p) for n in cases for p in policies}
-    print("Lot 62 operator trace:",len(seen),"case/policy combinations;",len(results),"output tensors")
-    return dict(schema=1,scope="Decimal85 on frozen binary64 operator inputs. Norm uses cached xhat/invStd; GELU uses exact binary64 formula constants; attention uses saved y/peak/mass and compares an independent recomputation from frozen Q/K/V. Cache-inherited and local errors are signed components before MAE; their magnitudes need not add. No claim of inherited error from earlier LM layers or end-to-end attribution. See lot60-stage-trace for full-chain affine adjoints.",outputs=results)
+    print("Lot 63 operator trace:" if extended else "Lot 62 operator trace:",len(seen),"case/policy combinations;",len(results),"output tensors")
+    return dict(schema=2 if extended else 1,scope=("Lot 63 adds matched rounded/accurate affinity controls, frozen forward normalization/activation/residual/attention, Decimal counterfactuals replacing only cached mass/peak or only output Y, and RoPE with recorded binary64 coefficients vs independent Decimal85 trigonometry. Forward affine dot+bias compared with both exact and two-step dot-rounding reference. " if extended else "")+"Decimal85 on frozen binary64 operator inputs. Norm uses cached xhat/invStd; GELU uses exact binary64 formula constants; attention uses saved y/peak/mass and compares an independent recomputation from frozen Q/K/V. Cache-inherited and local errors are signed components before MAE; their magnitudes need not add. No claim of inherited error from earlier LM layers or end-to-end attribution. See lot60-stage-trace for full-chain affine adjoints.",outputs=results)
+
+def summarize_forward_prototype(path):
+    """Entire-model opt-in policy vs the same historical accurate VJP.
+    Reference is the binary64-rounded independent Decimal85 fixture.
+    """
+    from decimal import Decimal as D, localcontext
+    source=json.loads(Path(path).read_text())
+    suffix=".forward.json"
+    assert str(path).endswith(suffix)
+    old=json.loads(Path(str(path)[:-len(suffix)]).read_text())
+    full_cases={c["name"]:c for c in json.loads(Path("tests/fixtures/typed_transformer.json").read_text())}
+    cases={name:c["oracle"] for name,c in full_cases.items()}
+    py={};unavailable=[]
+    try:
+        import torch
+        from typed_transformer_oracle import torch_reference
+    except ImportError as exc:
+        torch_info={"status":"unavailable","reason":str(exc)}
+    else:
+        torch.set_num_threads(1)
+        for name,c in full_cases.items():
+            for dtype,dt in (("f32",torch.float32),("f64",torch.float64)):
+                try:py[name,dtype]=torch_reference(c,dt)
+                except (AttributeError,NotImplementedError,RuntimeError,TypeError) as exc:
+                    unavailable.append(dict(case=name,dtype=dtype,reason=str(exc)))
+        torch_info=dict(status=("partial" if py else "unavailable") if unavailable else "measured",
+                        version=torch.__version__,threads=1,unavailable=unavailable)
+    baseline={(o["name"],o["dtype"]):o for o in old}
+    assert len(baseline)==len(old)
+    seen=set();rows=[]
+    def metric(values,ref):
+        assert len(values)==len(ref)>0 and all(math.isfinite(x) for x in values)
+        errors=[abs(D.from_float(float(a))-D.from_float(float(b))) for a,b in zip(values,ref)]
+        return dict(count=len(errors),mae=str(sum(errors)/len(errors)),max_abs=str(max(errors)),
+                    worst_index=max(range(len(errors)),key=errors.__getitem__))
+    with localcontext() as ctx:
+        ctx.prec=85
+        for obs in source:
+            tag=(obs["name"],obs["dtype"])
+            assert tag not in seen and tag in baseline;seen.add(tag)
+            base=baseline[tag];ref=cases[tag[0]]
+            assert set(obs["grads"])==set(base["accurateResidualGradients"])==set(ref["grads"])
+            fields=[("logits",base["output"],obs["logits"],ref["output"]),
+                    ("loss",[base["loss"]],[obs["loss"]],[ref["loss"]])]
+            for key,values in ref["grads"].items():
+                fields.append(("grad:"+key,base["accurateResidualGradients"][key],obs["grads"][key],values))
+            pytorch=py.get(tag)
+            if pytorch is not None:assert set(pytorch["grads"])==set(ref["grads"])
+            for key,a,b,values in fields:
+                row=dict(case=tag[0],dtype=tag[1],key=key,baseline=metric(a,values),accurate_forward=metric(b,values))
+                if pytorch is not None:
+                    actual=pytorch["output"] if key=="logits" else [pytorch["loss"]] if key=="loss" else pytorch["grads"][key[5:]]
+                    row["torch"]=metric(actual,values)
+                rows.append(row)
+    assert seen==set(baseline)=={(k,d) for k in cases for d in ("f32","f64")}
+    return dict(schema=1,scope="End-to-end opt-in accurateForwardAffine=true; both arms use tgpAccurateResidual, same fixture inputs, weights and labels. Reference is Decimal85 rounded to binary64 in the immutable fixture. PyTorch, if available, uses the same fixture and reference, with one CPU thread and the independent torch_reference implementation. No change to default; no performance claim.",outputs=rows,torch=torch_info)
+
+def summarize_forward_bench(path):
+    groups=defaultdict(lambda:defaultdict(dict))
+    for r in csv.DictReader(Path(path).open(newline="")):
+        tag=(r["dtype"],int(r["threads"]),r["mode"]);policy=int(r["accurate_forward"]);rep=int(r["rep"])
+        assert [int(r[k]) for k in ("d","hidden","context","layers","heads","kv_heads","vocab")]==[256,384,32,2,4,2,128]
+        ms=float(r["ms"]);loss=float(r["loss"]);peak=int(r["peak_bytes"])
+        assert policy in (0,1) and rep not in groups[tag][policy] and math.isfinite(ms) and ms>0
+        assert math.isfinite(loss) and (loss==0 if tag[-1]=="predict" else loss>0) and 0<peak<=128*1024*1024
+        groups[tag][policy][rep]=r
+    assert set(groups)=={(d,t,m) for d in ("f32","f64") for t in (1,4,8) for m in ("predict","train")}
+    rows=[]
+    for (dtype,threads,mode),g in sorted(groups.items()):
+        assert set(g)=={0,1} and all(set(reps)==set(range(12)) for reps in g.values())
+        times=[[float(g[p][i]["ms"]) for i in range(12)] for p in (0,1)]
+        assert all(len({float(r["loss"]) for r in reps.values()})==1 for reps in g.values())
+        rows.append(dict(dtype=dtype,threads=threads,mode=mode,baseline_ms=times[0],accurate_ms=times[1],
+            baseline_median_ms=statistics.median(times[0]),accurate_median_ms=statistics.median(times[1]),
+            paired_slowdown=statistics.median(y/x for x,y in zip(*times)),
+            peak_bytes_cumulative=max(int(r["peak_bytes"]) for reps in g.values() for r in reps.values())))
+    return dict(schema=1,scope="Synthetic two-block d256 GQA LM, n32, forward predict and SUM CE backward, matching tgpAccurateResidual. Four warmups and twelve paired alternating reps. Peak is context-accounted cumulative high-water, not per-policy memory or RSS. No accuracy reference on synthetic model; use fixture prototype report.",geometries=rows)
 
 if __name__=="__main__":
-    report=((lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"))) if len(sys.argv)==4 and sys.argv[3] in ("--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick") else
+    report=((lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"),lot63=True)) if len(sys.argv)==4 and sys.argv[3] in ("--lot63-f32","--lot63-f64","--lot63-f32-quick","--lot63-f64-quick") else
+            (lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"))) if len(sys.argv)==4 and sys.argv[3] in ("--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick") else
             summarize_lot61 if sys.argv[3:]==["--lot61"] else
             (lambda path:summarize_lot61(path,quick=True)) if sys.argv[3:]==["--lot61-quick"] else
             summarize_lot60 if sys.argv[3:]==["--lot60"] else
             (lambda path:summarize_lot60(path,quick=True)) if sys.argv[3:]==["--lot60-quick"] else
+            (lambda path:summarize_operator_trace(path,extended=True)) if sys.argv[3:]==["--lot63-operator-trace"] else
+            summarize_forward_bench if sys.argv[3:]==["--lot63-forward"] else
+            summarize_forward_prototype if sys.argv[3:]==["--lot63-forward-prototype"] else
             summarize_operator_trace if sys.argv[3:]==["--operator-trace"] else
             summarize_stage_trace if sys.argv[3:]==["--stage-trace"] else
             summarize_lot59 if sys.argv[3:]==["--lot59"] else

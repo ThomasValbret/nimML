@@ -20,7 +20,14 @@ if [[ "${1:-}" == lot60-trace ]]; then
   nimml_proof_copy 3 "$out/lot60-bias-trace.json" lot60-bias-trace.json
   exit 0
 fi
-if [[ "${1:-}" == lot62-trace ]]; then
+if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace ]]; then
+  lot="${1%-trace}"
+  trace_flags=(-d:nimmlOperatorTrace)
+  operator_mode=--operator-trace
+  if [[ "$lot" == lot63 ]]; then
+    trace_flags+=(-d:nimmlOperatorTrace63)
+    operator_mode=--lot63-operator-trace
+  fi
   # The diagnostic build qualifies the same Transformer suite and produces
   # the historical stage/bias reports plus local operator evidence.
   publish_trace_proof() {
@@ -35,22 +42,29 @@ if [[ "${1:-}" == lot62-trace ]]; then
   }
   trap publish_trace_proof EXIT
   trace=build/typed-transformer/operator-trace
+  if [[ "$lot" == lot63 ]]; then trace=build/typed-transformer/operator-trace63; fi
   mkdir -p "$trace"
   python3 tools/typed_transformer_oracle.py
-  "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release -d:nimmlOperatorTrace \
+  "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release "${trace_flags[@]}" \
     --passC:-O3 --passL:-lm "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" \
     "--nimcache:$trace/cache" "-o:$trace/test" tests/test_typed_transformer.nim
   obs="$trace/observations.json"
   "$trace/test" "$obs" | tee "$trace/test.txt"
   test -s "$obs" && test -s "$obs.operators.json"
-  python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot62-stage-trace.json" --stage-trace
-  python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot62-bias-trace.json" --bias-trace
-  python3 tools/ordered_attention_bench_report.py "$obs.operators.json" "$out/lot62-operator-trace.json" --operator-trace
+  python3 tools/ordered_attention_bench_report.py "$obs" "$out/$lot-stage-trace.json" --stage-trace
+  python3 tools/ordered_attention_bench_report.py "$obs" "$out/$lot-bias-trace.json" --bias-trace
+  python3 tools/ordered_attention_bench_report.py "$obs.operators.json" "$out/$lot-operator-trace.json" "$operator_mode"
   nimml_proof_copy 3 "$trace/test.txt" typed-transformer-test.txt
   nimml_proof_copy 3 "$obs" typed-transformer-observations.json
-  nimml_proof_copy 3 "$obs.operators.json" lot62-operator-observations.json
+  nimml_proof_copy 3 "$obs.operators.json" "$lot-operator-observations.json"
+  if [[ "$lot" == lot63 ]]; then
+    test -s "$obs.forward.json"
+    python3 tools/ordered_attention_bench_report.py "$obs.forward.json" "$out/lot63-forward-prototype.json" --lot63-forward-prototype
+    nimml_proof_copy 3 "$obs.forward.json" lot63-forward-observations.json
+    nimml_proof_copy 3 "$out/lot63-forward-prototype.json" lot63-forward-prototype.json
+  fi
   for kind in stage bias operator; do
-    nimml_proof_copy 3 "$out/lot62-$kind-trace.json" "lot62-$kind-trace.json"
+    nimml_proof_copy 3 "$out/$lot-$kind-trace.json" "$lot-$kind-trace.json"
   done
   exit 0
 fi
@@ -91,7 +105,7 @@ case "${1:-forward}" in
     python3 tools/ordered_attention_bench_report.py "$out/lot59.csv" "$out/lot59-summary.json" --lot59
     nimml_proof_copy 3 "$out/lot59.csv" lot59-cpu.csv
     nimml_proof_copy 3 "$out/lot59-summary.json" lot59-cpu-summary.json ;;
-  lot62-f32|lot62-f64)
+  lot62-f32|lot62-f64|lot63-f32|lot63-f64|lot63-forward)
     mode="$1"
     "$out/bench" "--$mode" | tee "$out/$mode.csv"
     nimml_proof_copy 3 "$out/$mode.csv" "$mode-cpu.csv"

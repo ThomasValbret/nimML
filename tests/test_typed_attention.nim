@@ -795,6 +795,14 @@ proc jointAndTails[F:SomeFloat](_:typedesc[F]) =
     if native:
       for i in 0..<arms:doAssert initialSeen[i]==6
       doAssert probes>=8 and lastTypedAttentionBackwardStats().jointTuning.rechecks>=1
+    if native:
+      let replica=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
+        backwardRecheckCalls=2,backwardTuneReplica=1)).cache
+      identicalSchedule(typedAttentionBackward(replica,gy),expected)
+      let fresh=lastTypedAttentionBackwardStats().jointTuning
+      doAssert fresh.phase==jtpWarmup and fresh.completed==1 and fresh.executedArm==0
+      identicalSchedule(typedAttentionBackward(adaptive,gy),expected)
+      doAssert lastTypedAttentionBackwardStats().jointTuning.completed==6*arms
     # Compare every possible last-lane count, including AVX512 width-1.
     # Offset causal windows exercise nonzero starting key pointers.
     for width in [64,128]:
@@ -977,6 +985,9 @@ proc fullSpanStaging[F:SomeFloat](_:typedesc[F]) =
         let old=typedAttentionBackward(typedAttentionForward(q,k,v,cfg).cache,dy)
         let baseline=lastTypedAttentionBackwardStats()
         cfg.backwardStaging=tasAuto
+        identicalSchedule(typedAttentionBackward(typedAttentionForward(q,k,v,cfg).cache,dy),old)
+        doAssert not lastTypedAttentionBackwardStats().fullSpanStaging
+        cfg.backwardStaging=tasFullSpan
         identicalSchedule(typedAttentionBackward(typedAttentionForward(q,k,v,cfg).cache,dy),old)
         let st=lastTypedAttentionBackwardStats()
         doAssert st.fullSpanStaging==(st.schedule==tbsSplit)
