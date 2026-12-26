@@ -124,17 +124,19 @@ proc newCache[F](x,gamma: TensorOf[F]; byFeature,fixedStats: bool): TypedNormCac
 
 proc typedLayerNormForward*[F: SomeFloat](x,gamma,beta: TensorOf[F];
     epsilon: F = F(1e-5); capture = true; accurateForward=false;
-    preciseSmallRows=true; preferAvx2Norm32=false): TypedNormForward[F] =
+    preciseSmallRows=true; preferAvx2Norm32=false; extendPreciseNormRows=false): TypedNormForward[F] =
   checkInputShape(x,gamma,beta,epsilon)
   let n=x.shape[0]; let c=x.shape[1]
   let px=x.basePtr; let sx=x.strides[0]; let sc=x.strides[1]
   let pg=gamma.basePtr; let pb=beta.basePtr
   # Validate weights before allocating even on the specialized path.
-  # Keep the SIMD admission at eight rows, but cache dispatch and bypass
-  # serial pool bookkeeping independently of that geometry boundary.
+  # The row-local SIMD kernel has no cross-row state. Admit larger
+  # geometries only when explicitly requested, retaining the exact
+  # lot66 path as the default control. Pool admission is independent
+  # of the SIMD choice; worker closures own disjoint complete rows.
   let optimized=accurateForward and preciseSmallRows
-  let small=optimized and n<=8
-  let contiguous=small and sc==1 and gamma.strides[0]==1 and beta.strides[0]==1
+  let vectorRows=optimized and (n<=8 or extendPreciseNormRows)
+  let contiguous=vectorRows and sc==1 and gamma.strides[0]==1 and beta.strides[0]==1
   let kernel =
     if accurateForward:
       accurateNormKernel(F is float64,(if contiguous:c else:0),cachedSmall=optimized,

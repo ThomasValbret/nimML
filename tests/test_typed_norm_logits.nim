@@ -520,13 +520,21 @@ proc normDispatchBoundaries[F:SomeFloat](_:typedesc[F]) =
             let old=typedLayerNormForward(x,g,b,capture=capture,accurateForward=true,preciseSmallRows=false)
             let fast=typedLayerNormForward(x,g,b,capture=capture,accurateForward=true)
             let narrow=typedLayerNormForward(x,g,b,capture=capture,accurateForward=true,preferAvx2Norm32=true)
+            let extended=typedLayerNormForward(x,g,b,capture=capture,accurateForward=true,extendPreciseNormRows=true)
+            let extendedNarrow=typedLayerNormForward(x,g,b,capture=capture,accurateForward=true,preferAvx2Norm32=true,extendPreciseNormRows=true)
             exactSmallNorm(old.output,fast.output)
             exactSmallNorm(old.output,narrow.output)
+            exactSmallNorm(fast.output,extended.output)
+            exactSmallNorm(fast.output,extendedNarrow.output)
+            if not capture:doAssert extended.cache==nil and extendedNarrow.cache==nil
             if capture and n in [7,9,16] and w in [17,1025]:
               let dy=fullOf[F]([n,w],F(0.125))
               let a=typedNormBackwardAccurate(old.cache,dy,residualProjection=true)
               let z=typedNormBackwardAccurate(narrow.cache,dy,residualProjection=true)
               exactSmallNorm(a.dx,z.dx);exactSmallNorm(a.dGamma,z.dGamma);exactSmallNorm(a.dBeta,z.dBeta)
+              for cache in [extended.cache,extendedNarrow.cache]:
+                let ext=typedNormBackwardAccurate(cache,dy,residualProjection=true)
+                exactSmallNorm(a.dx,ext.dx);exactSmallNorm(a.dGamma,ext.dGamma);exactSmallNorm(a.dBeta,ext.dBeta)
             inc comparisons
       let wideKernel=accurateNormKernel(F is float64,65,true,false)
       let narrowKernel=accurateNormKernel(F is float64,65,true,true)
@@ -552,10 +560,45 @@ proc normDispatchBoundaries[F:SomeFloat](_:typedesc[F]) =
     if saved.enabled:setThreadIsaOverride(saved.isa)
     else:clearThreadIsaOverride()
   echo "Lot66 dispatch boundary and narrow policy parity: ",comparisons
+  echo "Lot67 extended row and extended narrow parity: ",comparisons*2
+
+# Lot67: extended admission is safe on noncontiguous views and when a
+# later worker rejects a native row. Use both sides of the work threshold.
+proc extendedNormReplay[F:SomeFloat](_:typedesc[F]) =
+  for n in [9,32]:
+    let w=257
+    let ctx=newExecutionContext(threads=4)
+    withContext(ctx):
+      let x=emptyOf[F]([n,w]);let g=onesOf[F]([w]);let b=zerosOf[F]([w])
+      for j in 0..<x.numel:x.basePtr[j]=F((j mod 97)-48)/F(37)
+      let view=strided(x)
+      let old=typedLayerNormForward(view,g,b,capture=false,accurateForward=true)
+      let ext=typedLayerNormForward(view,g,b,capture=false,accurateForward=true,extendPreciseNormRows=true)
+      exactSmallNorm(old.output,ext.output)
+      # FP64 exceeds the conservative native DD range. Both paths replay
+      # the entire operation through the same scaled implementation.
+      when F is float64:
+        x.basePtr[n*w-1]=F(1.6e308)
+        exactSmallNorm(typedLayerNormForward(x,g,b,capture=false,accurateForward=true).output,
+          typedLayerNormForward(x,g,b,capture=false,accurateForward=true,extendPreciseNormRows=true).output)
+      x.basePtr[n*w-1]=F(NaN)
+      reject:discard typedLayerNormForward(x,g,b,accurateForward=true,extendPreciseNormRows=true)
+      x.basePtr[n*w-1]=F(1)
+      for j in [0,w-1]:
+        g.basePtr[j]=F(Inf)
+        let live=ctx.memoryUsed
+        reject:discard typedLayerNormForward(x,g,b,accurateForward=true,extendPreciseNormRows=true)
+        doAssert ctx.memoryUsed==live
+        g.basePtr[j]=F(1)
+      exactSmallNorm(typedLayerNormForward(x,g,b,capture=false,accurateForward=true).output,
+        typedLayerNormForward(x,g,b,capture=false,accurateForward=true,extendPreciseNormRows=true).output)
+    ctx.shutdown()
+  echo "Lot67 extended row replay and validation PASS"
 
 preciseRows(float32);preciseRows(float64)
 smallRows(float32);smallRows(float64)
 normDispatchBoundaries(float32);normDispatchBoundaries(float64)
+extendedNormReplay(float32);extendedNormReplay(float64)
 if paramCount()>0:writeFile(paramStr(1) & ".norm64.json",$norm64Obs & "\n")
 normCases(float32); normCases(float64)
 logitCases(float32); logitCases(float64)
