@@ -124,15 +124,22 @@ proc newCache[F](x,gamma: TensorOf[F]; byFeature,fixedStats: bool): TypedNormCac
 
 proc typedLayerNormForward*[F: SomeFloat](x,gamma,beta: TensorOf[F];
     epsilon: F = F(1e-5); capture = true; accurateForward=false;
-    preciseSmallRows=true): TypedNormForward[F] =
+    preciseSmallRows=true; preferAvx2Norm32=false): TypedNormForward[F] =
   checkInputShape(x,gamma,beta,epsilon)
   let n=x.shape[0]; let c=x.shape[1]
   let px=x.basePtr; let sx=x.strides[0]; let sc=x.strides[1]
   let pg=gamma.basePtr; let pb=beta.basePtr
   # Validate weights before allocating even on the specialized path.
-  let small=accurateForward and preciseSmallRows and n<=8
+  # Keep the SIMD admission at eight rows, but cache dispatch and bypass
+  # serial pool bookkeeping independently of that geometry boundary.
+  let optimized=accurateForward and preciseSmallRows
+  let small=optimized and n<=8
   let contiguous=small and sc==1 and gamma.strides[0]==1 and beta.strides[0]==1
-  let kernel=if accurateForward:accurateNormKernel(F is float64,(if contiguous:c else:0),cachedSmall=small) else:nil
+  let kernel =
+    if accurateForward:
+      accurateNormKernel(F is float64,(if contiguous:c else:0),cachedSmall=optimized,
+        preferNarrowFp32=optimized and preferAvx2Norm32)
+    else:nil
   let checker=if contiguous and c>=16:accurateNormWeightKernel(kernel) else:nil
   if checker==nil:checkWeights(gamma,beta)
   elif checker(pg,pb,int64(c))==0:failNumber("nonfinite typed normalization value")
@@ -153,7 +160,7 @@ proc typedLayerNormForward*[F: SomeFloat](x,gamma,beta: TensorOf[F];
       # Independent rows, disjoint outputs. Retain the same admission
       # threshold as parallelForWork, but skip its closure/atomics on small
       # calls (notably a single token). Any failure replays the whole op.
-      if small and (n==1 or work<65536.0):
+      if optimized and (n==1 or work<65536.0):
         var ok=true
         for i in 0..<n:
           if not runRow(i):

@@ -1496,7 +1496,7 @@ def summarize_lot65(path, mode):
     import csv
     import statistics as stat
     from collections import defaultdict
-    keys = ("dtype","seed","threads","width","prefix") if mode=="decode" else (
+    keys = ("dtype","seed","threads","width","prefix") if mode in ("decode","decode66") else (
         "phase","dtype","seed","rows","width","threads","capture","backend","isa")
     groups=defaultdict(dict)
     for r in csv.DictReader(Path(path).open(newline="")):
@@ -1506,15 +1506,33 @@ def summarize_lot65(path, mode):
         assert 0<=arm<4 and 0<=rep<12 and math.isfinite(ms) and ms>0
         assert (arm,rep) not in groups[tag]
         assert int(r["peak_bytes"])>=0
-        if mode=="small":assert 1<=int(r["iters"])<=4096
+        if mode in ("small","norm66"):assert 1<=int(r["iters"])<=4096
         groups[tag][arm,rep]=r
     assert groups
     assert len({tag[keys.index("seed")] for tag in groups})==1
     seed=next(iter(groups))[keys.index("seed")]
     assert seed.isdigit()
-    if mode=="decode":
+    if mode in ("decode","decode66"):
+        widths=(64,128,256,512) if mode=="decode66" else (64,256)
         want={(dt,seed,str(t),str(w),str(p)) for dt in ("f32","f64")
-              for t in (1,4,8) for w in (64,256) for p in (8,32)}
+              for t in (1,4,8) for w in widths
+              for p in ((8,32,128) if mode=="decode66" and w<=128 else (8,32))}
+        assert set(groups)==want
+    elif mode=="norm66":
+        api={tag for tag in groups if tag[0]=="api"}
+        assert len({tag[-1] for tag in api})==1
+        isa=next(iter(api))[-1]
+        assert isa in ("isaScalar","isaAvx2Fma","isaAvx512Fma","isaNeon")
+        want={("api",dt,seed,str(n),str(w),str(t),str(c),"backendAuto",isa)
+              for dt in ("f32","f64") for n in (1,7,8,9,10,16,32,64)
+              for w in (3,16,17,65,257,513,1023,1024,1025,1026)
+              for t in (1,4,8) for c in (0,1)}
+        assert api==want
+        want.add(("dispatch","none",seed,"1","0","1","0","backendAuto",isa))
+        if isa=="isaAvx512Fma":
+            want|={("isa",dt,seed,"1",str(w),"1",str(c),"backendAuto",isa)
+                   for dt in ("f32","f64") for w in (16,17,31,32,33,63,64,65,127,128,129,257,513,1023,1024,1025,1026)
+                   for c in (0,1)}
         assert set(groups)==want
     else:
         widths=(1,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025)
@@ -1542,7 +1560,7 @@ def summarize_lot65(path, mode):
     rows=[]
     for tag,rs in groups.items():
         assert set(rs)=={(a,r) for a in range(4) for r in range(12)}
-        if mode=="small":assert len({r["iters"] for r in rs.values()})==1
+        if mode in ("small","norm66"):assert len({r["iters"] for r in rs.values()})==1
         ms=lambda a,r:float(rs[a,r]["ms"])
         old=lambda r:(ms(0,r)+ms(1,r))/2
         new=lambda r:(ms(2,r)+ms(3,r))/2
@@ -1552,11 +1570,17 @@ def summarize_lot65(path, mode):
             legacy_aa_abs_log=stat.median(abs(math.log(ms(0,r)/ms(1,r))) for r in range(12)),
             small_aa_abs_log=stat.median(abs(math.log(ms(2,r)/ms(3,r))) for r in range(12)),
             cumulative_peak_bytes=max(int(x["peak_bytes"]) for x in rs.values())))
-    return dict(schema=1,mode=mode,seed=int(seed),samples=len(rows)*48,
-        scope="Paired same-input legacy/optimized precise forward, two replicas each; time per raw call or decoded token. Exact parity asserted by executable; high-water memory is cumulative, no speed gate.",geometries=rows)
+    scope=(
+        "API legacy uncached vs generalized precise path (n>8 legacy equals lot65 norm); ISA phase AVX512 vs AVX2 native rows, no dispatch; dispatch phase uncached vs warm cache. Two replicas per arm, exact parity, no speed gate."
+        if mode=="norm66" else
+        "Decode precise default vs opt-in AVX2 FP32 policy, two replicas each, FP64 unchanged control; no prefill timing or PyTorch comparison."
+        if mode=="decode66" else
+        "Paired same-input legacy/optimized precise forward, two replicas each; time per raw call or decoded token. Exact parity asserted by executable; high-water memory is cumulative, no speed gate.")
+    return dict(schema=1,mode=mode,seed=int(seed),samples=len(rows)*48,scope=scope,geometries=rows)
 
 if __name__=="__main__":
-    report=((lambda path:summarize_lot65(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot65-small","--lot65-decode") else
+    report=((lambda path:summarize_lot65(path,"norm66" if sys.argv[3]=="--lot66-norm" else "decode66")) if len(sys.argv)==4 and sys.argv[3] in ("--lot66-norm","--lot66-decode") else
+            (lambda path:summarize_lot65(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot65-small","--lot65-decode") else
             (lambda path:summarize_lot64(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot64-raw","--lot64-lm","--lot64-stages","--lot64-tuner","--lot64-norm-bench","--lot64-lm-bench") else
             (lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"),lot63=True)) if len(sys.argv)==4 and sys.argv[3] in ("--lot63-f32","--lot63-f64","--lot63-f32-quick","--lot63-f64-quick") else
             (lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"))) if len(sys.argv)==4 and sys.argv[3] in ("--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick") else

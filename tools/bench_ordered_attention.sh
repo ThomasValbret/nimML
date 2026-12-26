@@ -8,7 +8,7 @@ nimml_proof_init
 out=build/ordered-attention/bench
 mkdir -p "$out"
 case "${1:-}" in
-  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode)
+  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode)
     publish_lot64_proof() {
       local status=$?
       trap - EXIT
@@ -142,7 +142,7 @@ case "${1:-forward}" in
     nimml_proof_copy 3 "$out/$mode.csv" "$mode-cpu.csv"
     python3 tools/ordered_attention_bench_report.py "$out/$mode.csv" "$out/$mode-summary.json" "--$mode"
     nimml_proof_copy 3 "$out/$mode-summary.json" "$mode-cpu-summary.json" ;;
-  lot65-small|lot65-decode)
+  lot65-small|lot65-decode|lot66-norm|lot66-decode)
     mode="$1"
     seed="${2:-17}"
     [[ "$seed" =~ ^[0-9]{1,6}$ ]]
