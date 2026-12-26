@@ -605,6 +605,120 @@ def summarize_lot60(path, quick=False):
     return {"schema":1,"scope":"CPU cached backward, ordered bitwise parity in executable. Nine fixed and 25 auto stream samples; 36 cold calls per auto policy (legacy scalar tails, legacy native tails, joint native tails); diagnostic recheck interval 9 (production 64); stream includes probes. Fixed scalar-tail versus native-tail group control. No speed gate. Torch uses settled auto subset, separately timed.",
             "geometries":summaries,"torch":torch}
 
+def summarize_lot61(path, quick=False):
+    keys=("dtype","threads","context","keys","head_width","kv_heads","window","causal")
+    data=defaultdict(lambda:defaultdict(dict))
+    grid=[(31,31,64,4,1,0,1),(65,65,128,1,4,0,1),(128,128,64,1,4,0,1),
+          (128,128,64,4,8,0,1),(257,257,128,1,4,0,1),(512,512,64,1,8,0,1),
+          (512,512,64,2,8,0,1),(1024,1024,64,1,4,0,1),(129,513,64,1,4,17,1),
+          (65,513,64,2,8,1,1),(65,129,64,2,4,0,0),(17,19,64,2,4,1,1)]
+    if quick:grid=[v for v in grid if v[0] in (31,128,17) or (v[0]==65 and v[1]==513)]
+    for row in csv.DictReader(Path(path).open(newline="")):
+        geom=tuple(row[k] for k in keys)
+        arm=(row["backend"],row["arm"],row["phase"])
+        rep=int(row["rep"]);ms=float(row["ms"])
+        assert math.isfinite(ms) and ms>0 and rep not in data[geom][arm]
+        assert 0<=int(row["staging_bytes"])<=4*1024*1024
+        assert int(row["failures"])==0
+        assert (int(row["sample_ns"])>0)==(row["joint_phase"] in ("jtpSample","jtpProbeSample"))
+        data[geom][arm][rep]=row
+    expected={(dt,str(t),str(n),str(m),str(w),str(g),str(win),str(c))
+              for dt in ("f32","f64") for n,m,w,g,t,win,c in grid}
+    assert set(data)==expected
+    result=[];torch_groups=[]
+    def median(rows,key="ms"):
+        return statistics.median(float(r[key]) for r in rows)
+    def paired(old,new,key="ms"):
+        assert len(old)==len(new)
+        return statistics.median(float(a[key])/float(b[key]) for a,b in zip(old,new) if float(b[key])>0)
+    def stats(rows):
+        return dict(samples=len(rows),median_ms=median(rows),min_ms=min(float(r["ms"]) for r in rows),
+                    max_ms=max(float(r["ms"]) for r in rows),
+                    schedules=sorted({r["schedule"]+"/"+r["layout"]+"/"+r["isa"] for r in rows}),
+                    median_query_ns=median(rows,"query_ns"),median_kv_ns=median(rows,"kv_ns"),
+                    probability_writes=sorted({int(r["pwrites"]) for r in rows}),
+                    producer_tiles=sorted({int(r["tiles"]) for r in rows}),
+                    native_delta_rows=sorted({int(r["delta_native"]) for r in rows}))
+    for geom,arms in sorted(data.items()):
+        g=dict(zip(keys,geom))
+        n,m,w,win,c,t=map(int,(g["context"],g["keys"],g["head_width"],g["window"],g["causal"],g["threads"]))
+        auto=n==m and n in (128,512) and w==64 and c==1 and win==0
+        spans=[(max(0,m-n+i+1-win) if c and win else 0,m-n+i+1 if c else m) for i in range(n)]
+        visible=4*sum(hi-lo for lo,hi in spans)
+        packed=4*sum(min(m,((hi+1)//2)*2)-(lo//2)*2 for lo,hi in spans)
+        live=4*sum((hi-1)//64-lo//64+1 for lo,hi in spans)
+        backends={b for b,a,p in arms if p=="fixed"}
+        assert backends and "backendAuto" not in backends
+        names=["groups-scalar","groups-native"]+([] if t==1 else ["rows-dense","rows-sparse","pairs-dense","pairs-sparse"])
+        expected_arms={(b,a,p) for b in backends for a in names for p in ("warm","fixed")}
+        if auto:expected_arms|={("backendAuto",a,p) for a in ("old","cyclic","ranked") for p in ("cold","stream")}
+        assert set(arms)==expected_arms
+        for (b,a,p),reps in arms.items():
+            assert set(reps)==set(range({"warm":2,"fixed":9,"cold":36,"stream":34}[p]))
+            for r in reps.values():
+                dense=a in ("old","rows-dense","pairs-dense")
+                scalar=a in ("old","groups-scalar")
+                assert int(r["delta_native"])==(0 if scalar else 4*n)
+                if r["schedule"]=="tbsSplit":
+                    want=4*n*m+(visible if r["layout"]=="tblRows" else 0) if dense else (visible if r["layout"]=="tblRows" else packed)
+                    tile_count=4*n*((m+63)//64) if dense else live
+                    assert int(r["pwrites"])==want and int(r["tiles"])==tile_count and int(r["empty_tiles"])==tile_count-live
+                else:
+                    assert int(r["pwrites"])==int(r["tiles"])==int(r["empty_tiles"])==0
+        fixed={};comparisons=[]
+        for b in sorted(backends):
+            rows={a:[arms[b,a,"fixed"][i] for i in range(9)] for a in names}
+            fixed.update({b+"/"+a:stats(v) for a,v in rows.items()})
+            for old,new in [("groups-scalar","groups-native")]+([] if t==1 else [("rows-dense","rows-sparse"),("pairs-dense","pairs-sparse")]):
+                x,y=rows[old],rows[new]
+                item=dict(backend=b,old=old,new=new,speedup=paired(x,y),old_ms=median(x),new_ms=median(y))
+                if old!="groups-scalar":
+                    item.update(producer_speedup=paired(x,y,"query_ns"),kv_speedup=paired(x,y,"kv_ns"),
+                                probability_writes_ratio=int(y[0]["pwrites"])/int(x[0]["pwrites"]),
+                                producer_tiles_ratio=int(y[0]["tiles"])/int(x[0]["tiles"]))
+                comparisons.append(item)
+        modes={}
+        if auto:
+            streams={}
+            for a in ("old","cyclic","ranked"):
+                cold=[arms["backendAuto",a,"cold"][i] for i in range(36)]
+                stream=[arms["backendAuto",a,"stream"][i] for i in range(34)]
+                trace=cold+stream
+                count=int(trace[0]["arms"])
+                assert count in (3,6)
+                initial=[r for r in trace if r["joint_phase"] in ("jtpWarmup","jtpSample")]
+                assert len(initial)==6*count
+                assert all(sum(int(r["executed"])==i for r in initial)==6 for i in range(count))
+                probes=[r for r in trace if r["joint_phase"] in ("jtpProbeWarmup","jtpProbeSample")]
+                rechecks=max(int(r["rechecks"]) for r in trace)
+                assert rechecks>=2 and len(probes)>=16
+                stable=[r for r in stream if r["joint_phase"]=="jtpSettled"]
+                assert stable
+                if a=="ranked":
+                    samples={i:[int(r["sample_ns"]) for r in initial if int(r["executed"])==i and r["joint_phase"]=="jtpSample"] for i in range(count)}
+                    incumbent=int(initial[-1]["chosen"])
+                    want=min((statistics.median(x/y for x,y in zip(samples[i],samples[0])),i)
+                             for i in range(count) if i!=incumbent)[1]
+                    assert int(probes[0]["challenger"])==want
+                    # At least the first two challengers cannot be repeats
+                    # unless the incumbent changes and the cycle exhausts.
+                    first_two=[r for r in probes if r["joint_phase"]=="jtpProbeWarmup" and int(r["probe_completed"])==1][:2]
+                    assert len(first_two)==2 and first_two[0]["challenger"]!=first_two[1]["challenger"]
+                modes[a]=dict(cold=stats(cold),stream=stats(stream),settled=stats(stable),probe=stats(probes),
+                              rechecks=rechecks,first_challenger=int(probes[0]["challenger"]))
+                streams[a]=stream
+                if a=="ranked":
+                    last=stable[-1]
+                    torch_groups.append(g|dict(backend="backendAuto",requested="tbsAuto",median_ms=median(stable),
+                                              schedule=last["schedule"],isa=last["isa"]))
+            modes["ranked_over_old_speedup"]=paired(streams["old"],streams["ranked"])
+            modes["ranked_over_cyclic_speedup"]=paired(streams["cyclic"],streams["ranked"])
+        result.append(g|dict(visible=visible,packed=packed,fixed=fixed,comparisons=comparisons,auto=modes))
+    torch={"status":"not requested (quick validation)"} if quick else optional_torch58(torch_groups,repetitions=9,max_context=1024)
+    print("Lot 61:",len(result),"geometries;",sum(len(v) for a in data.values() for v in a.values()),"validated samples")
+    return {"schema":1,"scope":"Same host paired fixed ISA and layout: scalar/native delta, dense/sparse staging. Probability writes are logical element stores including dense row initialization, not hardware traffic. Producer/consumer timings include barriers. Auto cyclic/ranked share new kernels; diagnostic recheck period 9 (production 64), two rechecks minimum. Torch compares separately timed settled square causal auto subset. No speed gate.",
+            "geometries":result,"torch":torch}
+
 def summarize_stage_trace(path):
     from decimal import Decimal as D, localcontext
     from typed_transformer_oracle import scalar_reference
@@ -650,7 +764,9 @@ def summarize_stage_trace(path):
             "stages":stages,"cross_entropy":ce}
 
 if __name__=="__main__":
-    report=(summarize_lot60 if sys.argv[3:]==["--lot60"] else
+    report=(summarize_lot61 if sys.argv[3:]==["--lot61"] else
+            (lambda path:summarize_lot61(path,quick=True)) if sys.argv[3:]==["--lot61-quick"] else
+            summarize_lot60 if sys.argv[3:]==["--lot60"] else
             (lambda path:summarize_lot60(path,quick=True)) if sys.argv[3:]==["--lot60-quick"] else
             summarize_stage_trace if sys.argv[3:]==["--stage-trace"] else
             summarize_lot59 if sys.argv[3:]==["--lot59"] else

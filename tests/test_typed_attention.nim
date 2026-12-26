@@ -582,6 +582,12 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
                 if supported and dy.strides[3]==1:
                   doAssert st.schedule==tbsSplit and st.stagingBytes==cap
                   doAssert st.layout==layout
+                  doAssert st.producerEmptyTiles==0 and st.producerTiles>0
+                  if layout==tblRows:doAssert st.stagingProbabilityWrites==visible
+                  else:doAssert st.stagingProbabilityWrites>=visible and st.stagingProbabilityWrites<=b*h*n*m
+                  if vw in [64,128]:doAssert st.deltaNativeRows==b*h*n
+                  else:doAssert st.deltaNativeRows==0
+                  doAssert st.deltaReplayRows==0
                   doAssert st.kvPairs*2+st.kvSingles==b*g*m
                   if layout==tblRows:doAssert st.kvPairs==0
                   else:
@@ -748,7 +754,7 @@ proc jointAndTails[F:SomeFloat](_:typedesc[F]) =
   let q=patterned([1,4,n,64],7,F);let k=patterned([1,1,n,64],9,F)
   let v=patterned([1,1,n,64],11,F);let gy=patterned([1,4,n,64],13,F)
   let legacy=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
-    backwardSchedule=tbsGroups,backwardScalarTails=true)).cache
+    backwardSchedule=tbsGroups,backwardScalarTails=true,backwardScalarDelta=true)).cache
   let adaptive=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
     backwardRecheckCalls=2)).cache
   let ctx=newExecutionContext(threads=4,backend=backendAuto,memoryLimit=32*1024*1024)
@@ -817,3 +823,54 @@ proc jointAndTails[F:SomeFloat](_:typedesc[F]) =
 
 jointAndTails(float32)
 jointAndTails(float64)
+
+# Deliberately reuse waves across an offset one-key window, odd pair endpoints
+# and an unreachable suffix. The bounds profile poisons the entire p/ds
+# allocation on each wave; any unintended consumer read becomes nonfinite.
+proc sparseStaging[F:SomeFloat](_:typedesc[F]) =
+  for (n,m,start,window,causal) in [(17,139,65,1,true),(17,139,63,3,true),
+      (17,139,119,7,true),(7,19,3,1,true),(17,139,-1,0,false)]:
+    let q=patterned([1,4,n,64],1,F);let k=patterned([1,2,m,64],2,F)
+    let v=patterned([1,2,m,64],3,F);let dy=tokenMajor(patterned([1,4,n,64],4,F))
+    let cap=2*4*n*min(64,m)*sizeof(F)
+    var visible=0
+    var packed=0
+    for i in 0..<n:
+      let hi=if causal:start+i+1 else:m
+      let lo=if causal and window>0:max(0,hi-window) else:0
+      visible+=4*(hi-lo)
+      packed+=4*(min(m,((hi+1) div 2)*2)-(lo div 2)*2)
+    for mode in [tgaCompensated,tgaNative]:
+      let ctx=newExecutionContext(threads=4,backend=backendAuto,memoryLimit=32*1024*1024)
+      withContext(ctx):
+        let refc=typedAttentionForward(q,k,v,typedAttentionConfig(causal,start,window,
+          gradientAccumulation=mode,backwardSchedule=tbsGroups,backwardScalarDelta=true)).cache
+        let expected=typedAttentionBackward(refc,dy)
+        let native=orderedAttentionDispatch(F is float64).queryGrad!=nil
+        for layout in [tblRows,tblPairs]:
+          var cfg=typedAttentionConfig(causal,start,window,gradientAccumulation=mode,
+            backwardSchedule=tbsSplit,backwardScratchBytes=cap,backwardLayout=layout,
+            backwardDenseStaging=true,backwardScalarDelta=true)
+          let dense=typedAttentionForward(q,k,v,cfg).cache
+          identicalSchedule(typedAttentionBackward(dense,dy),expected)
+          let old=lastTypedAttentionBackwardStats()
+          cfg.backwardDenseStaging=false;cfg.backwardScalarDelta=false
+          let sparse=typedAttentionForward(q,k,v,cfg).cache
+          for rep in 0..<2:
+            identicalSchedule(typedAttentionBackward(sparse,dy),expected)
+            let st=lastTypedAttentionBackwardStats()
+            if native:
+              doAssert st.schedule==tbsSplit and st.stagingBytes==old.stagingBytes
+              doAssert st.producerEmptyTiles==0
+              doAssert st.producerTiles<=old.producerTiles
+              doAssert st.stagingProbabilityWrites==(if layout==tblRows:visible else:packed)
+              doAssert old.stagingProbabilityWrites==(if layout==tblRows:4*n*m+visible else:4*n*m)
+              doAssert st.deltaNativeRows==4*n and old.deltaNativeRows==0
+            else:
+              doAssert st.stagingProbabilityWrites==0 and st.deltaNativeRows==0
+      ctx.shutdown()
+      doAssert ctx.memoryUsed==0
+  echo "Sparse masked staging, dense control, delta native parity and exact writes PASS"
+
+sparseStaging(float32)
+sparseStaging(float64)
