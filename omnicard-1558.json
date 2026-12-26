@@ -1,0 +1,86 @@
+{
+  "number": 1558,
+  "version": "13a4f9ecfe9246c51a2e08ea760ce9af5f341d22",
+  "commands": [
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-raw"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-trace"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-norm"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-lm"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-tuner",
+      "17"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-tuner",
+      "43"
+    ]
+  ],
+  "timeout_seconds": 3600,
+  "stop_on_error": false,
+  "redo": false
+}
