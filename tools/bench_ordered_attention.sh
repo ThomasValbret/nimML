@@ -8,7 +8,7 @@ nimml_proof_init
 out=build/ordered-attention/bench
 mkdir -p "$out"
 case "${1:-}" in
-  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode)
+  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode|lot67-norm|lot67-lm|lot67-profile)
     publish_lot64_proof() {
       local status=$?
       trap - EXIT
@@ -99,6 +99,19 @@ if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace || "${1:-}" == lot64-tr
   done
   exit 0
 fi
+# Keep instrumentation out of the binary used for latency comparisons.
+if [[ "${1:-}" == lot67-profile ]]; then
+  seed="${2:-17}"
+  [[ "$seed" =~ ^[0-9]{1,6}$ ]]
+  label="lot67-profile-$seed"
+  "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release -d:nimmlForwardProfile --passC:-O3 --passL:-lm \
+    "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" "--nimcache:$out/profile-cache" "-o:$out/profile-bench" tools/bench_ordered_attention.nim
+  "$out/profile-bench" --lot67-profile "$seed" | tee "$out/$label.csv"
+  nimml_proof_copy 3 "$out/$label.csv" "$label-cpu.csv"
+  python3 tools/ordered_attention_bench_report.py "$out/$label.csv" "$out/$label-summary.json" --lot67-profile
+  nimml_proof_copy 3 "$out/$label-summary.json" "$label-cpu-summary.json"
+  exit 0
+fi
 "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm \
   "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" "--nimcache:$out/cache" "-o:$out/bench" tools/bench_ordered_attention.nim
 case "${1:-forward}" in
@@ -142,7 +155,7 @@ case "${1:-forward}" in
     nimml_proof_copy 3 "$out/$mode.csv" "$mode-cpu.csv"
     python3 tools/ordered_attention_bench_report.py "$out/$mode.csv" "$out/$mode-summary.json" "--$mode"
     nimml_proof_copy 3 "$out/$mode-summary.json" "$mode-cpu-summary.json" ;;
-  lot65-small|lot65-decode|lot66-norm|lot66-decode)
+  lot65-small|lot65-decode|lot66-norm|lot66-decode|lot67-norm|lot67-lm)
     mode="$1"
     seed="${2:-17}"
     [[ "$seed" =~ ^[0-9]{1,6}$ ]]
