@@ -161,8 +161,9 @@ case "${1:-forward}" in
     [[ "$seed" =~ ^[0-9]{1,6}$ ]]
     label="$mode-$seed"
     "$out/bench" "--$mode" "$seed" | tee "$out/$label.csv"
-    python3 tools/ordered_attention_bench_report.py "$out/$label.csv" "$out/$label-summary.json" "--$mode"
+    # Preserve the raw benchmark even if the independent reporter rejects it.
     nimml_proof_copy 3 "$out/$label.csv" "$label-cpu.csv"
+    python3 tools/ordered_attention_bench_report.py "$out/$label.csv" "$out/$label-summary.json" "--$mode"
     nimml_proof_copy 3 "$out/$label-summary.json" "$label-cpu-summary.json" ;;
   lot64-norm|lot64-lm|lot64-tuner)
     mode="$1"
