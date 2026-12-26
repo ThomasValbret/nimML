@@ -55,12 +55,17 @@ type
   TypedBiasAdjoint*[F] = object
     key*:string
     upstream*:TensorOf[F] ## owned snapshot, opt-in diagnostic only
+  TypedOperatorAdjoint*[F] = object
+    key*,kind*:string
+    inputs*,outputs*:seq[TensorOf[F]]
   TypedLanguageBatch*[F] = object
     accepted*:bool
     sumLoss*:F
     tokens*:int
     logits*:TensorOf[F]
     biasAdjoints*:seq[TypedBiasAdjoint[F]] ## empty unless requested
+    when defined(nimmlOperatorTrace):
+      operatorAdjoints*:seq[TypedOperatorAdjoint[F]]
   TypedLanguageTrainResult*[F] = object
     batch*:TypedLanguageBatch[F]
     update*:TypedStepResult
@@ -415,32 +420,59 @@ proc affineVjp[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]];s:Affine;
   ensureFinite(result)
 
 proc normVjp[F:SomeFloat](m:TypedTransformer[F];s:Norm;cache:TypedNormCache[F];
-    g:TensorOf[F];grads:var seq[TensorOf[F]]):TensorOf[F] =
+    g:TensorOf[F];grads:var seq[TensorOf[F]];
+    operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):TensorOf[F] =
   let back=case m.cfg.gradientProducts
     of tgpNormResidual,tgpAccurateResidual:typedNormBackwardAccurate(cache,g,residualProjection=true)
     of tgpAccurate,tgpNormOnly:typedNormBackwardAccurate(cache,g)
     else:typedNormBackward(cache,g)
   if m.owners[s.gamma].isTrainable: stage(grads,s.gamma,back.dGamma)
   if m.owners[s.beta].isTrainable: stage(grads,s.beta,back.dBeta)
+  when defined(nimmlOperatorTrace):
+    if operatorTrace!=nil:
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.gamma].stableKey,kind:"norm",
+        inputs:normTraceInputs(cache) & @[g.to(F)],outputs: @[back.dx.to(F),back.dGamma.to(F),back.dBeta.to(F)]))
   back.dx
 
 proc blockVjp[F:SomeFloat](m:TypedTransformer[F];s:BlockSpec;r:seq[TypedRead[F]];
     tape:BlockTape[F];g:TensorOf[F];b,t:int;grads:var seq[TensorOf[F]];
-    biasTrace:ptr seq[TypedBiasAdjoint[F]]=nil):TensorOf[F] =
+    biasTrace:ptr seq[TypedBiasAdjoint[F]]=nil;
+    operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):TensorOf[F] =
   let c=m.cfg;let dh=c.d div c.heads
   let ga=affineVjp(m,r,s.down,tape.act,g,grads,biasTrace)
   let gp=activationVjp(ga,tape.pre,c.activation)
   let gn2=affineVjp(m,r,s.up,tape.h,gp,grads,biasTrace)
-  let gz=residual(g,normVjp(m,s.n2,tape.n2,gn2,grads))
+  let n2=normVjp(m,s.n2,tape.n2,gn2,grads,operatorTrace)
+  let gz=residual(g,n2)
+  when defined(nimmlOperatorTrace):
+    if operatorTrace!=nil:
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.up.w].stableKey,kind: $c.activation,
+        inputs: @[tape.pre.to(F),ga.to(F)],outputs: @[gp.to(F)]))
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.n2.gamma].stableKey,kind:"residual2",
+        inputs: @[g.to(F),n2.to(F)],outputs: @[gz.to(F)]))
   let gm=affineVjp(m,r,s.o,tape.merged,gz,grads,biasTrace)
-  let da=typedAttentionBackward(tape.attention,headView(gm,b,t,c.heads,dh))
+  let attentionUpstream=headView(gm,b,t,c.heads,dh)
+  let da=typedAttentionBackward(tape.attention,attentionUpstream)
+  when defined(nimmlOperatorTrace):
+    if operatorTrace!=nil:
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.o.w].stableKey,kind:"attention",
+        inputs:attentionTraceInputs(tape.attention) & @[attentionUpstream.to(F)],
+        outputs: @[da.dq.to(F),da.dk.to(F),da.dv.to(F)]))
   let dq=mergeHeads(da.dq);let dk=mergeHeads(da.dk);let dv=mergeHeads(da.dv)
   rotate(dq,b,t,c.heads,dh,0,F(c.ropeBase),true)
   rotate(dk,b,t,c.kvHeads,dh,0,F(c.ropeBase),true)
   let aq=affineVjp(m,r,s.q,tape.a,dq,grads,biasTrace)
   let ak=affineVjp(m,r,s.k,tape.a,dk,grads,biasTrace)
   let av=affineVjp(m,r,s.v,tape.a,dv,grads,biasTrace)
-  result=residual(gz,normVjp(m,s.n1,tape.n1,residualGradient3(aq,ak,av,c.gradientAccumulation),grads))
+  let joined=residualGradient3(aq,ak,av,c.gradientAccumulation)
+  let n1=normVjp(m,s.n1,tape.n1,joined,grads,operatorTrace)
+  result=residual(gz,n1)
+  when defined(nimmlOperatorTrace):
+    if operatorTrace!=nil:
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.n1.gamma].stableKey,kind:"residual3",
+        inputs: @[aq.to(F),ak.to(F),av.to(F)],outputs: @[joined.to(F)]))
+      operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.n1.gamma].stableKey,kind:"residual2",
+        inputs: @[gz.to(F),n1.to(F)],outputs: @[result.to(F)]))
 
 proc predict*[F:SomeFloat](m:TypedTransformer[F]; x:TensorOf[F]):TensorOf[F] =
   if m==nil: invalid("nil typed Transformer")
@@ -510,11 +542,13 @@ proc predict*[F:SomeFloat](m:TypedLanguageModel[F];ids:TokenIds):TensorOf[F] =
   y
 
 proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:TokenIds;
-    lossScale=1.0;captureBiasAdjoints=false):TypedLanguageBatch[F] =
+    lossScale=1.0;captureBiasAdjoints=false;captureOperatorAdjoints:static bool=false):TypedLanguageBatch[F] =
   ## SUM token CE, no implicit shifting, padding or division. Stage every
   ## gradient incl. tied embedding/head before committing any owner.
   ## Optional diagnostics snapshot each affine bias upstream before its
   ## reduction; normal execution holds no extra activation tensors.
+  when captureOperatorAdjoints:
+    static:doAssert defined(nimmlOperatorTrace),"requires -d:nimmlOperatorTrace"
   checkIds(m,ids);checkIds(m,labels)
   if ids.shape!=labels.shape or not finite(F(lossScale)) or F(lossScale)<=F(0):
     invalid("typed LM labels/loss scale")
@@ -534,9 +568,13 @@ proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:Tok
       var grads=newSeq[TensorOf[F]](m.body.owners.len)
       let trace=if captureBiasAdjoints:addr batch.biasAdjoints else:nil
       let gn=affineVjp(m.body,r,m.head,fw.finalX,g,grads,trace)
-      var dx=normVjp(m.body,m.finalNorm,fw.norm,gn,grads)
+      when captureOperatorAdjoints:
+        let operatorTrace=addr batch.operatorAdjoints
+      else:
+        let operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil
+      var dx=normVjp(m.body,m.finalNorm,fw.norm,gn,grads,operatorTrace)
       for i in countdown(m.body.blocks.high,0):
-        dx=blockVjp(m.body,m.body.blocks[i],r,fw.tapes[i],dx,b,t,grads,trace)
+        dx=blockVjp(m.body,m.body.blocks[i],r,fw.tapes[i],dx,b,t,grads,trace,operatorTrace)
         fw.tapes[i]=BlockTape[F]()
       if m.body.owners[m.embedding].isTrainable:
         # Adopt the head-owned gradient if tied, otherwise allocate once.
@@ -544,7 +582,9 @@ proc accumulateLanguageLoss*[F:SomeFloat](m:TypedLanguageModel[F];ids,labels:Tok
         accumulateEmbeddingRows(grads[m.embedding],dx,ids.data,m.body.cfg.gradientAccumulation)
       batch.accepted=finite(batch.sumLoss) and commitReadGradients(r,grads))
   except TypedNumericalError: batch.accepted=false
-  if not batch.accepted:batch.biasAdjoints.setLen(0)
+  if not batch.accepted:
+    batch.biasAdjoints.setLen(0)
+    when defined(nimmlOperatorTrace):batch.operatorAdjoints.setLen(0)
   batch
 
 proc checkBinding[F](m:TypedLanguageModel[F]; o:TypedOptimizer; clean:bool) =

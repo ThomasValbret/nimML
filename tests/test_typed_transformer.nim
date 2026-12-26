@@ -9,6 +9,8 @@ import nimml/ops/[typed_attention,typed_reduce]
 
 let cases=parseFile("tests/fixtures/typed_transformer.json")
 var obs=newJArray()
+when defined(nimmlOperatorTrace):
+  var operatorObs=newJArray()
 var counts:array[2,int]
 var maxima:array[2,float64]
 var gradCounts:array[2,int]
@@ -83,6 +85,17 @@ proc traceJson[F:SomeFloat](batch:TypedLanguageBatch[F]):JsonNode =
   for stage in batch.biasAdjoints:
     result.add(%*{"key":stage.key,"shape":stage.upstream.shape,"upstream":asJson(stage.upstream)})
 
+when defined(nimmlOperatorTrace):
+  proc recordOperators[F:SomeFloat](name,policy:string;batch:TypedLanguageBatch[F];blocks:int) =
+    doAssert batch.operatorAdjoints.len==1+7*blocks
+    var records=newJArray()
+    for stage in batch.operatorAdjoints:
+      var inputs,outputs=newJArray()
+      for t in stage.inputs:inputs.add(%*{"shape":t.shape,"values":asJson(t)})
+      for t in stage.outputs:outputs.add(%*{"shape":t.shape,"values":asJson(t)})
+      records.add(%*{"key":stage.key,"kind":stage.kind,"inputs":inputs,"outputs":outputs})
+    operatorObs.add(%*{"name":name,"policy":policy,"records":records})
+
 proc qualify[F:SomeFloat](_:typedesc[F]) =
   for c in cases:
     let name=c["name"].getStr();let b=c["b"].getInt();let t=c["t"].getInt()
@@ -93,8 +106,9 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
     let r=c["oracle"];let sr=c["stackOracle"]
     let pred=m.predict(ids)
     check(pred,r["output"],name & " LM inference")
-    let loss=m.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64))
+    let loss=m.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64),captureOperatorAdjoints=(defined(nimmlOperatorTrace) and F is float64))
     doAssert loss.accepted and loss.tokens==b*t
+    when defined(nimmlOperatorTrace) and F is float64:recordOperators(name,"tgpRounded",loss,c["blocks"].len)
     when F is float64:doAssert loss.biasAdjoints.len>0
     else:doAssert loss.biasAdjoints.len==0
     check(loss.logits,r["output"],name & " LM train output")
@@ -124,8 +138,9 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
           inc gradCounts[idx];gradAbs[idx]+=ea;gradNativeAbs[idx]+=eb
           gradMax[idx]=max(gradMax[idx],ea);gradNativeMax[idx]=max(gradNativeMax[idx],eb)
     let accurate=build(c,F,products=tgpAccurate).model
-    let preciseLoss=accurate.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64))
+    let preciseLoss=accurate.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64),captureOperatorAdjoints=(defined(nimmlOperatorTrace) and F is float64))
     doAssert preciseLoss.accepted
+    when defined(nimmlOperatorTrace) and F is float64:recordOperators(name,"tgpAccurate",preciseLoss,c["blocks"].len)
     doAssert asJson(preciseLoss.logits)==asJson(pred)
     var accurateGrads=newJObject()
     for p in accurate.parameters:
@@ -148,8 +163,9 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
     var ablations=newJObject()
     for policy in [tgpAffineOnly,tgpNormOnly,tgpNormResidual,tgpAccurateResidual]:
       let isolated=build(c,F,products=policy).model
-      let isolatedLoss=isolated.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64))
+      let isolatedLoss=isolated.accumulateLanguageLoss(ids,labels,captureBiasAdjoints=(F is float64),captureOperatorAdjoints=(defined(nimmlOperatorTrace) and F is float64))
       doAssert isolatedLoss.accepted and asJson(isolatedLoss.logits)==asJson(pred)
+      when defined(nimmlOperatorTrace) and F is float64:recordOperators(name,$policy,isolatedLoss,c["blocks"].len)
       var isolatedGrads=newJObject()
       for p in isolated.parameters:
         if p.isTrainable:
@@ -468,3 +484,6 @@ proc realContractTuning[F:SomeFloat](_:typedesc[F]) =
 
 realContractTuning(float32)
 realContractTuning(float64)
+
+when defined(nimmlOperatorTrace):
+  if paramCount()>0:writeFile(paramStr(1) & ".operators.json",$operatorObs & "\n")

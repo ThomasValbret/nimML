@@ -25,6 +25,7 @@ type
   TypedGradientAccumulation* = enum tgaCompensated, tgaNative
   TypedAttentionBackwardSchedule* = enum tbsAuto, tbsGroups, tbsSplit
   TypedAttentionBackwardLayout* = enum tblAuto,tblRows,tblPairs
+  TypedAttentionStaging* = enum tasAuto,tasRectangular,tasCompact
   TypedAttentionBackwardTuning* = enum tbtAdaptive,tbtLegacy,tbtJointCyclic
   TypedAttentionJointPhase* = enum jtpBypass,jtpWarmup,jtpSample,jtpSettled,jtpProbeWarmup,jtpProbeSample,jtpAbandoned,jtpFull
   TypedAttentionJointStats* = object
@@ -53,6 +54,8 @@ type
     scheduleTuning*:TypedAttentionScheduleStats
     jointTuning*:TypedAttentionJointStats
     stagingBytes*,waves*,queryChunks*,kvChunks*:int
+    compactStaging*,fullSpanStaging*:bool ## actual path, not requested
+    kvSkippedKeys*:int ## keys whose entire owner interval is masked
     layout*:TypedAttentionBackwardLayout ## actual split layout; rows on group fallback
     kvPairs*,kvSingles*:int ## disjoint key-owner calls (not number of lanes)
     kvVectorKeys*,kvScalarKeys*:int ## keys covered by vector/scalar portions, including masked keys
@@ -80,6 +83,7 @@ type
     backwardScalarTails*:bool ## diagnostic: use historical scalar score/dP tails
     backwardDenseStaging*:bool ## diagnostic: initialize the entire masked wave
     backwardScalarDelta*:bool ## diagnostic: use historical scalar dY dot Y
+    backwardStaging*:TypedAttentionStaging ## auto compacts narrow windows; rectangular preserves lot 61
   AttentionSum[F] = object
     total, correction: F
   AttentionShape[F] = object
@@ -95,6 +99,7 @@ type
     backwardRecheckCalls:int
     backwardScalarTails:bool
     backwardDenseStaging,backwardScalarDelta:bool
+    backwardStaging:TypedAttentionStaging
   TypedAttentionCache*[F] = ref object
     q,k,v,y,stats: TensorOf[F]
     shape: AttentionShape[F]
@@ -138,12 +143,12 @@ proc typedAttentionConfig*(causal = false; queryStart = -1; window = 0;
     scale = 0.0; kernel=takAuto; gradientAccumulation=tgaCompensated;
     backwardSchedule=tbsAuto; backwardScratchBytes=0; backwardLayout=tblAuto;
     backwardTuning=tbtAdaptive; backwardRecheckCalls=0; backwardScalarTails=false;
-    backwardDenseStaging=false; backwardScalarDelta=false): TypedAttentionConfig =
+    backwardDenseStaging=false; backwardScalarDelta=false; backwardStaging=tasAuto): TypedAttentionConfig =
   TypedAttentionConfig(causal:causal,queryStart:queryStart,window:window,scale:scale,
     kernel:kernel,gradientAccumulation:gradientAccumulation,backwardSchedule:backwardSchedule,
     backwardScratchBytes:backwardScratchBytes,backwardLayout:backwardLayout,
     backwardTuning:backwardTuning,backwardRecheckCalls:backwardRecheckCalls,backwardScalarTails:backwardScalarTails,
-    backwardDenseStaging:backwardDenseStaging,backwardScalarDelta:backwardScalarDelta)
+    backwardDenseStaging:backwardDenseStaging,backwardScalarDelta:backwardScalarDelta,backwardStaging:backwardStaging)
 
 proc add[F](s: var AttentionSum[F]; x: F) {.inline.} =
   let t=s.total+x
@@ -187,7 +192,7 @@ proc shapeFor[F:SomeFloat](q:TensorOf[F]; batch,groups,keys,dk,dv:int;
     queries:q.shape[2],keys:keys,dk:dk,dv:dv,causal:config.causal,window:config.window,kernel:config.kernel,gradientAccumulation:config.gradientAccumulation,
     backwardSchedule:config.backwardSchedule,backwardScratchBytes:config.backwardScratchBytes,backwardLayout:config.backwardLayout,backwardTuning:config.backwardTuning,
     backwardRecheckCalls:config.backwardRecheckCalls,backwardScalarTails:config.backwardScalarTails,
-    backwardDenseStaging:config.backwardDenseStaging,backwardScalarDelta:config.backwardScalarDelta)
+    backwardDenseStaging:config.backwardDenseStaging,backwardScalarDelta:config.backwardScalarDelta,backwardStaging:config.backwardStaging)
   if config.causal:
     result.start=if config.queryStart == -1: keys-result.queries else: config.queryStart
     if result.start<0 or result.start>=keys or result.queries>keys-result.start:
@@ -743,8 +748,28 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   # Explicit split is a benchmark/diagnostic request, not permission to exceed
   # the cap, recurse into a pool job, or allocate an unbounded score matrix.
   let capacity=parallelCapacity()
+  # A pair's union is at most window+1 query positions. Reserve a
+  # bounded constant panel per key, avoiding prefix tables, heap metadata
+  # and index loads. A group's active head stride is its exact interval,
+  # while the reserved panel stride is the upper bound. Only compact
+  # narrow windows are admitted automatically; explicit rectangular mode
+  # freezes the historical policy/geometry for reproducible controls.
+  let panelQueries=if s.window>0:min(s.queries,min(s.window,s.queries)+ord(s.window<s.queries)) else:s.queries
+  let compact=s.causal and s.window>0 and not s.backwardDenseStaging and
+    resolved.kvCompact!=nil and resolved.kvCompactPair!=nil and
+    (s.backwardStaging==tasCompact or
+      (s.backwardStaging==tasAuto and panelQueries<=s.queries div 2))
+  let fullSpan=not s.causal and not s.backwardDenseStaging and s.backwardStaging!=tasRectangular
+  let activeLo=if compact:max(0,s.start+1-s.window) else:0
+  let activeHi=if compact:s.start+s.queries else:s.keys
+  # Preserve absolute tile boundaries, including a partial final tile.
+  # Skip wholly unreachable waves; dQ delta/final correction use the
+  # first/last ACTUAL wave, not key indices 0 and Tk.
+  let waveStart=if compact:(activeLo div tile)*tile else:0
+  let waveLimit=if compact:activeHi+min(s.keys-activeHi,(tile-activeHi mod tile) mod tile) else:s.keys
+  let panelRows=if compact:numel([s.batch,s.heads,panelQueries]) else:rows
   let autoSplit=capacity>=2 and groups<=capacity div 2 and rows>=capacity*4 and
-    work>=1_000_000.0 and span>=32 and span>=s.keys div 4
+    ((compact and work>=262144.0) or (work>=1_000_000.0 and span>=32 and span>=s.keys div 4))
   # Pair-packed staging has the same payload cap and wave length as rows.
   # Auto calibrates all three real VJPs for the eligible dense geometry.
   # Explicit split without a layout override retains the historical layout.
@@ -753,7 +778,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     s.keys>=128 and min(s.dk,s.dv)>=64
   var pairLayout=fixedLayout==tblPairs
   var staging:Storage[F]
-  var slots=0
+  var slots,plane=0
   var scheduleTrial:ScheduleTicket
   var jointTrial:JointTicket
   var jointActive=false
@@ -768,15 +793,15 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     if mem.limit>0 and mem.used!=nil:
       cap=max(0,min(cap,mem.limit-mem.used[].load()-DefaultAlign-sizeof(pointer)))
     # Divide before multiplying: even adversarial shapes cannot overflow.
-    let maxSlots=cap div (2*sizeof(F)) div rows
+    let maxSlots=cap div (2*sizeof(F)) div panelRows
     if maxSlots>=tile:
-      let tiles=min(1+(s.keys-1) div tile,maxSlots div tile)
+      let tiles=min(1+(waveLimit-waveStart-1) div tile,maxSlots div tile)
       let candidate=tiles*tile
       var wantSplit=s.backwardSchedule==tbsSplit
       if s.backwardSchedule==tbsAuto:
         let key:ScheduleKey=[ord(F is float64),ord(comp),ord(resolved.isa),s.batch,s.heads,s.groups,
           s.queries,s.keys,s.dk,s.dv,s.start,s.window,ord(s.causal),upstream.strides[0],
-          upstream.strides[1],upstream.strides[2],capacity,candidate,ord(orderedTuningAllowed()),2*ord(fixedLayout)+ord(threeWay),ord(s.backwardScalarTails)+2*ord(s.backwardDenseStaging)+4*ord(s.backwardScalarDelta)]
+          upstream.strides[1],upstream.strides[2],capacity,candidate,ord(orderedTuningAllowed()),2*ord(fixedLayout)+ord(threeWay),ord(s.backwardScalarTails)+2*ord(s.backwardDenseStaging)+4*ord(s.backwardScalarDelta)+8*ord(s.backwardStaging)+24*ord(compact)]
         if threeWay and s.backwardTuning!=tbtLegacy:
           jointActive=true
           let narrow=resolved.isa==isaAvx512Fma and orderedTuningAllowed() and
@@ -796,11 +821,14 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
           pairLayout=scheduleTrial.layout==tblPairs
       if wantSplit:
         slots=candidate
+        # The final partial wave has no padding requirement for compact
+        # panels (the odd last key uses the singleton kernel).
+        plane=panelRows*(if compact:min(slots,waveLimit-waveStart) else:slots)
         try:
-          staging=newStorage[F](2*rows*slots,zeroed=false,countAllocation=false)
+          staging=newStorage[F](2*plane,zeroed=false,countAllocation=false)
         except MemoryLimitError:
           # A concurrent context reservation may have consumed the headroom.
-          slots=0
+          slots=0;plane=0
   let split=slots>0
   let kc=if comp and not split:zerosOf[F]([groups,tile,s.dk]) else:nil
   let vc=if comp and not split:zerosOf[F]([groups,tile,s.dv]) else:nil
@@ -812,7 +840,8 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     let key:OrderedTuneKey=[(if split:3+slots+(if pairLayout:TypedAttentionScratchLimit else:0) else:1)+
       (if s.backwardScalarTails:2*TypedAttentionScratchLimit else:0)+
       (if s.backwardDenseStaging:4*TypedAttentionScratchLimit else:0)+
-      (if s.backwardScalarDelta:8*TypedAttentionScratchLimit else:0),ord(F is float64),ord(comp),s.batch,s.heads,s.groups,
+      (if s.backwardScalarDelta:8*TypedAttentionScratchLimit else:0)+
+      ord(s.backwardStaging)*16*TypedAttentionScratchLimit+ord(compact)*48*TypedAttentionScratchLimit,ord(F is float64),ord(comp),s.batch,s.heads,s.groups,
       s.queries,s.keys,s.dk,s.dv,s.start,s.window,ord(s.causal),
       upstream.strides[0],upstream.strides[1],upstream.strides[2],parallelCapacity()]
     trial=beginOrderedTune(key,resolved.isa,orderedTuningAllowed())
@@ -843,7 +872,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   var queryNs,kvNs:int64
   if split:
     let pp=staging.data
-    let dsp=cast[ptr UncheckedArray[F]](addr pp[rows*slots])
+    let dsp=cast[ptr UncheckedArray[F]](addr pp[plane])
     # Each pair is a compact [rows,2] panel. A sole trailing slot (only
     # possible for a sub-tile odd key count) is [rows,1]. No padding.
     template pairStep(off: int):int = min(2,slots-(off div 2)*2)
@@ -853,14 +882,25 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     let gbs=upstream.strides[0];let ghs=upstream.strides[1];let gis=upstream.strides[2]
     let sp=stats.basePtr
     let groupRows=share*s.queries
+    let panelGroupRows=share*panelQueries
+    # Inverse of keyRange: queries whose mask can see one or both keys.
+    # All bounds are nonnegative and clamped without adding window to Tk.
+    template ownerFirst(key:int):int = (if s.causal:clamp(key-s.start,0,s.queries) else:0)
+    template ownerLast(lastKey:int):int =
+      (if s.causal and s.window>0:
+        clamp(lastKey+min(s.window-1,s.keys-1-lastKey)-s.start+1,0,s.queries)
+       else:s.queries)
+    template panelAt(row,off,step,i,firstI,active:int):int =
+      (off div step)*step*panelRows+(row div groupRows)*panelGroupRows*step+
+        (((row mod groupRows) div s.queries)*active+i-firstI)*step
     var failures=newSeq[uint8](rows)
     let rp=cast[ptr UncheckedArray[uint8]](addr failures[0])
-    var waveBase=0
-    while waveBase<s.keys:
+    var waveBase=waveStart
+    while waveBase<waveLimit:
       let base=waveBase
-      let length=min(slots,s.keys-base)
+      let length=min(slots,waveLimit-base)
       let finish=base+length
-      let waveWork=work*float64(length)/float64(s.keys)
+      let waveWork=work*float64(length)/float64(waveLimit-waveStart)
       when defined(nimmlAttentionPoisonStaging):
         for z in 0..<staging.len:pp[z]=F(NaN)
       var phaseChunks:Atomic[int]
@@ -877,10 +917,10 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
           let group=row div groupRows
           let qi=row*s.dk
           let gi=(row div (s.heads*s.queries))*gbs+((row div s.queries) mod s.heads)*ghs+i*gis
-          if base==0:
+          if base==waveStart:
             dp[row]=backwardDelta(dispatch,gy,yp,gi,row*s.dv,1,s.dv,s.backwardScalarDelta,counts)
             if not finite(dp[row]):rp[row]=1;continue
-          let offset=row*slots
+          let offset=if compact:0 else:row*slots
           if s.backwardDenseStaging and not pairLayout:
             zeroMem(addr pp[offset],length*sizeof(F))
             counts.pwrites+=length
@@ -891,7 +931,41 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
           # consumers visit its union: initialize at most the two partner
           # positions just outside the active interval. No other masked
           # staging cell can be read, even when the wave is reused.
-          var blockBase=if s.backwardDenseStaging:base
+          # Unmasked attention is a separate producer loop, not a series
+          # of dynamic mask tests inside every tile. Row storage writes
+          # directly into the wave; pair storage has only the required
+          # transpose and preserves the zero-probability ds guard.
+          if fullSpan:
+            var j=base
+            while j<finish:
+              let count=min(tile,finish-j)
+              let ki=(group*s.keys+j)*s.dk;let vi=(group*s.keys+j)*s.dv
+              let prob=if pairLayout:addr localP[0] else:addr pp[offset+j-base]
+              let ds=if pairLayout:addr localDS[0] else:addr dsp[offset+j-base]
+              if not backwardProbabilities(dispatch,qp,kp,vp,gy,qi,ki,vi,gi,1,s.dk,s.dv,count,
+                  s.scale,peak,mass,dp[row],cast[ptr UncheckedArray[F]](prob),
+                  cast[ptr UncheckedArray[F]](ds),counts):
+                rp[row]=1;break
+              dispatch.queryGrad(addr dqp[qi],(if comp:addr cqp[qi] else:nil),addr kp[ki],
+                prob,ds,int64(count),int64(s.dk))
+              if s.dk>=dispatch.lanes:inc counts.uv
+              if s.dk mod dispatch.lanes!=0 or s.dk<dispatch.lanes:inc counts.us
+              inc counts.tiles;counts.pwrites+=count
+              if pairLayout:
+                var t=0
+                var at=(j-base)*rows+row*2
+                while t+1<count:
+                  pp[at]=localP[t];pp[at+1]=localP[t+1]
+                  if localP[t]!=F(0):dsp[at]=localDS[t]
+                  if localP[t+1]!=F(0):dsp[at+1]=localDS[t+1]
+                  at+=2*rows;t+=2
+                if t<count:
+                  let tail=pairAt(row,j-base+t)
+                  pp[tail]=localP[t]
+                  if localP[t]!=F(0):dsp[tail]=localDS[t]
+              j+=count
+          var blockBase=if fullSpan:finish
+                        elif s.backwardDenseStaging:base
                         elif visibleLo<visibleHi:base+((visibleLo-base) div tile)*tile
                         else:finish
           let blockLimit=if s.backwardDenseStaging:finish else:visibleHi
@@ -905,8 +979,8 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
               if not pairLayout:counts.pwrites+=count
               let ki=(group*s.keys+j)*s.dk;let vi=(group*s.keys+j)*s.dv
               let at=offset+j-base
-              let prob=if pairLayout:addr localP[j-blockBase] else:addr pp[at]
-              let ds=if pairLayout:addr localDS[j-blockBase] else:addr dsp[at]
+              let prob=if pairLayout or compact:addr localP[j-blockBase] else:addr pp[at]
+              let ds=if pairLayout or compact:addr localDS[j-blockBase] else:addr dsp[at]
               if not backwardProbabilities(dispatch,qp,kp,vp,gy,qi,ki,vi,gi,1,s.dk,s.dv,count,
                   s.scale,peak,mass,dp[row],cast[ptr UncheckedArray[F]](prob),
                   cast[ptr UncheckedArray[F]](ds),counts):
@@ -915,6 +989,14 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
                 prob,ds,int64(count),int64(s.dk))
               if s.dk>=dispatch.lanes:inc counts.uv
               if s.dk mod dispatch.lanes!=0 or s.dk<dispatch.lanes:inc counts.us
+            if compact and not pairLayout:
+              for t in j-blockBase..<j-blockBase+count:
+                let off=blockBase-base+t
+                let firstI=ownerFirst(base+off)
+                let active=ownerLast(base+off)-firstI
+                let at=panelAt(row,off,1,i,firstI,active)
+                pp[at]=localP[t]
+                if localP[t]!=F(0):dsp[at]=localDS[t]
             if pairLayout:
               # A complete pair is two adjacent weights; compute its
               # panel address once and walk panels at a constant stride.
@@ -926,19 +1008,33 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
                 if t<j-blockBase:localP[t]=F(0)
                 if stop>j-blockBase+count:localP[stop-1]=F(0)
               counts.pwrites+=stop-t
-              var at=(blockBase-base+t)*rows+row*2
-              while t+1<stop:
-                pp[at]=localP[t];pp[at+1]=localP[t+1]
-                # Masked / underflowed probabilities never read ds.
-                if localP[t]!=F(0):dsp[at]=localDS[t]
-                if localP[t+1]!=F(0):dsp[at+1]=localDS[t+1]
-                at+=2*rows;t+=2
-              if t<stop:
-                let tail=pairAt(row,blockBase-base+t)
-                pp[tail]=localP[t]
-                if localP[t]!=F(0):dsp[tail]=localDS[t]
+              if compact:
+                while t<stop:
+                  let off=blockBase-base+t
+                  let step=min(2,length-off)
+                  let firstI=ownerFirst(base+off)
+                  let active=ownerLast(base+off+step-1)-firstI
+                  let at=panelAt(row,off,step,i,firstI,active)
+                  pp[at]=localP[t]
+                  if localP[t]!=F(0):dsp[at]=localDS[t]
+                  if step==2:
+                    pp[at+1]=localP[t+1]
+                    if localP[t+1]!=F(0):dsp[at+1]=localDS[t+1]
+                  t+=step
+              else:
+                var at=(blockBase-base+t)*rows+row*2
+                while t+1<stop:
+                  pp[at]=localP[t];pp[at+1]=localP[t+1]
+                  # Masked / underflowed probabilities never read ds.
+                  if localP[t]!=F(0):dsp[at]=localDS[t]
+                  if localP[t+1]!=F(0):dsp[at+1]=localDS[t+1]
+                  at+=2*rows;t+=2
+                if t<stop:
+                  let tail=pairAt(row,blockBase-base+t)
+                  pp[tail]=localP[t]
+                  if localP[t]!=F(0):dsp[tail]=localDS[t]
             blockBase=blockEnd
-          if comp and finish==s.keys and rp[row]==0:
+          if comp and finish==waveLimit and rp[row]==0:
             for z in qi..<qi+s.dk:dqp[z]+=cqp[z]
         discard sv.fetchAdd(counts.sv,moRelaxed);discard ss.fetchAdd(counts.ss,moRelaxed)
         discard sr.fetchAdd(counts.sr,moRelaxed);discard pv.fetchAdd(counts.pv,moRelaxed)
@@ -959,44 +1055,59 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
       # Consumers own disjoint keys, visit original head/query order, and
       # finalize corrections in registers. Barrier above publishes staging;
       # barrier below permits reuse. No additional score/dP/exp evaluations.
-      let owners=if pairLayout:1+(length-1) div 2 else:length
-      parallelForWork(groups*owners,waveWork,proc(first,last:int) {.gcsafe.} =
-        for task in first..<last:
-          let local=task mod owners
-          let owner=if local mod 2==0:local div 2 else:owners-1-local div 2
-          let off=if pairLayout:owner*2 else:owner
-          let paired=pairLayout and off+1<length
-          let group=task div owners
-          let key=base+off
-          let row=group*groupRows
-          let ki=(group*s.keys+key)*s.dk;let vi=(group*s.keys+key)*s.dv
-          # Each key keeps its exact query order. The pair visits only
-          # the union of the two causal/window intervals, skipping p=0.
-          let lastKey=key+ord(paired)
-          let firstI=if s.causal:clamp(key-s.start,0,s.queries) else:0
-          let lastI=if s.causal and s.window>0:
-            clamp(lastKey+min(s.window-1,s.keys-1-lastKey)-s.start+1,0,s.queries)
-            else:s.queries
-          let at=if pairLayout:pairAt(row,off) else:row*slots+off
-          let step=if pairLayout:pairStep(off) else:slots
-          let kernel=if paired:dispatch.kvPairGrad else:dispatch.kvGrad
-          kernel(addr dkp[ki],addr dvp[vi],addr qp[row*s.dk],addr gy[(group div s.groups)*gbs+(group mod s.groups)*share*ghs],
-            addr pp[at],addr dsp[at],int64(groupRows),int64(s.dk),
-            int64(s.dv),int64(step),int64(s.queries),int64(firstI),int64(lastI),
-            int64(ghs),int64(gis),cint(comp))
-        discard phaseChunks.fetchAdd(1,moRelaxed)
-      )
+      let ownerWidth=if pairLayout:2 else:1
+      let ownerLo=if compact:max(0,activeLo-base) div ownerWidth else:0
+      let ownerHi=if compact:1+(min(length,activeHi-base)-1) div ownerWidth else:1+(length-1) div ownerWidth
+      let owners=max(0,ownerHi-ownerLo)
+      if owners>0:
+        parallelForWork(groups*owners,waveWork,proc(first,last:int) {.gcsafe.} =
+          for task in first..<last:
+            let local=task mod owners
+            let owner=ownerLo+(if local mod 2==0:local div 2 else:owners-1-local div 2)
+            let off=owner*ownerWidth
+            let paired=pairLayout and off+1<length
+            let group=task div owners
+            let key=base+off
+            let row=group*groupRows
+            let ki=(group*s.keys+key)*s.dk;let vi=(group*s.keys+key)*s.dv
+            let firstI=ownerFirst(key)
+            let lastI=ownerLast(key+ord(paired))
+            let gOffset=(group div s.groups)*gbs+(group mod s.groups)*share*ghs
+            if compact:
+              # Owners are clipped to the union of visible keys; no empty
+              # panel is submitted. The exact head stride of Q/dY differs
+              # from the compact probability panel stride.
+              let active=lastI-firstI
+              doAssert active>0 and active<=panelQueries
+              let step=1+ord(paired)
+              let at=panelAt(row,off,step,firstI,firstI,active)
+              let kernel=if paired:dispatch.kvCompactPair else:dispatch.kvCompact
+              kernel(addr dkp[ki],addr dvp[vi],addr qp[(row+firstI)*s.dk],addr gy[gOffset+firstI*gis],
+                addr pp[at],addr dsp[at],int64(share*active),int64(s.dk),int64(s.dv),int64(step),
+                int64(active),int64(s.queries*s.dk),int64(ghs),int64(gis),cint(comp))
+            else:
+              let at=if pairLayout:pairAt(row,off) else:row*slots+off
+              let step=if pairLayout:pairStep(off) else:slots
+              let kernel=if paired:dispatch.kvPairGrad else:dispatch.kvGrad
+              kernel(addr dkp[ki],addr dvp[vi],addr qp[row*s.dk],addr gy[gOffset],
+                addr pp[at],addr dsp[at],int64(groupRows),int64(s.dk),
+                int64(s.dv),int64(step),int64(s.queries),int64(firstI),int64(lastI),
+                int64(ghs),int64(gis),cint(comp))
+          discard phaseChunks.fetchAdd(1,moRelaxed)
+        )
       kvNs+=(getMonoTime()-kStart).inNanoseconds
       kvChunks+=phaseChunks.load(moRelaxed)
       if pairLayout:
-        kvPairs+=groups*(length div 2)
-        kvSingles+=groups*(length mod 2)
-      else:kvSingles+=groups*length
+        let singleton=ord(owners>0 and length mod 2==1 and ownerHi==(length+1) div 2)
+        kvPairs+=groups*(owners-singleton)
+        kvSingles+=groups*singleton
+      else:kvSingles+=groups*owners
       inc waves
       waveBase=finish
-    if max(s.dk,s.dv)>=dispatch.lanes:kvVectorKeys=groups*s.keys
-    if min(s.dk,s.dv)<dispatch.lanes or s.dk mod dispatch.lanes!=0 or s.dv mod dispatch.lanes!=0:kvScalarKeys=groups*s.keys
-    doAssert staging.len==2*rows*slots
+    let covered=2*kvPairs+kvSingles
+    if max(s.dk,s.dv)>=dispatch.lanes:kvVectorKeys=covered
+    if min(s.dk,s.dv)<dispatch.lanes or s.dk mod dispatch.lanes!=0 or s.dv mod dispatch.lanes!=0:kvScalarKeys=covered
+    doAssert staging.len==2*plane
     discard chunks.fetchAdd(queryChunks+kvChunks,moRelaxed)
   else:
     parallelForWork(groups,work,proc(first,last:int) {.gcsafe.} =
@@ -1097,7 +1208,8 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     jointTuning:finishJoint(jointTrial,split==(jointTrial.arm mod 3!=0) and noReplay),
     stagingProbabilityWrites:pwrites.load(moRelaxed),producerTiles:tiles.load(moRelaxed),
     producerEmptyTiles:emptyTiles.load(moRelaxed),deltaNativeRows:dnative.load(moRelaxed),deltaReplayRows:dreplay.load(moRelaxed),
-    stagingBytes:2*rows*slots*sizeof(F),layout:(if split and pairLayout:tblPairs else:tblRows),
+    stagingBytes:2*plane*sizeof(F),compactStaging:split and compact,fullSpanStaging:split and fullSpan,
+    kvSkippedKeys:(if split:groups*s.keys-2*kvPairs-kvSingles else:0),layout:(if split and pairLayout:tblPairs else:tblRows),
     kvPairs:kvPairs,kvSingles:kvSingles,
     waves:waves,queryChunks:queryChunks,kvChunks:kvChunks,kvVectorKeys:kvVectorKeys,
     kvScalarKeys:kvScalarKeys,queryNs:queryNs,kvNs:kvNs)
@@ -1201,3 +1313,11 @@ proc typedAttentionCached*[F:SomeFloat](q:TensorOf[F]; cache:TypedKvCache[F];
   let s=shapeFor(q,cache.batch,cache.groups,cache.used,cache.keyWidth,cache.valueWidth,config)
   checkFinite(q)
   forwardRows(q,cache.pages,cache.pageSize,s,false).y
+
+
+when defined(nimmlOperatorTrace):
+  proc attentionTraceInputs*[F:SomeFloat](cache:TypedAttentionCache[F]):seq[TensorOf[F]] =
+    ## Owned snapshots of the actual saved forward values, not recomputed
+    ## forward intermediates. Diagnostic-only, absent in production builds.
+    @[cache.q.to(F),cache.k.to(F),cache.v.to(F),cache.y.to(F),cache.stats.to(F),
+      fullOf[F]([1],cache.shape.scale)]

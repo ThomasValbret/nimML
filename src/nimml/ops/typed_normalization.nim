@@ -366,3 +366,10 @@ proc typedBatchNorm*[F: SomeFloat](state: TypedBatchNorm1d[F];
   let r=typedBatchNormForward(state,x.detach,gamma.detach,beta.detach,training,track)
   if track: attachNorm(r,x,gamma,beta)
   r.output
+
+
+when defined(nimmlOperatorTrace):
+  proc normTraceInputs*[F:SomeFloat](cache:TypedNormCache[F]):seq[TensorOf[F]] =
+    ## Diagnostic-only owned copies. Transformer uses row layer norm.
+    doAssert not cache.byFeature and not cache.fixedStats
+    @[cache.xhat.to(F),cache.invStd.to(F),cache.gamma.to(F)]
