@@ -611,7 +611,7 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
   let q=patterned([1,4,128,64],1,F);let k=patterned([1,1,128,64],2,F)
   let v=patterned([1,1,128,64],3,F);let gy=patterned([1,4,128,64],4,F)
   let groups=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,backwardSchedule=tbsGroups)).cache
-  let auto=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true)).cache
+  let auto=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,backwardTuning=tbtLegacy)).cache
   let ctx=newExecutionContext(threads=4,backend=backendAuto,memoryLimit=32*1024*1024)
   withContext(ctx):
     let refg=typedAttentionBackward(groups,gy)
@@ -700,7 +700,7 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
   # abandon the exact key, and a later finite VJP uses groups without
   # retaining staging or the rejected gradient.
   let aq=zerosOf[F]([1,4,64,64]);let ak=zerosOf[F]([1,1,128,64])
-  let ac=typedAttentionForward(aq,ak,ak,typedAttentionConfig()).cache
+  let ac=typedAttentionForward(aq,ak,ak,typedAttentionConfig(backwardTuning=tbtLegacy)).cache
   let hugeGy=fullOf[F]([1,4,64,64],(when F is float64:F(1e308) else:F(3e38)))
   let benign=zerosOf[F]([1,4,64,64])
   let abandoned=newExecutionContext(threads=4,memoryLimit=8*1024*1024)
@@ -740,3 +740,80 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
 
 splitSchedule(float32)
 splitSchedule(float64)
+
+# Exercise exact schedule/ISA joint calibration, a complete bounded
+# challenger epoch and the no-recheck policy, on real gradient calls.
+proc jointAndTails[F:SomeFloat](_:typedesc[F]) =
+  let n=129
+  let q=patterned([1,4,n,64],7,F);let k=patterned([1,1,n,64],9,F)
+  let v=patterned([1,1,n,64],11,F);let gy=patterned([1,4,n,64],13,F)
+  let legacy=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
+    backwardSchedule=tbsGroups,backwardScalarTails=true)).cache
+  let adaptive=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
+    backwardRecheckCalls=2)).cache
+  let ctx=newExecutionContext(threads=4,backend=backendAuto,memoryLimit=32*1024*1024)
+  withContext(ctx):
+    let expected=typedAttentionBackward(legacy,gy)
+    let native=orderedAttentionDispatch(F is float64).queryGrad!=nil
+    var arms=0
+    var initialSeen:array[6,int]
+    var probes=0
+    for i in 0..<50:
+      identicalSchedule(typedAttentionBackward(adaptive,gy),expected)
+      let st=lastTypedAttentionBackwardStats()
+      let j=st.jointTuning
+      doAssert st.scoreVectorKeys+st.scoreScalarKeys==4*n*(n+1) div 2
+      doAssert st.dpVectorKeys+st.dpScalarKeys==4*n*(n+1) div 2
+      doAssert st.scoreReplayKeys==0 and st.dpReplayKeys==0
+      doAssert st.stagingBytes<=TypedAttentionScratchLimit
+      if native:
+        doAssert st.scoreTailKeys>0 and st.dpTailKeys>0
+        doAssert st.scoreTailKeys<=st.scoreScalarKeys and st.dpTailKeys<=st.dpScalarKeys
+        arms=j.arms
+        doAssert arms in [3,6] and j.executedArm in 0..<arms
+        doAssert st.schedule==(if j.executedArm mod 3==0:tbsGroups else:tbsSplit)
+        doAssert st.layout==(if j.executedArm mod 3==2:tblPairs else:tblRows)
+        if j.executedArm>=3:doAssert st.isa==isaAvx2Fma
+        doAssert st.tuning.phase==otpBypass and st.scheduleTuning.phase==tspBypass
+        if i<6*arms:
+          inc initialSeen[j.executedArm]
+          doAssert j.completed==i+1
+          doAssert j.phase==(if i<arms:jtpWarmup else:jtpSample)
+        else:
+          doAssert j.completed==6*arms
+          if j.phase in [jtpProbeWarmup,jtpProbeSample]:inc probes
+          doAssert j.phase in [jtpSettled,jtpProbeWarmup,jtpProbeSample]
+          doAssert j.chosenArm in 0..<arms
+      else:
+        doAssert j.phase==jtpBypass and st.scoreTailKeys==0 and st.dpTailKeys==0
+    if native:
+      for i in 0..<arms:doAssert initialSeen[i]==6
+      doAssert probes>=8 and lastTypedAttentionBackwardStats().jointTuning.rechecks>=1
+    # Compare every possible last-lane count, including AVX512 width-1.
+    # Offset causal windows exercise nonzero starting key pointers.
+    for width in [64,128]:
+      let x=patterned([1,2,17,width],19,F)
+      let y=patterned([1,1,33,width],23,F)
+      let z=patterned([1,1,33,width],29,F)
+      let u=patterned([1,2,17,width],31,F)
+      for window in [0,7,17]:
+        let refc=typedAttentionForward(x,y,z,typedAttentionConfig(causal=true,
+          queryStart=16,window=window,backwardSchedule=tbsGroups,backwardScalarTails=true)).cache
+        let newc=typedAttentionForward(x,y,z,typedAttentionConfig(causal=true,
+          queryStart=16,window=window,backwardSchedule=tbsGroups)).cache
+        identicalSchedule(typedAttentionBackward(newc,u),typedAttentionBackward(refc,u))
+    if native:
+      let aq=zerosOf[F]([1,4,64,64]);let ak=zerosOf[F]([1,1,129,64])
+      let ac=typedAttentionForward(aq,ak,ak,typedAttentionConfig(backwardRecheckCalls=3)).cache
+      let huge=fullOf[F]([1,4,64,64],(when F is float64:F(1e308) else:F(3e38)))
+      for i in 0..<2:
+        reject:discard typedAttentionBackward(ac,huge)
+      discard typedAttentionBackward(ac,zerosOf[F]([1,4,64,64]))
+      let j=lastTypedAttentionBackwardStats().jointTuning
+      doAssert j.phase==jtpAbandoned and j.completed==0 and j.failures==2
+  ctx.shutdown()
+  doAssert ctx.memoryUsed==0
+  echo "Joint ISA/layout tuning, bounded recheck, native score tails and retry PASS"
+
+jointAndTails(float32)
+jointAndTails(float64)

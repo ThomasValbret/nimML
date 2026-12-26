@@ -387,3 +387,36 @@ KV_GRAD(,nml_attn_kv_grad_neon_f64,double,d2,u2,2)
 KV_PAIR_GRAD(,nml_attn_kv_pair_grad_neon_f64,double,d2,u2,2)
 ROWS(,nml_grad_rows_neon_f64,double,d2,u2,2)
 #endif
+
+/* Partial score groups: 128-bit lanes on both x86-64 and AArch64.
+ * Replicate the final valid row in inactive lanes; never read padding or
+ * a nonexistent key. Each lane uses the same ordered Neumaier products.
+ * Smaller vector width avoids paying a full 256/512-bit transpose for
+ * a causal remainder. The caller still replays nonfinite lanes. */
+#if defined(__x86_64__) || defined(__aarch64__)
+typedef float tailf __attribute__((vector_size(16)));
+typedef uint32_t tailu __attribute__((vector_size(16)));
+typedef double taild __attribute__((vector_size(16)));
+typedef uint64_t tailud __attribute__((vector_size(16)));
+#if defined(__x86_64__)
+static inline void tailtransf(const float *a,const float *b,const float *c,const float *d,tailf *o) {
+    __m128 x=_mm_loadu_ps(a),y=_mm_loadu_ps(b),z=_mm_loadu_ps(c),w=_mm_loadu_ps(d);
+    _MM_TRANSPOSE4_PS(x,y,z,w);
+    o[0]=(tailf)x;o[1]=(tailf)y;o[2]=(tailf)z;o[3]=(tailf)w;
+}
+static inline void tailtransd(const double *a,const double *b,taild *o) {
+    __m128d x=_mm_loadu_pd(a),y=_mm_loadu_pd(b);
+    o[0]=(taild)_mm_unpacklo_pd(x,y);o[1]=(taild)_mm_unpackhi_pd(x,y);
+}
+#else
+static inline void tailtransf(const float *a,const float *b,const float *c,const float *d,tailf *o) {
+    for(int j=0;j<4;j++)o[j]=(tailf){a[j],b[j],c[j],d[j]};
+}
+static inline void tailtransd(const double *a,const double *b,taild *o) {
+    for(int j=0;j<2;j++)o[j]=(taild){a[j],b[j]};
+}
+#endif
+#define TAIL_SCORE(NAME,T,V,U,L,TRANS) uint64_t NAME(T *out,const T *q,const T *k,int64_t count,int64_t width,int64_t step,double scale) {     if(count<=0||count>64||step<width||step>INT32_MAX/(L-1)||(width!=64&&width!=128))return 0;     uint64_t valid=0;     for(int64_t at=0;at<count;at+=L){         int live=(int)(count-at);if(live>L)live=L;         const T *row[L];for(int l=0;l<L;l++)row[l]=k+(at+(l<live?l:live-1))*step;         V sum={0},corr={0};         for(int p=0;p<width;p+=L){ V cols[L];TRANS;             for(int j=0;j<L;j++){V prod=cols[j]*q[p+j];STEP(V,U,sum,corr,prod);}         }         V res=(sum+corr)*(T)scale;         for(int l=0;l<live;l++)if(isfinite(res[l])){out[at+l]=res[l];valid|=UINT64_C(1)<<(at+l);}     }return valid; }
+TAIL_SCORE(nml_attn_scores_tail_f32,float,tailf,tailu,4,tailtransf(row[0]+p,row[1]+p,row[2]+p,row[3]+p,cols))
+TAIL_SCORE(nml_attn_scores_tail_f64,double,taild,tailud,2,tailtransd(row[0]+p,row[1]+p,cols))
+#endif

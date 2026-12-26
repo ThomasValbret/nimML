@@ -300,7 +300,7 @@ def summarize_bias_trace(path):
     return {"schema":1,"scope":"Decimal85 sum of exact binary64 frozen adjoints; inherited includes forward and upstream VJP errors plus binary64 rounding of published Decimal oracle; not full stage attribution","rows":rows}
 
 
-def optional_torch58(groups):
+def optional_torch58(groups, repetitions=5, max_context=512):
     """Same saved-forward VJP geometry; default SDPA vs forced math.
     Neither reports the internal selected kernel or equivalent cache memory."""
     try:
@@ -312,7 +312,7 @@ def optional_torch58(groups):
     for r in groups:
         if r["backend"]!="backendAuto" or r["requested"]!="tbsAuto":continue
         n,d,g,t=map(int,(r["context"],r["head_width"],r["kv_heads"],r["threads"]))
-        if n>512 or t not in (1,4,8):continue
+        if n>max_context or t not in (1,4,8):continue
         dt=torch.float64 if r["dtype"]=="f64" else torch.float32
         torch.set_num_threads(t)
         def pattern(shape,seed):
@@ -336,7 +336,7 @@ def optional_torch58(groups):
                     runs[mode]=(y,[])
             except (AttributeError,TypeError,NotImplementedError,RuntimeError) as exc:
                 unavailable.append(geom|{"mode":mode,"reason":str(exc)})
-        for rep in range(5):
+        for rep in range(repetitions):
             for mode in list(runs)[::1 if rep%2==0 else -1]:
                 y,samples=runs[mode]
                 try:
@@ -348,7 +348,7 @@ def optional_torch58(groups):
                     unavailable.append(geom|{"mode":mode,"reason":str(exc)})
                     del runs[mode]
         for mode,(_,samples) in runs.items():
-            assert len(samples)==5 and min(samples)>0
+            assert len(samples)==repetitions and min(samples)>0
             tm=statistics.median(samples)
             results.append(geom|{"mode":mode,"torch_ms":samples,"torch_median_ms":tm,
                 "nim_median_ms":r["median_ms"],"nim_schedule":r["schedule"],"nim_isa":r["isa"],
@@ -526,8 +526,134 @@ def summarize_lot59(path):
     return {"schema":1,"scope":"same fixed ISA, warmed cached VJP; paired rows vs packed pair layout+kernel (combined effect); phase wall times include barriers; exact gradient parity in executable; no speed gate",
             "groups":result,"comparisons":comparisons}
 
+def summarize_lot60(path, quick=False):
+    keys=("dtype","threads","context","head_width","kv_heads")
+    data=defaultdict(lambda:defaultdict(dict))
+    for row in csv.DictReader(Path(path).open(newline="")):
+        geom=tuple(row[k] for k in keys)
+        arm=(row["backend"],row["arm"],row["phase"])
+        rep=int(row["rep"]); ms=float(row["ms"])
+        assert math.isfinite(ms) and ms>0 and rep not in data[geom][arm]
+        assert 0<=int(row["staging_bytes"])<=4*1024*1024
+        for kind in ("score","dp"):
+            assert 0<=int(row[kind+"_tail"])<=int(row[kind+"_scalar"])
+        assert int(row["failures"])==0
+        assert (int(row["sample_ns"])>0)==(row["joint_phase"] in ("jtpSample","jtpProbeSample"))
+        data[geom][arm][rep]=row
+    expected=[(31,64,4,1),(65,128,1,4),(127,64,2,4),(128,64,1,4),
+              (128,64,4,8),(257,128,1,4),(512,64,1,8),(512,64,2,8),(1024,64,1,4)]
+    if quick:expected=[v for v in expected if v[0] in (31,128)]
+    assert set(data)=={(dt,str(t),str(n),str(w),str(g)) for dt in ("f32","f64") for n,w,g,t in expected}
+    summaries=[];torch_groups=[]
+    def stats(rows):
+        ms=[float(r["ms"]) for r in rows]
+        return dict(samples=len(ms),median_ms=statistics.median(ms),min_ms=min(ms),max_ms=max(ms),
+                    schedules=sorted({r["schedule"]+"/"+r["layout"]+"/"+r["isa"] for r in rows}),
+                    tail_keys_min=min(int(r["score_tail"]) for r in rows),
+                    tail_keys_max=max(int(r["score_tail"]) for r in rows))
+    for geom,arms in sorted(data.items()):
+        g=dict(zip(keys,geom))
+        fixed={};tail_compare={}
+        for (backend,arm,phase),reps in arms.items():
+            n={"cold":36,"stream":25,"warm":2,"fixed":9}[phase]
+            assert set(reps)==set(range(n))
+            if phase=="fixed":
+                fixed[backend+"/"+arm]=stats(list(reps.values()))
+                if arm=="scalar-tail":assert all(int(r["score_tail"])==0 for r in reps.values())
+        for backend in {b for b,a,p in arms if p=="fixed"}:
+            assert backend+"/groups" in fixed and backend+"/scalar-tail" in fixed
+            if int(g["threads"])>1:assert backend+"/rows" in fixed and backend+"/pairs" in fixed
+            old=arms[backend,"scalar-tail","fixed"];new=arms[backend,"groups","fixed"]
+            tail_compare[backend]=statistics.median(float(old[i]["ms"])/float(new[i]["ms"]) for i in range(9))
+        legacy=[arms["backendAuto","legacy","stream"][i] for i in range(25)]
+        legacy_native=[arms["backendAuto","legacy-native","stream"][i] for i in range(25)]
+        adaptive=[arms["backendAuto","adaptive","stream"][i] for i in range(25)]
+        cold=[arms["backendAuto","adaptive","cold"][i] for i in range(36)]
+        trace=cold+adaptive
+        joint_arms=max(int(r["arms"]) for r in trace)
+        settled=[r for r in adaptive if r["joint_phase"] in ("jtpSettled","jtpBypass")]
+        probes=[r for r in trace if r["joint_phase"] in ("jtpProbeWarmup","jtpProbeSample")]
+        if joint_arms:
+            assert joint_arms in (3,6)
+            assert all(int(r["arms"])==joint_arms for r in trace)
+            initial=[r for r in trace if r["joint_phase"] in ("jtpWarmup","jtpSample")]
+            assert len(initial)==6*joint_arms
+            for arm in range(joint_arms):
+                assert sum(int(r["executed"])==arm for r in initial)==6
+            assert len(probes)>=8 and max(int(r["rechecks"]) for r in trace)>=1
+            assert settled
+        else: assert not probes
+        actual=stats(adaptive)
+        stable=stats(settled) if settled else actual
+        previous=stats(legacy)
+        previous_native=stats(legacy_native)
+        best=min((v["median_ms"] for k,v in fixed.items() if not k.endswith("scalar-tail")),default=None)
+        # Entire stream includes the periodic exploration cost; also
+        # report the settled subset without silently discarding probes.
+        summaries.append(g|dict(joint_arms=joint_arms,cold=stats(cold),legacy=previous,legacy_native=previous_native,adaptive=actual,
+            settled=stable,probe_samples=len(probes),probe=stats(probes) if probes else None,
+            rechecks=max(int(r["rechecks"]) for r in trace),fixed=fixed,tail_speedup=tail_compare,
+            old_over_new=previous["median_ms"]/actual["median_ms"],
+            old_native_over_new=previous_native["median_ms"]/actual["median_ms"],
+            paired_old_native_over_new=statistics.median(float(x["ms"])/float(y["ms"]) for x,y in zip(legacy_native,adaptive)),
+            auto_over_best_fixed=actual["median_ms"]/best if best else None))
+        last=settled[-1] if settled else adaptive[-1]
+        torch_groups.append(g|dict(backend="backendAuto",requested="tbsAuto",median_ms=stable["median_ms"],
+                                  schedule=last["schedule"],isa=last["isa"]))
+    torch={"status":"not requested (quick validation)"} if quick else optional_torch58(torch_groups,repetitions=9,max_context=1024)
+    print("Lot 60:",len(summaries),"geometries;",sum(len(v) for a in data.values() for v in a.values()),"validated samples")
+    return {"schema":1,"scope":"CPU cached backward, ordered bitwise parity in executable. Nine fixed and 25 auto stream samples; 36 cold calls per auto policy (legacy scalar tails, legacy native tails, joint native tails); diagnostic recheck interval 9 (production 64); stream includes probes. Fixed scalar-tail versus native-tail group control. No speed gate. Torch uses settled auto subset, separately timed.",
+            "geometries":summaries,"torch":torch}
+
+def summarize_stage_trace(path):
+    from decimal import Decimal as D, localcontext
+    from typed_transformer_oracle import scalar_reference
+    fixture=Path(__file__).resolve().parents[1]/"tests/fixtures/typed_transformer.json"
+    cases={c["name"]:c for c in json.loads(fixture.read_text())}
+    refs={}
+    for name,c in cases.items():
+        trace={};ref=scalar_reference(c,trace=trace)
+        assert ref==c["oracle"],"tracing altered the independent reference"
+        refs[name]=trace
+    stages=[];ce=[]
+    def metric(errors):
+        return dict(mae=str(sum(map(abs,errors),D(0))/len(errors)),max_abs=str(max(map(abs,errors))),
+                    worst_index=max(range(len(errors)),key=lambda i:abs(errors[i])))
+    with localcontext() as ctx:
+        ctx.prec=85
+        for obs in json.loads(Path(path).read_text()):
+            if obs["dtype"]!="f64":continue
+            name=obs["name"];c=cases[name];ref=refs[name]
+            logits=list(map(D.from_float,obs["output"]));width=len(logits)//len(c["labels"])
+            frozen=[]
+            for i,label in enumerate(c["labels"]):
+                row=logits[i*width:(i+1)*width];peak=max(row);ex=[(x-peak).exp() for x in row];den=sum(ex)
+                frozen.extend(x/den-D(j==label) for j,x in enumerate(ex))
+            for policy,observed in obs["biasAdjoints"].items():
+                used=defaultdict(int)
+                for stage in observed:
+                    key=stage["key"];use=used[key];used[key]+=1
+                    actual=list(map(D.from_float,stage["upstream"]))
+                    exact=list(map(D,ref["affines"][key][use]))
+                    assert len(actual)==len(exact)==math.prod(stage["shape"])
+                    err=[a-b for a,b in zip(actual,exact)]
+                    stages.append(dict(case=name,policy=policy,key=key,use=use,shape=stage["shape"],**metric(err)))
+                    if key==c["head"]["bias"]:
+                        assert len(frozen)==len(actual)
+                        local=[a-b for a,b in zip(actual,frozen)]
+                        inherited=[a-b for a,b in zip(frozen,exact)]
+                        ce.append(dict(case=name,policy=policy,local=metric(local),forward_inherited=metric(inherited),
+                                       total=metric(err),rows=[dict(index=i,local=str(l),forward_inherited=str(h),total=str(e))
+                                        for i,(l,h,e) in enumerate(zip(local,inherited,err))]))
+    assert len(ce)==len(cases)*6 and stages
+    return {"schema":1,"scope":"Decimal85 unrounded affine output adjoints; CE decomposition uses exact binary64 observed logits and independent Decimal softmax. Other stage errors combine inherited and local contributions, not a local operator attribution.",
+            "stages":stages,"cross_entropy":ce}
+
 if __name__=="__main__":
-    report=(summarize_lot59 if sys.argv[3:]==["--lot59"] else
+    report=(summarize_lot60 if sys.argv[3:]==["--lot60"] else
+            (lambda path:summarize_lot60(path,quick=True)) if sys.argv[3:]==["--lot60-quick"] else
+            summarize_stage_trace if sys.argv[3:]==["--stage-trace"] else
+            summarize_lot59 if sys.argv[3:]==["--lot59"] else
             summarize_lot58 if sys.argv[3:]==["--lot58"] else
             summarize_bias_trace if sys.argv[3:]==["--bias-trace"] else
             summarize_lm57 if sys.argv[3:]==["--lm57"] else

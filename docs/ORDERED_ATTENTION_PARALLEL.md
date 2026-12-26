@@ -211,3 +211,52 @@ contributions). Phase times include barriers, not hardware counter
 measurements. ARM performance and production-host performance require
 native qualification; no claim based on x86 emulation. The lot-58
 benchmark explicitly retains row staging for historical reproducibility.
+
+## Lot 60: joint dispatch and bounded native tails
+
+The fully automatic, dense three-layout geometry now tunes the complete VJP
+(schedule, layout and, where permitted, AVX2 versus AVX512) as a single choice.
+Fixed ISA, layout or schedule requests retain their explicit semantics. A
+bounded thread-local table holds at most 128 geometries; scratch limits,
+strides, accumulation, masks, tail policy and recheck interval isolate keys.
+Cold calibration uses one warmup and five rotating measured rounds per arm:
+18 requested calls on a single native ISA, 36 with both x86 ISAs. The median
+of paired ratios rejects two outlying rounds; a split must beat the group
+baseline by 10%, and a competing incumbent by 5%. Timings include staging
+allocation, computation, synchronization and final finite checks. No extra
+VJP, global ISA flag, gradient or speculative result is produced.
+
+By default, after 64 successful settled calls a cyclic challenger is compared
+to the incumbent over two warmups and three paired rounds (eight requested
+calls); the same hysteresis applies. An unsuccessful/replayed trial is not
+a sample, and two failures abandon the key (initially groups; otherwise the
+last accepted incumbent). The bounded table falls back safely when full.
+`backwardRecheckCalls=-1` disables the periodic challenger;
+`backwardTuning=tbtLegacy` selects the preceding independent calibration
+as an experimental control, not a second production default. Small/non-dense
+geometries outside the existing three-arm admission retain the old policy.
+`lastTypedAttentionBackwardStats().jointTuning` exposes arm identity, phase,
+samples, chosen arm and rechecks.
+
+For dense backward score and dP tails of width 64/128, 128-bit native
+transpose microkernels replace scalar remainder loops (SSE2 on x86-64,
+NEON-width vectors on AArch64). Inactive lanes reuse a valid row; no padding,
+overread, reassociation or contraction is allowed. Overflow replays the
+existing scaled-dot scalar path. The historical scalar counters still count
+remainder keys; scoreTailKeys/dpTailKeys identify the successful native
+subset. `backwardScalarTails=true` is the diagnostic scalar-tail control.
+Forward arithmetic is unchanged.
+
+Campaign 1554 measures 18 FP32/FP64 geometries, including 31/65/127/128/257/
+512/1024 causal tokens, MHA/GQA/MQA and 1/4/8 threads. It retains all 36 cold
+and 25 stream calls of three auto policies (historical scalar tails, historical native tails, joint native tails), and nine alternating measurements
+of each explicit native ISA/groups/rows/pairs and scalar-tail group control.
+The diagnostic recheck period is nine calls (production 64), deliberately
+including exploration overhead in the stream. PyTorch default versus forced
+math SDPA uses nine measurements on the same saved-forward VJP geometry,
+separately timed; it does not prove which kernel PyTorch chose. The Decimal85
+stage trace compares captured affine output adjoints against an independent
+unrounded reference and separates cross-entropy local error from forward
+propagation using the observed binary64 logits. Other stage differences do
+not establish local operator causality. No throughput threshold is used as
+a correctness gate.

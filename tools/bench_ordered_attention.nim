@@ -359,7 +359,7 @@ proc lot59Pair[F:SomeFloat](width,n,g,t:int;be:BackendKind;mode:TypedGradientAcc
     var expected:TypedAttentionGradients[F]
     for i,arm in arms:
       caches[i]=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
-        gradientAccumulation=mode,backwardSchedule=arm[0],backwardLayout=arm[1])).cache
+        gradientAccumulation=mode,backwardSchedule=arm[0],backwardLayout=arm[1],backwardTuning=tbtLegacy,backwardScalarTails=true)).cache
       let grad=typedAttentionBackward(caches[i],dy)
       if i==0:expected=grad
       else:identical59(grad,expected)
@@ -399,7 +399,93 @@ proc lot59Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
       for (n,width,t) in [(128,64,1),(128,128,4),(512,64,4)]:
         lot59Pair(width,n,1,t,be,tgaNative,F)
 
-if paramCount()==1 and paramStr(1) in ["--lot59","--lot59-quick"]:
+# Lot 60: one shared geometry, actual backendAuto versus its legacy
+# predecessor and every available fixed ISA/layout. Native tails have a
+# historical scalar control; all samples must be bit-identical.
+proc lot60Case[F:SomeFloat](n,width,g,t:int;_:typedesc[F]) =
+  let q=patterned([1,4,n,width],3,F);let k=patterned([1,g,n,width],1,F)
+  let v=patterned([1,g,n,width],2,F);let dy=patterned([1,4,n,width],4,F)
+  type Arm=object
+    ctx:ExecutionContext
+    cache:TypedAttentionCache[F]
+    label:string
+    be:BackendKind
+  var arms:seq[Arm]
+  var expected:TypedAttentionGradients[F]
+  let backends=pairedBackends()
+  for be in backends:
+    let ctx=newExecutionContext(threads=t,backend=be,memoryLimit=128*1024*1024)
+    withContext(ctx):
+      if be==backendAuto:
+        for label in ["legacy","legacy-native","adaptive"]:
+          let cfg=typedAttentionConfig(causal=true,backwardTuning=(if label=="adaptive":tbtAdaptive else:tbtLegacy),
+            backwardScalarTails=label=="legacy",backwardRecheckCalls=(if label=="adaptive":9 else:0))
+          arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be))
+      else:
+        for (label,schedule,layout,scalar) in [
+            ("groups",tbsGroups,tblRows,false),("rows",tbsSplit,tblRows,false),
+            ("pairs",tbsSplit,tblPairs,false),("scalar-tail",tbsGroups,tblRows,true)]:
+          if t==1 and schedule==tbsSplit:continue
+          let cfg=typedAttentionConfig(causal=true,backwardSchedule=schedule,backwardLayout=layout,backwardScalarTails=scalar)
+          arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be))
+  # Independent scalar-tail group reference, not a sampled candidate.
+  let referenceContext=if arms.len>3:arms[3].ctx else:arms[0].ctx
+  withContext(referenceContext):
+    expected=typedAttentionBackward(typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
+      backwardSchedule=tbsGroups,backwardScalarTails=true)).cache,dy)
+  proc sample(i,rep:int;phase:string) =
+    let a=arms[i]
+    withContext(a.ctx):
+      let start=getMonoTime()
+      let grad=typedAttentionBackward(a.cache,dy)
+      let ms=elapsed(start);let st=lastTypedAttentionBackwardStats();let j=st.jointTuning
+      identical59(grad,expected)
+      let visible=4*n*(n+1) div 2
+      doAssert st.scoreVectorKeys+st.scoreScalarKeys==visible
+      doAssert st.dpVectorKeys+st.dpScalarKeys==visible and st.scoreReplayKeys==0 and st.dpReplayKeys==0
+      doAssert st.stagingBytes<=TypedAttentionScratchLimit
+      var sampleNs:int64
+      if j.phase==jtpSample:
+        sampleNs=j.initialNs[j.executedArm][(j.completed-1) div j.arms-1]
+      elif j.phase==jtpProbeSample:
+        let k=if j.probeCompleted==0:2 else:(j.probeCompleted-3) div 2
+        sampleNs=j.probeNs[ord(j.executedArm==j.challenger)][k]
+      echo (when F is float64:"f64" else:"f32"),",",t,",",n,",",width,",",g,",",a.be,",",a.label,",",phase,",",rep,",",ms,",",
+        st.schedule,",",st.layout,",",st.isa,",",st.stagingBytes,",",st.waves,",",st.queryNs,",",st.kvNs,",",
+        st.scoreTailKeys,",",st.dpTailKeys,",",st.scoreScalarKeys,",",st.dpScalarKeys,",",j.phase,",",j.arms,",",j.completed,",",
+        j.chosenArm,",",j.executedArm,",",j.challenger,",",j.stableCalls,",",j.rechecks,",",j.probeCompleted,",",j.failures,",",sampleNs,",",st.scheduleTuning.phase,",",st.scheduleTuning.completed,",",st.tuning.phase,",",st.tuning.completed
+  # Warm fixed arms twice. Capture each adaptive/legacy cold call;
+  # stop as soon as the real calibrators settle (up to 36 samples).
+  for rep in 0..<2:
+    for i in 3..<arms.len:sample(i,rep,"warm")
+  # The adaptive interval is deliberately shorter than production (9 vs
+  # 64) so every eligible geometry exhibits at least one full probe.
+  for rep in 0..<36:
+    for j in 0..<3:
+      let i=(j+rep) mod 3
+      # Tiny/one-thread cases have no joint calibration; still capture
+      # identical call counts for the historical and new policy.
+      sample(i,rep,"cold")
+  # Adaptive three-arm geometries may already have reached a probe.
+  # Record a longer stream rather than silently dropping probe overhead.
+  for rep in 0..<25:
+    for j in 0..<arms.len:
+      let i=if rep mod 2==0:(j+rep div 2) mod arms.len else:(arms.len-1-j+rep div 2) mod arms.len
+      if i<3 or rep<9:sample(i,rep,(if i<3:"stream" else:"fixed"))
+  for i in 0..<arms.len:
+    if i==0 or arms[i].ctx!=arms[i-1].ctx:arms[i].ctx.shutdown()
+
+proc lot60Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
+  for (n,width,g,t) in [(31,64,4,1),(65,128,1,4),(127,64,2,4),(128,64,1,4),
+      (128,64,4,8),(257,128,1,4),(512,64,1,8),(512,64,2,8),(1024,64,1,4)]:
+    if quick and n notin [31,128]:continue
+    lot60Case(n,width,g,t,F)
+
+if paramCount()==1 and paramStr(1) in ["--lot60","--lot60-quick"]:
+  echo "dtype,threads,context,head_width,kv_heads,backend,arm,phase,rep,ms,schedule,layout,isa,staging_bytes,waves,query_ns,kv_ns,score_tail,dp_tail,score_scalar,dp_scalar,joint_phase,arms,completed,chosen,executed,challenger,stable,rechecks,probe_completed,failures,sample_ns,legacy_schedule_phase,legacy_schedule_completed,legacy_isa_phase,legacy_isa_completed"
+  lot60Bench(float32,paramStr(1)=="--lot60-quick")
+  lot60Bench(float64,paramStr(1)=="--lot60-quick")
+elif paramCount()==1 and paramStr(1) in ["--lot59","--lot59-quick"]:
   echo "dtype,threads,context,head_width,kv_heads,backend,accumulation,arm,schedule,layout,isa,rep,ms,staging_bytes,waves,query_chunks,kv_chunks,query_ns,kv_ns,kv_pairs,kv_singles,score_keys,dp_keys,schedule_phase,schedule_completed,schedule_chosen,chosen_layout,arms,groups_pair0_ns,groups_pair1_ns,groups_pair2_ns,split_pair0_ns,split_pair1_ns,split_pair2_ns,pair_pair0_ns,pair_pair1_ns,pair_pair2_ns"
   lot59Bench(float32,paramStr(1)=="--lot59-quick")
   lot59Bench(float64,paramStr(1)=="--lot59-quick")

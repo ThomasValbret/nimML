@@ -25,6 +25,14 @@ type
   TypedGradientAccumulation* = enum tgaCompensated, tgaNative
   TypedAttentionBackwardSchedule* = enum tbsAuto, tbsGroups, tbsSplit
   TypedAttentionBackwardLayout* = enum tblAuto,tblRows,tblPairs
+  TypedAttentionBackwardTuning* = enum tbtAdaptive,tbtLegacy
+  TypedAttentionJointPhase* = enum jtpBypass,jtpWarmup,jtpSample,jtpSettled,jtpProbeWarmup,jtpProbeSample,jtpAbandoned,jtpFull
+  TypedAttentionJointStats* = object
+    phase*:TypedAttentionJointPhase
+    arms*,completed*,failures*,stableCalls*,rechecks*,probeCompleted*:int
+    chosenArm*,executedArm*,challenger*:int ## 0/1/2 = groups/rows/pairs; +3 = AVX2
+    initialNs*:array[6,array[5,int64]]
+    probeNs*:array[2,array[3,int64]]
   TypedAttentionSchedulePhase* = enum tspBypass,tspWarmup,tspSample,tspSettled,tspAbandoned,tspFull
   TypedAttentionScheduleStats* = object
     phase*:TypedAttentionSchedulePhase
@@ -37,11 +45,13 @@ type
     isa*:CpuIsa
     scoreVectorKeys*,scoreScalarKeys*,scoreReplayKeys*:int
     dpVectorKeys*,dpScalarKeys*,dpReplayKeys*:int
+    scoreTailKeys*,dpTailKeys*:int ## successful native remainder lanes (subset of scalar counters)
     updateVectorTiles*,updateScalarTiles*,workerChunks*:int
     tuning*:OrderedTuneStats
     correctionBytes*,deltaBytes*:float64 ## payload, excluding allocator metadata
     schedule*:TypedAttentionBackwardSchedule ## actual schedule (never auto)
     scheduleTuning*:TypedAttentionScheduleStats
+    jointTuning*:TypedAttentionJointStats
     stagingBytes*,waves*,queryChunks*,kvChunks*:int
     layout*:TypedAttentionBackwardLayout ## actual split layout; rows on group fallback
     kvPairs*,kvSingles*:int ## disjoint key-owner calls (not number of lanes)
@@ -63,6 +73,9 @@ type
     backwardSchedule*:TypedAttentionBackwardSchedule ## auto: split underfilled KV groups
     backwardScratchBytes*:int ## 0 = default; positive lowers payload cap
     backwardLayout*:TypedAttentionBackwardLayout ## pair-packed or historical row-major staging
+    backwardTuning*:TypedAttentionBackwardTuning ## joint ISA/layout or historical independent calibration
+    backwardRecheckCalls*:int ## 0 = 64 settled calls; -1 disables periodic challengers
+    backwardScalarTails*:bool ## diagnostic: use historical scalar score/dP tails
   AttentionSum[F] = object
     total, correction: F
   AttentionShape[F] = object
@@ -74,6 +87,9 @@ type
     backwardSchedule:TypedAttentionBackwardSchedule
     backwardScratchBytes:int
     backwardLayout:TypedAttentionBackwardLayout
+    backwardTuning:TypedAttentionBackwardTuning
+    backwardRecheckCalls:int
+    backwardScalarTails:bool
   TypedAttentionCache*[F] = ref object
     q,k,v,y,stats: TensorOf[F]
     shape: AttentionShape[F]
@@ -115,10 +131,12 @@ proc lastTypedAttentionStats*():TypedAttentionStats =
 
 proc typedAttentionConfig*(causal = false; queryStart = -1; window = 0;
     scale = 0.0; kernel=takAuto; gradientAccumulation=tgaCompensated;
-    backwardSchedule=tbsAuto; backwardScratchBytes=0; backwardLayout=tblAuto): TypedAttentionConfig =
+    backwardSchedule=tbsAuto; backwardScratchBytes=0; backwardLayout=tblAuto;
+    backwardTuning=tbtAdaptive; backwardRecheckCalls=0; backwardScalarTails=false): TypedAttentionConfig =
   TypedAttentionConfig(causal:causal,queryStart:queryStart,window:window,scale:scale,
     kernel:kernel,gradientAccumulation:gradientAccumulation,backwardSchedule:backwardSchedule,
-    backwardScratchBytes:backwardScratchBytes,backwardLayout:backwardLayout)
+    backwardScratchBytes:backwardScratchBytes,backwardLayout:backwardLayout,
+    backwardTuning:backwardTuning,backwardRecheckCalls:backwardRecheckCalls,backwardScalarTails:backwardScalarTails)
 
 proc add[F](s: var AttentionSum[F]; x: F) {.inline.} =
   let t=s.total+x
@@ -157,9 +175,11 @@ proc shapeFor[F:SomeFloat](q:TensorOf[F]; batch,groups,keys,dk,dv:int;
   if config.window<0 or (not config.causal and config.window!=0):
     fail("typed attention window requires causal attention")
   if config.backwardScratchBytes<0:fail("negative typed attention backward scratch cap")
+  if config.backwardRecheckCalls < -1:fail("invalid typed attention recheck interval")
   result=AttentionShape[F](batch:batch,heads:q.shape[1],groups:groups,
     queries:q.shape[2],keys:keys,dk:dk,dv:dv,causal:config.causal,window:config.window,kernel:config.kernel,gradientAccumulation:config.gradientAccumulation,
-    backwardSchedule:config.backwardSchedule,backwardScratchBytes:config.backwardScratchBytes,backwardLayout:config.backwardLayout)
+    backwardSchedule:config.backwardSchedule,backwardScratchBytes:config.backwardScratchBytes,backwardLayout:config.backwardLayout,backwardTuning:config.backwardTuning,
+    backwardRecheckCalls:config.backwardRecheckCalls,backwardScalarTails:config.backwardScalarTails)
   if config.causal:
     result.start=if config.queryStart == -1: keys-result.queries else: config.queryStart
     if result.start<0 or result.start>=keys or result.queries>keys-result.start:
@@ -356,7 +376,7 @@ proc typedAttentionForward*[F:SomeFloat](q,k,v:TensorOf[F];
       y:fw.y.to(F),stats:fw.stats,shape:s)
 
 type BackwardCounts = object
-  sv,ss,sr,pv,ps,pr,uv,us:int
+  sv,ss,sr,pv,ps,pr,uv,us,st,pt:int
 
 proc backwardProbabilities[F:SomeFloat](dispatch:OrderedAttentionDispatch;
     qp,kp,vp,gy:ptr UncheckedArray[F];qi,ki,vi,gi,gs,kw,vw,count:int;
@@ -364,23 +384,33 @@ proc backwardProbabilities[F:SomeFloat](dispatch:OrderedAttentionDispatch;
     counters:var BackwardCounts):bool {.inline.} =
   var scores,products {.noinit.}:array[TypedAttentionTile,F]
   var sm,pm:uint64
-  var sa,pa:int
+  var sa,pa,st,pt:int
   if dispatch.scores!=nil:
     if kw in [64,128]:
       sa=(count div dispatch.lanes)*dispatch.lanes
       if sa>0:sm=dispatch.scores(addr scores[0],addr qp[qi],addr kp[ki],
         int64(sa),int64(kw),int64(kw),float64(scale))
+      if sa<count and dispatch.tailScores!=nil:
+        st=count
+        sm=sm or (dispatch.tailScores(addr scores[sa],addr qp[qi],addr kp[ki+sa*kw],
+          int64(count-sa),int64(kw),int64(kw),float64(scale)) shl sa)
     if gs==1 and vw in [64,128]:
       pa=(count div dispatch.lanes)*dispatch.lanes
       if pa>0:pm=dispatch.scores(addr products[0],addr gy[gi],addr vp[vi],
         int64(pa),int64(vw),int64(vw),1.0)
+      if pa<count and dispatch.tailScores!=nil:
+        pt=count
+        pm=pm or (dispatch.tailScores(addr products[pa],addr gy[gi],addr vp[vi+pa*vw],
+          int64(count-pa),int64(vw),int64(vw),1.0) shl pa)
   for t in 0..<count:
     var score:F
     if (sm and (1'u64 shl t))!=0:
-      score=scores[t];inc counters.sv
+      score=scores[t]
+      if t<sa:inc counters.sv
+      else:inc counters.ss;inc counters.st
     else:
       score=rowDot(qp,kp,qi,ki+t*kw,1,1,kw,scale);inc counters.ss
-      if t<sa:inc counters.sr
+      if t<max(sa,st):inc counters.sr
     let p=exp(score-peak)/mass
     if not finite(score) or not finite(p):
       return false
@@ -388,10 +418,12 @@ proc backwardProbabilities[F:SomeFloat](dispatch:OrderedAttentionDispatch;
     if p==F(0):continue
     var prod:F
     if (pm and (1'u64 shl t))!=0:
-      prod=products[t];inc counters.pv
+      prod=products[t]
+      if t<pa:inc counters.pv
+      else:inc counters.ps;inc counters.pt
     else:
       prod=rowDot(gy,vp,gi,vi+t*vw,gs,1,vw,F(1));inc counters.ps
-      if t<pa:inc counters.pr
+      if t<max(pa,pt):inc counters.pr
     let ds=(p*(prod-delta))*scale
     if not finite(ds):
       return false
@@ -403,7 +435,7 @@ proc backwardProbabilities[F:SomeFloat](dispatch:OrderedAttentionDispatch;
 # held fixed; only after settling may the existing ISA tuner sample.
 const ScheduleTuneSlots=128
 type
-  ScheduleKey=array[20,int]
+  ScheduleKey=array[21,int]
   ScheduleEntry=object
     used,busy:bool
     key:ScheduleKey
@@ -496,6 +528,133 @@ proc finishSchedule(t:var ScheduleTicket;success:bool):TypedAttentionScheduleSta
   result.completed=e.step;result.chosen=e.chosen;result.chosenLayout=e.chosenLayout
   result.groupsNs=e.groupsNs;result.splitNs=e.splitNs;result.pairNs=e.pairNs
 
+# Joint tuning compares complete VJPs rather than settling a layout on
+# one ISA and then changing ISA under it. A bounded TLS table is never
+# evicted while busy. Every sample is a requested VJP, not another call.
+type
+  JointKey=array[23,int]
+  JointEntry=object
+    used,busy:bool
+    key:JointKey
+    stats:TypedAttentionJointStats
+    nextChallenger:int
+  JointTicket=object
+    slot,arm,step,interval:int
+    probing,settled:bool
+    stats:TypedAttentionJointStats
+    started:MonoTime
+var jointCache {.threadvar.}:array[ScheduleTuneSlots,JointEntry]
+
+func pairedRatio(candidate,baseline:openArray[int64]):float64 =
+  # Fixed-size stack storage: 5 initial rounds, 3 challenger rounds.
+  doAssert candidate.len==baseline.len and candidate.len in [3,5]
+  var r:array[5,float64]
+  for i in 0..<candidate.len:
+    if candidate[i]<=0 or baseline[i]<=0:return Inf
+    var j=i
+    let ratio=float64(candidate[i])/float64(baseline[i])
+    while j>0 and r[j-1]>ratio:
+      r[j]=r[j-1];dec j
+    r[j]=ratio
+  r[candidate.len div 2]
+
+func credible(candidate,baseline:openArray[int64];margin:float64):bool =
+  # Median of within-round ratios: an absolute median can mix load epochs.
+  pairedRatio(candidate,baseline)*margin<1.0
+
+static:
+  # Load epochs differ by two orders of magnitude; two extreme samples
+  # must not overturn three paired wins, nor manufacture a majority.
+  doAssert credible([8'i64,800,8,90,9000],[10'i64,1000,10,10,1000],1.10)
+  doAssert not credible([1'i64,1,11,110,1100],[10'i64,100,10,100,1000],1.05)
+
+proc beginJoint(key:JointKey;arms,interval:int):JointTicket =
+  result.interval=interval
+  let start=int(cast[uint](hash(key)) mod uint(ScheduleTuneSlots))
+  for offset in 0..<ScheduleTuneSlots:
+    let at=(start+offset) mod ScheduleTuneSlots
+    let e=addr jointCache[at]
+    if not e.used:
+      e.used=true;e.key=key;e.stats.arms=arms;e.nextChallenger=1
+    elif e.key!=key:continue
+    result.stats=e.stats
+    result.arm=e.stats.chosenArm
+    if e.busy:return
+    if e.stats.failures>=2:
+      result.stats.phase=jtpAbandoned;return
+    if e.stats.completed<6*arms:
+      result.step=e.stats.completed
+      let round=result.step div arms
+      let atRound=result.step mod arms
+      result.arm=(atRound+round) mod arms
+      result.stats.phase=if round==0:jtpWarmup else:jtpSample
+    elif interval>0 and e.stats.stableCalls>=interval:
+      result.probing=true
+      result.step=e.stats.probeCompleted
+      if result.step==0:
+        if e.nextChallenger==e.stats.chosenArm:e.nextChallenger=(e.nextChallenger+1) mod arms
+        e.stats.challenger=e.nextChallenger
+        e.stats.probeNs=default(typeof(e.stats.probeNs))
+      result.stats=e.stats
+      let round=result.step div 2
+      let candidate=(result.step mod 2+round) mod 2==1
+      result.arm=if candidate:e.stats.challenger else:e.stats.chosenArm
+      result.stats.phase=if round==0:jtpProbeWarmup else:jtpProbeSample
+    else:
+      result.settled=true
+      result.stats.phase=jtpSettled
+    result.slot=at+1
+    result.stats.executedArm=result.arm
+    e.busy=true
+    result.started=getMonoTime()
+    return
+  result.stats.phase=jtpFull
+
+proc cancelJoint(t:JointTicket) {.inline.} =
+  if t.slot!=0:
+    let e=addr jointCache[t.slot-1]
+    if e.busy:e.busy=false;inc e.stats.failures
+
+proc finishJoint(t:var JointTicket;success:bool):TypedAttentionJointStats =
+  result=t.stats
+  if t.slot==0:return
+  let e=addr jointCache[t.slot-1]
+  let ns=(getMonoTime()-t.started).inNanoseconds
+  e.busy=false;t.slot=0
+  if not success or ns<=0:
+    inc e.stats.failures;result.failures=e.stats.failures;return
+  if t.settled:
+    if e.stats.stableCalls<high(int):inc e.stats.stableCalls
+  elif t.probing:
+    if t.step>=2:
+      let arm=ord(t.arm==e.stats.challenger)
+      e.stats.probeNs[arm][(t.step-2) div 2]=ns
+    inc e.stats.probeCompleted
+    if e.stats.probeCompleted==8:
+      let margin=if e.stats.chosenArm mod 3==0 and e.stats.challenger mod 3!=0:1.10 else:1.05
+      if credible(e.stats.probeNs[1],e.stats.probeNs[0],margin):
+        e.stats.chosenArm=e.stats.challenger
+      e.nextChallenger=(e.stats.challenger+1) mod e.stats.arms
+      e.stats.stableCalls=0;e.stats.probeCompleted=0
+      if e.stats.rechecks<high(int):inc e.stats.rechecks
+  else:
+    let arms=e.stats.arms
+    if t.step>=arms:e.stats.initialNs[t.arm][(t.step-arms) div arms]=ns
+    inc e.stats.completed
+    if e.stats.completed==6*arms:
+      # Rank against the same group baseline. Do not select a split unless
+      # it clears the 10% margin; prefer the incumbent on marginal wins.
+      var best=0
+      for candidate in 1..<arms:
+        let margin=if candidate mod 3==0:1.05 else:1.10
+        if credible(e.stats.initialNs[candidate],e.stats.initialNs[0],margin) and
+            (best==0 or credible(e.stats.initialNs[candidate],e.stats.initialNs[best],1.05)):
+          best=candidate
+      e.stats.chosenArm=best
+  result=e.stats
+  result.phase=t.stats.phase
+  result.executedArm=t.arm
+
 proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     upstream:TensorOf[F]):TypedAttentionGradients[F] =
   requireFloat(F)
@@ -544,7 +703,10 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   var staging:Storage[F]
   var slots=0
   var scheduleTrial:ScheduleTicket
+  var jointTrial:JointTicket
+  var jointActive=false
   defer:cancelSchedule(scheduleTrial)
+  defer:cancelJoint(jointTrial)
   if s.kernel==takAuto and resolved.queryGrad!=nil and resolved.kvGrad!=nil and
       gs==1 and not insidePoolJob() and
       (s.backwardSchedule==tbsSplit or (s.backwardSchedule==tbsAuto and autoSplit)):
@@ -562,10 +724,24 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
       if s.backwardSchedule==tbsAuto:
         let key:ScheduleKey=[ord(F is float64),ord(comp),ord(resolved.isa),s.batch,s.heads,s.groups,
           s.queries,s.keys,s.dk,s.dv,s.start,s.window,ord(s.causal),upstream.strides[0],
-          upstream.strides[1],upstream.strides[2],capacity,candidate,ord(orderedTuningAllowed()),2*ord(fixedLayout)+ord(threeWay)]
-        scheduleTrial=beginSchedule(key,fixedLayout,threeWay)
-        wantSplit=scheduleTrial.selected==tbsSplit
-        pairLayout=scheduleTrial.layout==tblPairs
+          upstream.strides[1],upstream.strides[2],capacity,candidate,ord(orderedTuningAllowed()),2*ord(fixedLayout)+ord(threeWay),ord(s.backwardScalarTails)]
+        if threeWay and s.backwardTuning==tbtAdaptive:
+          jointActive=true
+          let narrow=resolved.isa==isaAvx512Fma and orderedTuningAllowed() and
+            orderedAttentionDispatch(F is float64,isaAvx2Fma).isa==isaAvx2Fma
+          let arms=if narrow:6 else:3
+          let interval=if s.backwardRecheckCalls==0:64 else:s.backwardRecheckCalls
+          var jointKey:JointKey
+          for i,x in key:jointKey[i]=x
+          jointKey[21]=arms;jointKey[22]=interval
+          jointTrial=beginJoint(jointKey,arms,interval)
+          wantSplit=jointTrial.arm mod 3!=0
+          pairLayout=jointTrial.arm mod 3==2
+          if jointTrial.arm>=3:resolved=orderedAttentionDispatch(F is float64,isaAvx2Fma)
+        else:
+          scheduleTrial=beginSchedule(key,fixedLayout,threeWay)
+          wantSplit=scheduleTrial.selected==tbsSplit
+          pairLayout=scheduleTrial.layout==tblPairs
       if wantSplit:
         slots=candidate
         try:
@@ -579,9 +755,10 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   let ckp=if comp and not split:kc.basePtr else:nil
   let cvp=if comp and not split:vc.basePtr else:nil
   var trial:OrderedTuneTicket
-  if scheduleTrial.slot==0 and resolved.isa==isaAvx512Fma and s.kernel==takAuto and gs==1 and
+  if not jointActive and scheduleTrial.slot==0 and resolved.isa==isaAvx512Fma and s.kernel==takAuto and gs==1 and
       s.dk in [64,128] and s.dv in [64,128] and span>=16 and work>=65536.0:
-    let key:OrderedTuneKey=[(if split:3+slots+(if pairLayout:TypedAttentionScratchLimit else:0) else:1),ord(F is float64),ord(comp),s.batch,s.heads,s.groups,
+    let key:OrderedTuneKey=[(if split:3+slots+(if pairLayout:TypedAttentionScratchLimit else:0) else:1)+
+      (if s.backwardScalarTails:2*TypedAttentionScratchLimit else:0),ord(F is float64),ord(comp),s.batch,s.heads,s.groups,
       s.queries,s.keys,s.dk,s.dv,s.start,s.window,ord(s.causal),
       upstream.strides[0],upstream.strides[1],upstream.strides[2],parallelCapacity()]
     trial=beginOrderedTune(key,resolved.isa,orderedTuningAllowed())
@@ -589,10 +766,11 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   defer:cancelOrderedTune(trial)
   if s.kernel==takScoreOnly:resolved.gradients=nil
   if s.kernel==takValuesOnly:resolved.scores=nil
+  if s.backwardScalarTails:resolved.tailScores=nil
   let dispatch=resolved
   var failed=newSeq[uint8](groups)
   let fp=cast[ptr UncheckedArray[uint8]](addr failed[0])
-  var sv,ss,sr,pv,ps,pr,uv,us,chunks:Atomic[int]
+  var sv,ss,sr,pv,ps,pr,uv,us,chunks,stail,ptail:Atomic[int]
   template addGradient(sum,correction,term:untyped) =
     block:
       let x=term
@@ -691,6 +869,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
         discard sr.fetchAdd(counts.sr,moRelaxed);discard pv.fetchAdd(counts.pv,moRelaxed)
         discard ps.fetchAdd(counts.ps,moRelaxed);discard pr.fetchAdd(counts.pr,moRelaxed)
         discard uv.fetchAdd(counts.uv,moRelaxed);discard us.fetchAdd(counts.us,moRelaxed)
+        discard stail.fetchAdd(counts.st,moRelaxed);discard ptail.fetchAdd(counts.pt,moRelaxed)
         discard phaseChunks.fetchAdd(1,moRelaxed)
       )
       queryNs+=(getMonoTime()-qStart).inNanoseconds
@@ -816,6 +995,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
       discard sr.fetchAdd(counts.sr,moRelaxed);discard pv.fetchAdd(counts.pv,moRelaxed)
       discard ps.fetchAdd(counts.ps,moRelaxed);discard pr.fetchAdd(counts.pr,moRelaxed)
       discard uv.fetchAdd(counts.uv,moRelaxed);discard us.fetchAdd(counts.us,moRelaxed)
+      discard stail.fetchAdd(counts.st,moRelaxed);discard ptail.fetchAdd(counts.pt,moRelaxed)
       discard chunks.fetchAdd(1,moRelaxed)
     )
   for flag in failed:
@@ -823,9 +1003,10 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
   checkFinite(dq); checkFinite(dk); checkFinite(dv)
   let nsv=sv.load(moRelaxed);let npv=pv.load(moRelaxed);let nuv=uv.load(moRelaxed)
   lastBackwardStats=TypedAttentionBackwardStats(
-    isa:(if nsv>0 or npv>0 or nuv>0 or kvVectorKeys>0:dispatch.isa else:isaScalar),
+    isa:(if nsv>0 or npv>0 or nuv>0 or kvVectorKeys>0 or stail.load(moRelaxed)>0 or ptail.load(moRelaxed)>0:dispatch.isa else:isaScalar),
     scoreVectorKeys:nsv,scoreScalarKeys:ss.load(moRelaxed),scoreReplayKeys:sr.load(moRelaxed),
     dpVectorKeys:npv,dpScalarKeys:ps.load(moRelaxed),dpReplayKeys:pr.load(moRelaxed),
+    scoreTailKeys:stail.load(moRelaxed),dpTailKeys:ptail.load(moRelaxed),
     updateVectorTiles:nuv,updateScalarTiles:us.load(moRelaxed),workerChunks:chunks.load(moRelaxed),
     tuning:finishOrderedTune(trial, successful=sr.load(moRelaxed)==0 and pr.load(moRelaxed)==0),
     correctionBytes:(if comp:(float64(q.numel)+(if split:0.0 else:float64(kc.numel)+float64(vc.numel)))*float64(sizeof(F)) else:0.0),
@@ -833,6 +1014,7 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
     schedule:(if split:tbsSplit else:tbsGroups),
     scheduleTuning:finishSchedule(scheduleTrial,
       split==(scheduleTrial.selected==tbsSplit) and sr.load(moRelaxed)==0 and pr.load(moRelaxed)==0),
+    jointTuning:finishJoint(jointTrial,split==(jointTrial.arm mod 3!=0) and sr.load(moRelaxed)==0 and pr.load(moRelaxed)==0),
     stagingBytes:2*rows*slots*sizeof(F),layout:(if split and pairLayout:tblPairs else:tblRows),
     kvPairs:kvPairs,kvSingles:kvSingles,
     waves:waves,queryChunks:queryChunks,kvChunks:kvChunks,kvVectorKeys:kvVectorKeys,

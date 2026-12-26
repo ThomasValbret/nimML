@@ -19,7 +19,7 @@ type
   OrderedAttentionDispatch* = object
     isa*:CpuIsa
     lanes*:int
-    scores*:AttentionScoreKernel
+    scores*,tailScores*:AttentionScoreKernel
     values*:AttentionValueKernel
     gradients*:AttentionGradKernel
     queryGrad*:AttentionQueryGradKernel
@@ -51,6 +51,8 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
   template rowsDecl(name:untyped) =
     proc name(outp,src,indices:pointer;count,width,step:int64;add:cint)
       {.importc,cdecl,gcsafe,raises:[].}
+  scoreDecl(nml_attn_scores_tail_f32)
+  scoreDecl(nml_attn_scores_tail_f64)
   when defined(amd64):
     scoreDecl(nml_attn_scores_avx2_f32)
     scoreDecl(nml_attn_scores_avx2_f64)
@@ -102,6 +104,7 @@ proc orderedAttentionDispatch*(wide:bool; requested=activeIsa()):OrderedAttentio
     when defined(amd64) and (defined(gcc) or defined(clang)):
       if isa==isaAvx512Fma:
         return OrderedAttentionDispatch(isa:isa,lanes:(if wide:8 else:16),
+          tailScores:(if wide:nml_attn_scores_tail_f64 else:nml_attn_scores_tail_f32),
           scores:(if wide:nml_attn_scores_avx512_f64 else:nml_attn_scores_avx512_f32),
           values:(if wide:nml_attn_values_avx512_f64 else:nml_attn_values_avx512_f32),
           gradients:(if wide:nml_attn_grad_avx512_f64 else:nml_attn_grad_avx512_f32),
@@ -111,6 +114,7 @@ proc orderedAttentionDispatch*(wide:bool; requested=activeIsa()):OrderedAttentio
           rows:(if wide:nml_grad_rows_avx512_f64 else:nml_grad_rows_avx512_f32))
       if isa==isaAvx2Fma:
         return OrderedAttentionDispatch(isa:isa,lanes:(if wide:4 else:8),
+          tailScores:(if wide:nml_attn_scores_tail_f64 else:nml_attn_scores_tail_f32),
           scores:(if wide:nml_attn_scores_avx2_f64 else:nml_attn_scores_avx2_f32),
           values:(if wide:nml_attn_values_avx2_f64 else:nml_attn_values_avx2_f32),
           gradients:(if wide:nml_attn_grad_avx2_f64 else:nml_attn_grad_avx2_f32),
@@ -121,6 +125,7 @@ proc orderedAttentionDispatch*(wide:bool; requested=activeIsa()):OrderedAttentio
     when (defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
       if isa==isaNeon:
         return OrderedAttentionDispatch(isa:isa,lanes:(if wide:2 else:4),
+          tailScores:(if wide:nml_attn_scores_tail_f64 else:nml_attn_scores_tail_f32),
           scores:(if wide:nml_attn_scores_neon_f64 else:nml_attn_scores_neon_f32),
           values:(if wide:nml_attn_values_neon_f64 else:nml_attn_values_neon_f32),
           gradients:(if wide:nml_attn_grad_neon_f64 else:nml_attn_grad_neon_f32),
