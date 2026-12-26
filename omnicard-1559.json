@@ -1,0 +1,78 @@
+{
+  "number": 1559,
+  "version": "db6eea56b797c4a14bc24ef11a6d79fd2b1a5729",
+  "commands": [
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-raw"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-trace"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_norm_logits.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot65-small",
+      "17"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot65-small",
+      "43"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot65-decode",
+      "17"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot65-decode",
+      "43"
+    ]
+  ],
+  "timeout_seconds": 3600,
+  "stop_on_error": false,
+  "redo": false
+}
