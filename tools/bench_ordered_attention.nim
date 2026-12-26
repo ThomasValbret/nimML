@@ -27,6 +27,12 @@ proc assertSame[F:SomeFloat](x,y:TensorOf[F]) =
     elif F is float64:doAssert cast[uint64](x.basePtr[i])==cast[uint64](y.basePtr[i])
     else:doAssert cast[uint32](x.basePtr[i])==cast[uint32](y.basePtr[i])
 
+proc exactNormBits[F:SomeFloat](x,y:TensorOf[F]) =
+  doAssert x.shape==y.shape
+  for i in 0..<x.numel:
+    when F is float64:doAssert cast[uint64](x.basePtr[i])==cast[uint64](y.basePtr[i])
+    else:doAssert cast[uint32](x.basePtr[i])==cast[uint32](y.basePtr[i])
+
 proc pair[F:SomeFloat](width,groups,n,threads:int;backend:BackendKind;
     phase:string; policies:openArray[TypedAttentionKernel];_:typedesc[F]) =
   let q=patterned([1,4,1,width],3,F)
@@ -223,15 +229,17 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
               st.tuning.phase,",",st.tuning.completed,",",st.tuning.avx2Ns,",",st.tuning.avx512Ns,tuningSamples(st.tuning)
     for ctx in contexts:ctx.shutdown()
 
-proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false) =
+proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false;
+    decodeSmall=false;decodeWidth=256;decodeSeed=17) =
   # Larger than the Decimal fixtures; performance only, no claim of
   # high-precision reference on this synthetic model.
-  const d=256;const hidden=384;const vocab=128;const n=32
+  let d=if decodeSmall:decodeWidth else:256
+  let hidden=d*3 div 2;const vocab=128;let n=if decodeSmall:64 else:32
   const dtype=(when F is float64:"f64" else:"f32")
   const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
-  proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false):TypedLanguageModel[F] =
+  proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false;legacyNorm=false):TypedLanguageModel[F] =
     let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
-    var salt=0
+    var salt=if decodeSmall:decodeSeed else:0
     proc param(key:string;shape:openArray[int];gamma=false):TypedParameter =
       inc salt
       let x=patterned(shape,salt,F)
@@ -249,11 +257,35 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
         q:aff(p&".q",d,d),k:aff(p&".k",d,d div 2),v:aff(p&".v",d,d div 2),
         outProj:aff(p&".o",d,d),ffIn:aff(p&".up",d,hidden),ffOut:aff(p&".down",hidden,d)))
     let emb=param("emb",[vocab,d])
-    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward,accurateForwardNorm=accurateNorm),
+    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward,accurateForwardNorm=accurateNorm,legacyPreciseNormKernel=legacyNorm),
       n,emb,blocks,norm("final"),typedAffine(emb,param("head.b",[vocab])),F,tieEmbeddings=true)
   var input,target:seq[int]
   for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
   let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
+  if decodeSmall:
+    let models=[build(tgpAccurateResidual,accurateNorm=true,legacyNorm=true),
+                build(tgpAccurateResidual,accurateNorm=true)]
+    for threads in [1,4,8]:
+      let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
+      withContext(ctx):
+        for prefix in [8,32]:
+          var reference:seq[TensorOf[F]]
+          for rep in -2..<12:
+            for j in 0..<4:
+              let arm=(j+(rep+2)+decodeSeed) mod 4
+              let sess=newTypedGenerationSession(models[arm div 2],n,pageSize=8)
+              discard sess.appendTypedTokens(input[0..<prefix])
+              var logits:array[4,TensorOf[F]]
+              let start=getMonoTime()
+              for i in 0..<4:logits[i]=sess.appendTypedTokens([input[prefix+i]])
+              let ms=elapsed(start)/4.0
+              if reference.len==0:reference= @logits
+              else:
+                for i in 0..<4:exactNormBits(logits[i],reference[i])
+              doAssert sess.sessionStats.tokens==prefix+4
+              if rep>=0:echo dtype,",",decodeSeed,",",threads,",",d,",",prefix,",",arm,",",rep,",",ms,",",ctx.memoryPeakUsed
+      ctx.shutdown()
+    return
   if forwardPrototype or normPrototype:
     var models = @[build(tgpAccurateResidual),build(tgpAccurateResidual,true)]
     if normPrototype:
@@ -810,7 +842,83 @@ proc lot64Norm[F:SomeFloat](_:typedesc[F]) =
                   ord(capture),",",i,",",rep,",",ms,",",ctx.memoryPeakUsed
         ctx.shutdown()
 
-if paramCount()==1 and paramStr(1)=="--lot64-lm":
+proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F]) =
+  const dt=(when F is float64:"f64" else:"f32")
+  const widths=[1,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025]
+  # End-to-end raw API: preallocation checks, dispatch, context and output
+  #/cache allocations included. Four arms = two repeats of each policy;
+  # balance every position in each four-repetition block.
+  for n in [1,2,4,8,9]:
+    for w in widths:
+      let x=patterned([n,w],seed,F);let g=patterned([w],seed+3,F);let beta=patterned([w],seed+13,F)
+      for threads in [1,4,8]:
+        let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
+        withContext(ctx):
+          for capture in [false,true]:
+            let refOut=typedLayerNormForward(x,g,beta,capture=capture,accurateForward=true,preciseSmallRows=false).output
+            let iters=max(4,min(128,8192 div (n*w)))
+            for rep in -4..<12:
+              for j in 0..<4:
+                let arm=(j+rep+4+seed) mod 4
+                var outp:TensorOf[F]
+                let start=getMonoTime()
+                for k in 0..<iters:
+                  outp=typedLayerNormForward(x,g,beta,capture=capture,accurateForward=true,preciseSmallRows=arm>=2).output
+                let ms=elapsed(start)/float64(iters)
+                exactNormBits(outp,refOut)
+                if rep>=0:echo "api,",dt,",",seed,",",n,",",w,",",threads,",",ord(capture),",",backendAuto,",",ctx.isa,",",
+                  arm,",",rep,",",iters,",",ms,",",ctx.memoryPeakUsed
+        ctx.shutdown()
+  # Low-level native kernel timings: no API, validation or allocation in
+  # the timed interval. Include forced hardware-backed ISA controls.
+  for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    let resolved=resolveBackend(backend)
+    if backend in {backendAvx2,backendAvx512,backendNeon} and resolved!=
+        (case backend
+         of backendAvx2:isaAvx2Fma
+         of backendAvx512:isaAvx512Fma
+         of backendNeon:isaNeon
+         else:isaScalar):continue
+    let ctx=newExecutionContext(threads=1,backend=backend)
+    withContext(ctx):
+      for w in widths:
+        let x=patterned([1,w],seed,F);let g=patterned([w],seed+3,F);let b=patterned([w],seed+13,F)
+        let old=accurateNormKernel(F is float64)
+        let fast=accurateNormKernel(F is float64,w)
+        if old==nil or fast==nil:continue
+        let y=emptyOf[F]([1,w]);let hat=emptyOf[F]([1,w]);let inv=emptyOf[F]([1])
+        let reference=emptyOf[F]([1,w]);let refHat=emptyOf[F]([1,w]);let refInv=emptyOf[F]([1])
+        let iters=max(16,min(4096,32768 div w))
+        for capture in [false,true]:
+          let hp=if capture:cast[pointer](hat.basePtr) else:nil
+          let ip=if capture:cast[pointer](inv.basePtr) else:nil
+          doAssert old(x.basePtr,g.basePtr,b.basePtr,reference.basePtr,refHat.basePtr,refInv.basePtr,w.int64,1,1,1,1e-5)==1
+          for rep in -4..<12:
+            for j in 0..<4:
+              let arm=(j+rep+4+seed) mod 4
+              let kernel=if arm>=2:fast else:old
+              let start=getMonoTime()
+              for k in 0..<iters:
+                doAssert kernel(x.basePtr,g.basePtr,b.basePtr,y.basePtr,hp,ip,w.int64,1,1,1,1e-5)==1
+              let ms=elapsed(start)/float64(iters)
+              exactNormBits(y,reference)
+              if capture:exactNormBits(hat,refHat);exactNormBits(inv,refInv)
+              if rep>=0:echo "kernel,",dt,",",seed,",1,",w,",1,",ord(capture),",",backend,",",ctx.isa,",",
+                arm,",",rep,",",iters,",",ms,",",ctx.memoryPeakUsed
+    ctx.shutdown()
+
+if paramCount()==2 and paramStr(1)=="--lot65-small":
+  let seed=parseInt(paramStr(2))
+  echo "phase,dtype,seed,rows,width,threads,capture,backend,isa,arm,rep,iters,ms,peak_bytes"
+  lot65Small(seed,float32)
+  lot65Small(seed,float64)
+elif paramCount()==2 and paramStr(1)=="--lot65-decode":
+  let seed=parseInt(paramStr(2))
+  echo "dtype,seed,threads,width,prefix,arm,rep,ms,peak_bytes"
+  for width in [64,256]:
+    benchLanguage(float32,decodeSmall=true,decodeWidth=width,decodeSeed=seed)
+    benchLanguage(float64,decodeSmall=true,decodeWidth=width,decodeSeed=seed)
+elif paramCount()==1 and paramStr(1)=="--lot64-lm":
   echo "dtype,threads,d,hidden,context,layers,heads,kv_heads,vocab,mode,accurate_forward,rep,ms,loss,peak_bytes"
   benchLanguage(float32,normPrototype=true)
   benchLanguage(float64,normPrototype=true)

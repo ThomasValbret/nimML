@@ -1,6 +1,8 @@
 import std/[json, math, os]
 import nimml/core/[tensor, dtype, autograd, alloc]
 import nimml/runtime/execution_context
+import nimml/backend/dispatch
+import nimml/backend/precision/ordered_contract
 import nimml/ops/[typed_normalization, typed_logits]
 import nimml/nn/typed_mlp
 import nimml/optim/typed_optimizer
@@ -398,7 +400,107 @@ proc preciseRows[F:SomeFloat](_:typedesc[F]) =
   else:doAssert abs(r.output.basePtr[3]-legacy.output.basePtr[3])<=F(1e-6)
   x.basePtr[5]=F(NaN)
   reject:discard typedLayerNormForward(x,g,b,accurateForward=true)
+# Lot65: each SIMD lane computes the same residual arithmetic and the
+# scalar reduction order is unchanged. Check bits, not a relaxed tolerance.
+proc exactSmallNorm[F:SomeFloat](x,y:TensorOf[F]) =
+  doAssert x.shape==y.shape
+  for i in 0..<x.numel:
+    when F is float64:
+      doAssert cast[uint64](x.basePtr[i])==cast[uint64](y.basePtr[i]), "small norm FP64 at " & $i
+    else:
+      doAssert cast[uint32](x.basePtr[i])==cast[uint32](y.basePtr[i]), "small norm FP32 at " & $i
+
+proc smallRows[F:SomeFloat](_:typedesc[F]) =
+  var checks=0;var vectorChecks=0
+  for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    let resolved=resolveBackend(backend)
+    if backend in {backendAvx2,backendAvx512,backendNeon} and resolved!=
+        (case backend
+         of backendAvx2:isaAvx2Fma
+         of backendAvx512:isaAvx512Fma
+         of backendNeon:isaNeon
+         else:isaScalar):continue
+    let ctx=newExecutionContext(threads=4,backend=backend)
+    withContext(ctx):
+      for n in [1,2,4,8,9]:
+        for w in [1,2,3,4,5,7,8,9,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025]:
+          # Deliberately offset all contiguous inputs by one element; the
+          # final tail has no accessible padding in the source storage.
+          let xb=emptyOf[F]([n*w+1]);let gb=emptyOf[F]([w+1]);let bb=emptyOf[F]([w+1])
+          let x=unsafeTensorOf(xb.unsafeStorage,[n,w],[w,1],1)
+          let g=unsafeTensorOf(gb.unsafeStorage,[w],[1],1)
+          let b=unsafeTensorOf(bb.unsafeStorage,[w],[1],1)
+          for j in 0..<w:
+            g.basePtr[j]=F((j mod 17)-8)/F(9)
+            b.basePtr[j]=if j mod 7==0: -F(0.0) else:F((j mod 11)-5)/F(13)
+          for i in 0..<n:
+            for j in 0..<w:
+              let v=F(((i*19+j*17) mod 97)-48)/F(37)
+              x.basePtr[i*w+j]=case i mod 4
+                of 0: F(32)+F((j mod 7)-3)*F(0.00000762939453125)
+                of 1: v*F(pow(2.0,float64((j mod 35)-17)))
+                of 2: -F(0.0)
+                else:v
+          let eps=F(1e-5)
+          for capture in [false,true]:
+            let old=typedLayerNormForward(x,g,b,eps,capture,true,false)
+            let fast=typedLayerNormForward(x,g,b,eps,capture,true,true)
+            exactSmallNorm(old.output,fast.output)
+            if capture:
+              let dy=fullOf[F]([n,w],F(0.125))
+              let a=typedNormBackwardAccurate(old.cache,dy,residualProjection=true)
+              let c=typedNormBackwardAccurate(fast.cache,dy,residualProjection=true)
+              exactSmallNorm(a.dx,c.dx);exactSmallNorm(a.dGamma,c.dGamma);exactSmallNorm(a.dBeta,c.dBeta)
+            else:doAssert fast.cache==nil
+            inc checks
+          if n<=8 and accurateNormKernel(F is float64,w)!=accurateNormKernel(F is float64):
+            inc vectorChecks
+          if w in [7,17,65]:
+            let view=strided(x)
+            exactSmallNorm(typedLayerNormForward(view,g,b,eps,false,true,false).output,
+                           typedLayerNormForward(view,g,b,eps,false,true,true).output)
+          if w in [17,65] and n in [1,4]:
+            # Force exceptional rows after a complete SIMD group. Results
+            # and errors must agree even if the native output was partial.
+            x.basePtr[n*w-1]=(when F is float64:F(1.6e308) else:F(3e38))
+            exactSmallNorm(typedLayerNormForward(x,g,b,eps,false,true,false).output,
+                           typedLayerNormForward(x,g,b,eps,false,true,true).output)
+            x.basePtr[n*w-1]=F(NaN)
+            reject:discard typedLayerNormForward(x,g,b,eps,false,true,true)
+            x.basePtr[n*w-1]=F(1)
+            for badIndex in [0,w-2,w-1]:
+              let prev=g.basePtr[badIndex]
+              g.basePtr[badIndex]=F(NaN)
+              let live=ctx.memoryUsed
+              reject:discard typedLayerNormForward(x,g,b,eps,false,true,true)
+              doAssert ctx.memoryUsed==live
+              g.basePtr[badIndex]=prev
+              let saved=b.basePtr[badIndex]
+              b.basePtr[badIndex]=F(Inf)
+              reject:discard typedLayerNormForward(x,g,b,eps,true,true,true)
+              doAssert ctx.memoryUsed==live
+              b.basePtr[badIndex]=saved
+    ctx.shutdown()
+  # Context switches and the raw (unvalidated) TLS override must not carry a
+  # previously selected native SIMD kernel to a different requested ISA.
+  block:
+    let saved=threadIsaOverride()
+    try:
+      setThreadIsaOverride(isaScalar)
+      let scalar=accurateNormKernel(F is float64,65,true)
+      setThreadIsaOverride((when defined(amd64):isaNeon else:isaAvx512Fma))
+      doAssert accurateNormKernel(F is float64,65,true)==scalar
+      setThreadIsaOverride(isaScalar)
+      doAssert accurateNormKernel(F is float64,65,true)==scalar
+    finally:
+      if saved.enabled:setThreadIsaOverride(saved.isa)
+      else:clearThreadIsaOverride()
+  when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)) and not defined(nimmlForceScalar):
+    if resolveBackend(backendAuto)!=isaScalar:doAssert vectorChecks>0
+  echo "Lot65 bitwise output/cache VJP: ",checks," comparisons; SIMD configurations: ",vectorChecks
+
 preciseRows(float32);preciseRows(float64)
+smallRows(float32);smallRows(float64)
 if paramCount()>0:writeFile(paramStr(1) & ".norm64.json",$norm64Obs & "\n")
 normCases(float32); normCases(float64)
 logitCases(float32); logitCases(float64)

@@ -55,7 +55,7 @@ proc raw[F](t: TensorOf[F]) =
   checkTensor(t)
   if t.requiresGrad: raise newException(TensorError,"normalization raw API requires detached tensors")
 
-proc checkInputs[F](x,gamma,beta: TensorOf[F]; epsilon: F) =
+proc checkInputShape[F](x,gamma,beta: TensorOf[F]; epsilon: F) =
   requireFloat(F)
   raw(x); raw(gamma); raw(beta)
   if x.shape.len != 2 or x.shape[0] <= 0 or x.shape[1] <= 0 or
@@ -63,9 +63,15 @@ proc checkInputs[F](x,gamma,beta: TensorOf[F]; epsilon: F) =
     raise newException(TensorError,"typed normalization requires [batch,feature], gamma/beta [feature]")
   if not finite(epsilon) or epsilon <= F(0):
     raise newException(ValueError,"typed normalization epsilon must be positive and finite")
-  for j in 0..<x.shape[1]:
+
+proc checkWeights[F](gamma,beta:TensorOf[F]) =
+  for j in 0..<gamma.shape[0]:
     discard checkedValue(gamma.basePtr[j*gamma.strides[0]])
     discard checkedValue(beta.basePtr[j*beta.strides[0]])
+
+proc checkInputs[F](x,gamma,beta:TensorOf[F];epsilon:F) =
+  checkInputShape(x,gamma,beta,epsilon)
+  checkWeights(gamma,beta)
 
 proc coordinate[F](x: F; s: NormStats[F]): F {.inline.} =
   if s.scaledInput: x/s.scale
@@ -117,32 +123,49 @@ proc newCache[F](x,gamma: TensorOf[F]; byFeature,fixedStats: bool): TypedNormCac
     gamma:gamma.to(F),byFeature:byFeature,fixedStats:fixedStats)
 
 proc typedLayerNormForward*[F: SomeFloat](x,gamma,beta: TensorOf[F];
-    epsilon: F = F(1e-5); capture = true; accurateForward=false): TypedNormForward[F] =
-  checkInputs(x,gamma,beta,epsilon)
+    epsilon: F = F(1e-5); capture = true; accurateForward=false;
+    preciseSmallRows=true): TypedNormForward[F] =
+  checkInputShape(x,gamma,beta,epsilon)
   let n=x.shape[0]; let c=x.shape[1]
   let px=x.basePtr; let sx=x.strides[0]; let sc=x.strides[1]
   let pg=gamma.basePtr; let pb=beta.basePtr
+  # Validate weights before allocating even on the specialized path.
+  let small=accurateForward and preciseSmallRows and n<=8
+  let contiguous=small and sc==1 and gamma.strides[0]==1 and beta.strides[0]==1
+  let kernel=if accurateForward:accurateNormKernel(F is float64,(if contiguous:c else:0),cachedSmall=small) else:nil
+  let checker=if contiguous and c>=16:accurateNormWeightKernel(kernel) else:nil
+  if checker==nil:checkWeights(gamma,beta)
+  elif checker(pg,pb,int64(c))==0:failNumber("nonfinite typed normalization value")
   result.output=emptyOf[F](x.shape)
   if capture: result.cache=newCache(x,gamma,false,false)
   if accurateForward:
-    let kernel=accurateNormKernel(F is float64)
     if kernel!=nil:
       let dst=result.output.basePtr
       let hat=if capture:result.cache.xhat.basePtr else:nil
       let inv=if capture:result.cache.invStd.basePtr else:nil
       let sg=gamma.strides[0];let sb=beta.strides[0]
-      var replay:Atomic[bool]
-      # Independent rows, disjoint outputs. On any exceptional row replay
-      # the entire operation in the established scaled path; never expose
-      # partial native output or raise an exception in a worker.
-      parallelForWork(n,float64(n)*float64(c)*8.0,proc(first,last:int) {.gcsafe.} =
-        for i in first..<last:
-          if kernel(addr px[i*sx],pg,pb,addr dst[i*c],
-              (if hat==nil:nil else:cast[pointer](addr hat[i*c])),
-              (if inv==nil:nil else:cast[pointer](addr inv[i])),
-              int64(c),int64(sc),int64(sg),int64(sb),float64(epsilon))==0:
-            replay.store(true,moRelaxed))
-      if not replay.load(moRelaxed):return
+      let work=float64(n)*float64(c)*8.0
+      template runRow(i:int):bool =
+        kernel(addr px[i*sx],pg,pb,addr dst[i*c],
+          (if hat==nil:nil else:cast[pointer](addr hat[i*c])),
+          (if inv==nil:nil else:cast[pointer](addr inv[i])),
+          int64(c),int64(sc),int64(sg),int64(sb),float64(epsilon))!=0
+      # Independent rows, disjoint outputs. Retain the same admission
+      # threshold as parallelForWork, but skip its closure/atomics on small
+      # calls (notably a single token). Any failure replays the whole op.
+      if small and (n==1 or work<65536.0):
+        var ok=true
+        for i in 0..<n:
+          if not runRow(i):
+            ok=false
+            break
+        if ok:return
+      else:
+        var replay:Atomic[bool]
+        parallelForWork(n,work,proc(first,last:int) {.gcsafe.} =
+          for i in first..<last:
+            if not runRow(i):replay.store(true,moRelaxed))
+        if not replay.load(moRelaxed):return
   for i in 0..<n:
     let s=stats(px,i*sx,sc,c,epsilon)
     if capture: result.cache.invStd.basePtr[i]=s.inv

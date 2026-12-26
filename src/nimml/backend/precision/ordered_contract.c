@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 
 #if defined(__FAST_MATH__)
 #error "ordered contraction requires strict FP arithmetic"
@@ -319,4 +320,153 @@ NORM64_KERNEL(,portable_,nml_norm_precise_f64,double)
 NORM64_FAMILY(NORM64_FMA_TARGET,x86_)
 NORM64_WIDE_F32(NORM64_FMA_TARGET,nml_norm_fma_f32)
 NORM64_KERNEL(NORM64_FMA_TARGET,x86_,nml_norm_fma_f64,double)
+#endif
+
+/* Small-row contiguous normalization. SIMD computes independent centered
+ * values/products, but the compensated reductions consume lanes in their
+ * original order. Thus neither the ISA nor vector width changes the numeric
+ * contract. Full-vector loads only; tails use the original scalar formulas.
+ * No width-sized storage, no padding, and no allocation. */
+#define NORM_VEC_FAMILY(ATTR,P,V,F,L,FMA) \
+typedef struct { V hi,lo; } CAT2(P,_dd); \
+ATTR NORM64_INLINE V CAT2(P,_splat)(double a) { V v; for(int i=0;i<L;i++)v[i]=a; return v; } \
+ATTR NORM64_INLINE CAT2(P,_dd) CAT2(P,_sum)(V a,V b) { \
+    V s=a+b,v=s-a; return (CAT2(P,_dd)){s,(a-(s-v))+(b-v)}; \
+} \
+ATTR NORM64_INLINE CAT2(P,_dd) CAT2(P,_add)(CAT2(P,_dd) a,CAT2(P,_dd) b) { \
+    CAT2(P,_dd) s=CAT2(P,_sum)(a.hi,b.hi); \
+    return CAT2(P,_sum)(s.hi,s.lo+a.lo+b.lo); \
+} \
+ATTR NORM64_INLINE CAT2(P,_dd) CAT2(P,_mul)(CAT2(P,_dd) a,CAT2(P,_dd) b) { \
+    V p=a.hi*b.hi; \
+    return CAT2(P,_sum)(p,FMA(a.hi,b.hi,-p)+a.hi*b.lo+a.lo*b.hi+a.lo*b.lo); \
+} \
+ATTR NORM64_INLINE CAT2(P,_dd) CAT2(P,_broadcast)(norm64_dd a) { \
+    return (CAT2(P,_dd)){CAT2(P,_splat)(a.hi),CAT2(P,_splat)(a.lo)}; \
+} \
+ATTR NORM64_INLINE V CAT2(P,_load64)(const double *p) { V v; memcpy(&v,p,sizeof(v)); return v; } \
+ATTR NORM64_INLINE V CAT2(P,_load32)(const float *p) { F v; memcpy(&v,p,sizeof(v)); return __builtin_convertvector(v,V); } \
+ATTR NORM64_INLINE CAT2(P,_dd) CAT2(P,_center)(const double *p,V negAnchor,CAT2(P,_dd) negMean) { \
+    return CAT2(P,_add)(CAT2(P,_sum)(CAT2(P,_load64)(p),negAnchor),negMean); \
+} \
+ATTR int CAT2(P,_f64)(const double *x,const double *g,const double *b,double *out,double *hat,double *inv, \
+        int64_t n,int64_t xs,int64_t gs,int64_t bs,double eps) { \
+    const double limit=0x1p450,tiny=0x1p-450; \
+    if(n<L||xs!=1||gs!=1||bs!=1||!(eps>=tiny&&eps<=limit))return 0; \
+    const double anchor=x[0]; if(!isfinite(anchor))return 0; \
+    const V negAnchor=CAT2(P,_splat)(-anchor),zero={0}; \
+    const int64_t end=n-n%L; norm64_dd mean=norm64_d(0); \
+    for(int64_t j=0;j<end;j+=L){ \
+        V v=CAT2(P,_load64)(x+j); CAT2(P,_dd) a=CAT2(P,_sum)(v,negAnchor); \
+        for(int l=0;l<L;l++){ \
+            if(!isfinite(v[l])||!isfinite(a.hi[l])||fabs(a.hi[l])>limit|| \
+                (a.hi[l]!=0&&fabs(a.hi[l])<tiny))return 0; \
+            mean=norm64_add(mean,(norm64_dd){a.hi[l],a.lo[l]}); \
+        } \
+    } \
+    for(int64_t j=end;j<n;j++){ \
+        double v=x[j]; norm64_dd a=norm64_sum2(v,-anchor); \
+        if(!isfinite(v)||!isfinite(a.hi)||fabs(a.hi)>limit||(a.hi!=0&&fabs(a.hi)<tiny))return 0; \
+        mean=norm64_add(mean,a); \
+    } \
+    mean=CAT2(P,_divide)(mean,norm64_d((double)n)); \
+    CAT2(P,_dd) negMean=CAT2(P,_broadcast)(norm64_neg(mean)); norm64_dd var=norm64_d(0); \
+    for(int64_t j=0;j<end;j+=L){ \
+        CAT2(P,_dd) a=CAT2(P,_center)(x+j,negAnchor,negMean),sq=CAT2(P,_mul)(a,a); \
+        for(int l=0;l<L;l++)var=norm64_add(var,(norm64_dd){sq.hi[l],sq.lo[l]}); \
+    } \
+    for(int64_t j=end;j<n;j++){norm64_dd a=norm64_add(norm64_sum2(x[j],-anchor),norm64_neg(mean)); \
+        var=norm64_add(var,CAT2(P,_scalar_mul)(a,a));} \
+    var=norm64_add(CAT2(P,_divide)(var,norm64_d((double)n)),norm64_d(eps)); \
+    if(!(var.hi>0&&isfinite(var.hi)))return 0; \
+    norm64_dd inverse=CAT2(P,_divide)(norm64_d(1),CAT2(P,_root)(var)); \
+    double ri=inverse.hi+inverse.lo; if(!isfinite(ri))return 0; \
+    CAT2(P,_dd) vi=CAT2(P,_broadcast)(inverse); \
+    for(int64_t j=0;j<end;j+=L){ \
+        CAT2(P,_dd) z=CAT2(P,_mul)(CAT2(P,_center)(x+j,negAnchor,negMean),vi); \
+        CAT2(P,_dd) y=CAT2(P,_add)(CAT2(P,_mul)(z,(CAT2(P,_dd)){CAT2(P,_load64)(g+j),zero}), \
+            (CAT2(P,_dd)){CAT2(P,_load64)(b+j),zero}); \
+        V zh=z.hi+z.lo, yy=y.hi+y.lo; \
+        for(int l=0;l<L;l++)if(!isfinite(zh[l])||!isfinite(yy[l]))return 0; \
+        if(hat)memcpy(hat+j,&zh,sizeof(zh)); memcpy(out+j,&yy,sizeof(yy)); \
+    } \
+    for(int64_t j=end;j<n;j++){ \
+        norm64_dd a=norm64_add(norm64_sum2(x[j],-anchor),norm64_neg(mean)); \
+        norm64_dd z=CAT2(P,_scalar_mul)(a,inverse); \
+        norm64_dd y=norm64_add(CAT2(P,_scalar_mul)(z,norm64_d(g[j])),norm64_d(b[j])); \
+        double zh=z.hi+z.lo, yy=y.hi+y.lo; if(!isfinite(zh)||!isfinite(yy))return 0; \
+        if(hat)hat[j]=zh; out[j]=yy; \
+    } \
+    if(inv)*inv=ri; return 1; \
+} \
+ATTR int CAT2(P,_f32)(const float *x,const float *g,const float *b,float *out,float *hat,float *inv, \
+        int64_t n,int64_t xs,int64_t gs,int64_t bs,double eps) { \
+    if(n<L||xs!=1||gs!=1||bs!=1)return 0; \
+    double anchor=x[0],sum=0,correction=0; if(!isfinite(anchor))return 0; \
+    V va=CAT2(P,_splat)(anchor); const int64_t end=n-n%L; \
+    for(int64_t j=0;j<end;j+=L){ \
+        V v=CAT2(P,_load32)(x+j),d=v-va; \
+        for(int l=0;l<L;l++){if(!isfinite(v[l]))return 0;norm64_accumulate(&sum,&correction,d[l]);} \
+    } \
+    for(int64_t j=end;j<n;j++){double v=x[j];if(!isfinite(v))return 0;norm64_accumulate(&sum,&correction,v-anchor);} \
+    double mean=(sum+correction)/(double)n; sum=0;correction=0; V vm=CAT2(P,_splat)(mean); \
+    for(int64_t j=0;j<end;j+=L){ \
+        V d=(CAT2(P,_load32)(x+j)-va)-vm,sq=d*d; \
+        for(int l=0;l<L;l++)norm64_accumulate(&sum,&correction,sq[l]); \
+    } \
+    for(int64_t j=end;j<n;j++){double d=((double)x[j]-anchor)-mean;norm64_accumulate(&sum,&correction,d*d);} \
+    double inverse=1/sqrt((sum+correction)/(double)n+eps); \
+    float ri=(float)inverse; if(!isfinite(ri))return 0; V vi=CAT2(P,_splat)(inverse); \
+    for(int64_t j=0;j<end;j+=L){ \
+        V z=((CAT2(P,_load32)(x+j)-va)-vm)*vi, y=FMA(z,CAT2(P,_load32)(g+j),CAT2(P,_load32)(b+j)); \
+        F zh=__builtin_convertvector(z,F),yy=__builtin_convertvector(y,F); \
+        for(int l=0;l<L;l++)if(!isfinite(zh[l])||!isfinite(yy[l]))return 0; \
+        if(hat)memcpy(hat+j,&zh,sizeof(zh)); memcpy(out+j,&yy,sizeof(yy)); \
+    } \
+    for(int64_t j=end;j<n;j++){ \
+        double z=(((double)x[j]-anchor)-mean)*inverse; float zh=(float)z,yy=(float)fma(z,(double)g[j],(double)b[j]); \
+        if(!isfinite(zh)||!isfinite(yy))return 0; if(hat)hat[j]=zh;out[j]=yy; \
+    } \
+    if(inv)*inv=ri;return 1; \
+}
+
+/* Preallocation weight check for contiguous small rows. Same SIMD ISA
+ * as the selected row kernel; no speculative loads and no FP32 promotion.
+ * Ordered comparisons reject both infinities and NaNs. */
+#define NORM_CHECK(ATTR,NAME,T,V,L,MAXVAL) \
+ATTR int NAME(const T *g,const T *b,int64_t n){ \
+    const int64_t end=n-n%L; V lim;for(int l=0;l<L;l++)lim[l]=MAXVAL; \
+    for(int64_t j=0;j<end;j+=L){ V a,c; memcpy(&a,g+j,sizeof(a)); memcpy(&c,b+j,sizeof(c)); \
+        __typeof__(a<=lim) valid=(a<=lim)&(a>=-lim)&(c<=lim)&(c>=-lim); \
+        for(int l=0;l<L;l++)if(!valid[l])return 0; \
+    } \
+    for(int64_t j=end;j<n;j++)if(!isfinite(g[j])||!isfinite(b[j]))return 0; \
+    return 1; \
+}
+
+/* Instantiate scalar DD helpers under the same target as each SIMD family.
+ * Keep names separate so the compiler can inline explicit residual FMAs. */
+#if defined(__x86_64__)
+NORM64_FAMILY(ACC_A2,nml_ns2)
+NORM64_FAMILY(ACC_A5,nml_ns5)
+#define nml_ns2_divide nml_ns2divide
+#define nml_ns2_root nml_ns2root
+#define nml_ns2_scalar_mul nml_ns2mul
+#define nml_ns5_divide nml_ns5divide
+#define nml_ns5_root nml_ns5root
+#define nml_ns5_scalar_mul nml_ns5mul
+NORM_VEC_FAMILY(ACC_A2,nml_ns2,d4,f4,4,FMA4)
+NORM_VEC_FAMILY(ACC_A5,nml_ns5,d8,f8,8,FMA8)
+NORM_CHECK(ACC_A2,nml_ns2_check_f64,double,d4,4,DBL_MAX)
+NORM_CHECK(ACC_A2,nml_ns2_check_f32,float,f4,4,FLT_MAX)
+NORM_CHECK(ACC_A5,nml_ns5_check_f64,double,d8,8,DBL_MAX)
+NORM_CHECK(ACC_A5,nml_ns5_check_f32,float,f8,8,FLT_MAX)
+#elif defined(__aarch64__)
+NORM64_FAMILY(,nml_nsn)
+#define nml_nsn_divide nml_nsndivide
+#define nml_nsn_root nml_nsnroot
+#define nml_nsn_scalar_mul nml_nsnmul
+NORM_VEC_FAMILY(,nml_nsn,d2,f2,2,FMA2)
+NORM_CHECK(,nml_nsn_check_f64,double,d2,2,DBL_MAX)
+NORM_CHECK(,nml_nsn_check_f32,float,f2,2,FLT_MAX)
 #endif
