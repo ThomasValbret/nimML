@@ -2,7 +2,7 @@
 ## Warmed modes alternate per repetition. Full geometry grid plus isolated
 ## score/value phase ablations and explicit hardware-backed ISA comparisons.
 ## Timed regions exclude compilation, setup and validation.
-import std/[monotimes,times,math,os,strutils]
+import std/[sequtils,monotimes,times,math,os,strutils]
 import nimml/core/[tensor,dtype,token_ids]
 import nimml/nn/typed_transformer
 import nimml/optim/typed_optimizer
@@ -223,13 +223,13 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
               st.tuning.phase,",",st.tuning.completed,",",st.tuning.avx2Ns,",",st.tuning.avx512Ns,tuningSamples(st.tuning)
     for ctx in contexts:ctx.shutdown()
 
-proc benchLanguage[F:SomeFloat](_:typedesc[F]) =
+proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false) =
   # Larger than the Decimal fixtures; performance only, no claim of
   # high-precision reference on this synthetic model.
   const d=256;const hidden=384;const vocab=128;const n=32
   const dtype=(when F is float64:"f64" else:"f32")
   const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
-  proc build(policy:TypedGradientProducts):TypedLanguageModel[F] =
+  proc build(policy:TypedGradientProducts;accurateForward=false):TypedLanguageModel[F] =
     let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
     var salt=0
     proc param(key:string;shape:openArray[int];gamma=false):TypedParameter =
@@ -249,11 +249,40 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F]) =
         q:aff(p&".q",d,d),k:aff(p&".k",d,d div 2),v:aff(p&".v",d,d div 2),
         outProj:aff(p&".o",d,d),ffIn:aff(p&".up",d,hidden),ffOut:aff(p&".down",hidden,d)))
     let emb=param("emb",[vocab,d])
-    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy),
+    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward),
       n,emb,blocks,norm("final"),typedAffine(emb,param("head.b",[vocab])),F,tieEmbeddings=true)
   var input,target:seq[int]
   for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
   let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
+  if forwardPrototype:
+    let models=[build(tgpAccurateResidual),build(tgpAccurateResidual,true)]
+    let reference=[models[0].predict(ids),models[1].predict(ids)]
+    for j in 0..<reference[0].numel:
+      let a=reference[0].basePtr[j];let b=reference[1].basePtr[j]
+      doAssert abs(a-b)<=F((when F is float64:2e-10 else:8e-5))*max(F(1),abs(a))
+    for threads in [1,4,8]:
+      let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
+      withContext(ctx):
+        for mode in ["predict","train"]:
+          for rep in -4..<12:
+            for j in 0..1:
+              let i=if rep mod 2==0:j else:1-j
+              let m=models[i]
+              for p in m.parameters:p.zeroGrad()
+              var logits:TensorOf[F];var loss=F(0)
+              let start=getMonoTime()
+              if mode=="predict":logits=m.predict(ids)
+              else:
+                let batch=m.accumulateLanguageLoss(ids,labels)
+                doAssert batch.accepted and batch.tokens==n
+                logits=batch.logits;loss=batch.sumLoss
+              let ms=elapsed(start)
+              assertSame(logits,reference[i])
+              if rep>=0:
+                echo dtype,",",threads,",",d,",",hidden,",",n,",2,4,2,",vocab,",",mode,",",i,",",rep,",",ms,",",loss,",",ctx.memoryPeakUsed
+              for p in m.parameters:p.zeroGrad()
+      ctx.shutdown()
+    return
   var models:seq[TypedLanguageModel[F]]
   for policy in policies:models.add(build(policy))
   let expected=models[0].predict(ids)
@@ -583,7 +612,7 @@ proc lot61Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
 # Lot 62: only one dtype per output keeps the proof comfortably bounded.
 # Fixed controls isolate layout, compaction, and full-span specialization.
 # Auto compares the exact lot-61 rectangular policy versus production.
-proc lot62Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F]) =
+proc lot62Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F];lot63=false) =
   let q=patterned([1,4,n,width],3,F);let k=patterned([1,g,m,width],1,F)
   let v=patterned([1,g,m,width],2,F);let dy=patterned([1,4,n,width],4,F)
   type Arm=object
@@ -599,23 +628,33 @@ proc lot62Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F]) 
   # some old/new auto arm can be admitted; one-thread and tiny shapes
   # collect nine matched actual auto calls without forced probes.
   let longAuto=t>1 and 4*n>=t*4 and g<=t div 2 and
-    (float64(4*n)*float64(if window>0:window else:m)*float64(2*width)>=1_000_000 or
+    ((float64(4*n)*float64(if window>0:window else:m)*float64(2*width)>=1_000_000 and
+      (not lot63 or window==0 or (window>=32 and window>=m div 4))) or
      (window>0 and min(n,window+1)<=n div 2 and float64(4*n)*float64(window)*float64(2*width)>=262144))
   for be in backends:
     let ctx=newExecutionContext(threads=t,backend=be,memoryLimit=192*1024*1024)
     withContext(ctx):
       if be==backendAuto:
-        for (label,staging) in [("old",tasRectangular),("auto",tasAuto)]:
-          let cfg=typedAttentionConfig(causal=causal,window=window,backwardStaging=staging,
-            backwardRecheckCalls=9)
-          arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be))
+        if lot63:
+          var modes=[("legacy",(if causal:tasAuto else:tasFullSpan),tbtJointRankedLegacy,0),
+                     ("auto",tasAuto,tbtAdaptive,0),("aa",tasAuto,tbtAdaptive,1)].toSeq
+          if not causal:modes.add(("legacy-rect",tasAuto,tbtJointRankedLegacy,0))
+          for (label,staging,tuning,replica) in modes:
+            let cfg=typedAttentionConfig(causal=causal,window=window,backwardStaging=staging,
+              backwardTuning=tuning,backwardTuneReplica=replica,backwardRecheckCalls=9)
+            arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be))
+        else:
+          for (label,staging) in [("old",tasRectangular),("auto",(if causal:tasAuto else:tasFullSpan))]:
+            let cfg=typedAttentionConfig(causal=causal,window=window,backwardStaging=staging,
+              backwardTuning=tbtJointRankedLegacy,backwardRecheckCalls=9)
+            arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be))
       else:
         for (label,schedule,layout,staging,dense) in [
             ("groups",tbsGroups,tblRows,tasRectangular,false),
             ("rows-rect",tbsSplit,tblRows,tasRectangular,false),
             ("pairs-rect",tbsSplit,tblPairs,tasRectangular,false),
-            ("rows-new",tbsSplit,tblRows,(if window>0:tasCompact else:tasAuto),false),
-            ("pairs-new",tbsSplit,tblPairs,(if window>0:tasCompact else:tasAuto),false),
+            ("rows-new",tbsSplit,tblRows,(if window>0:tasCompact else:tasFullSpan),false),
+            ("pairs-new",tbsSplit,tblPairs,(if window>0:tasCompact else:tasFullSpan),false),
             ("rows-dense",tbsSplit,tblRows,tasRectangular,true),
             ("pairs-dense",tbsSplit,tblPairs,tasRectangular,true)]:
           if t==1 and schedule==tbsSplit:continue
@@ -624,7 +663,15 @@ proc lot62Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F]) 
           let cfg=typedAttentionConfig(causal=causal,window=window,backwardSchedule=schedule,
             backwardLayout=layout,backwardStaging=staging,backwardDenseStaging=dense)
           arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be))
-  let autoCount=2
+        # A/A fixed control uses the very same cache and context, so
+        # any measured difference is sampling/load noise, not arithmetic.
+        if lot63:
+          for i in 0..<arms.len:
+            let a=arms[i]
+            if a.be==be and a.label=="groups":
+              arms.add(Arm(ctx:a.ctx,cache:a.cache,label:"groups-repeat",be:a.be))
+              break
+  let autoCount=if lot63:(if causal:3 else:4) else:2
   withContext(arms[autoCount].ctx):
     expected=typedAttentionBackward(arms[autoCount].cache,dy)
   var visible,packed,liveTiles:int
@@ -656,6 +703,7 @@ proc lot62Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F]) 
         if st.compactStaging:
           doAssert window>0 and a.label notin ["old","rows-rect","pairs-rect"]
         if st.fullSpanStaging:doAssert not causal and not dense
+        if lot63:doAssert st.fullSpanStaging==(not causal and a.label in ["legacy","rows-new","pairs-new"])
       else:
         doAssert st.stagingBytes==0 and st.stagingProbabilityWrites==0 and st.producerTiles==0
       echo (when F is float64:"f64" else:"f32"),",",t,",",n,",",m,",",width,",",g,",",window,",",ord(causal),",",
@@ -668,11 +716,16 @@ proc lot62Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F]) 
   # 36 cold calls for all actual auto configurations (even bypass),
   # but no expensive long calibration for obviously tiny cases.
   for rep in 0..<(if longAuto:36 else:12):
-    for j in 0..<autoCount:sample((j+rep) mod autoCount,rep,"cold")
-  for rep in 0..<(if longAuto:34 else:9):
+    for j in 0..<autoCount:
+      let i=if not lot63:(j+rep) mod autoCount
+            elif rep mod 2==0:(j+rep div 2) mod autoCount
+            else:(autoCount-1-j+rep div 2) mod autoCount
+      sample(i,rep,"cold")
+  let fixedReps=if lot63:12 else:9
+  for rep in 0..<(if longAuto:(if lot63:54 else:34) else:fixedReps):
     for j in 0..<arms.len:
       let i=if rep mod 2==0:(j+rep div 2) mod arms.len else:(arms.len-1-j+rep div 2) mod arms.len
-      if i<autoCount or rep<9:sample(i,rep,(if i<autoCount:"stream" else:"fixed"))
+      if i<autoCount or rep<fixedReps:sample(i,rep,(if i<autoCount:"stream" else:"fixed"))
   for i in 0..<arms.len:
     if i==0 or arms[i].ctx!=arms[i-1].ctx:arms[i].ctx.shutdown()
 
@@ -686,7 +739,26 @@ proc lot62Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
     if quick and not (n in [31,129,17] or (n==65 and m in [129,513])):continue
     lot62Case(n,m,width,g,t,window,causal,F)
 
-if paramCount()==1 and paramStr(1) in ["--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick"]:
+proc lot63Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
+  for (n,m,width,g,t,window,causal) in [
+      (31,31,64,4,1,0,true),(512,512,64,1,8,0,true),(1024,1024,64,1,4,0,true),
+      (65,129,64,2,4,0,false),(257,513,64,2,8,0,false),
+      (129,513,64,1,4,17,true),(65,513,64,2,8,1,true),(513,2049,64,1,8,17,true),
+      (257,1025,128,2,4,65,true),
+      (127,513,64,1,4,4,true),(128,513,64,1,4,4,true),
+      (65,129,64,1,4,31,true),(65,129,64,1,4,32,true)]:
+    if quick and not (n==31 or n==127 or n==128 or n==65 and m==129):continue
+    lot62Case(n,m,width,g,t,window,causal,F,lot63=true)
+
+if paramCount()==1 and paramStr(1)=="--lot63-forward":
+  echo "dtype,threads,d,hidden,context,layers,heads,kv_heads,vocab,mode,accurate_forward,rep,ms,loss,peak_bytes"
+  benchLanguage(float32,forwardPrototype=true)
+  benchLanguage(float64,forwardPrototype=true)
+elif paramCount()==1 and paramStr(1) in ["--lot63-f32","--lot63-f64","--lot63-f32-quick","--lot63-f64-quick"]:
+  echo "dtype,threads,context,keys,head_width,kv_heads,window,causal,backend,arm,phase,rep,ms,schedule,layout,isa,staging_bytes,waves,query_ns,kv_ns,pwrites,tiles,empty_tiles,delta_native,compact,full_span,kv_pairs,kv_singles,skipped_keys,joint_phase,arms,completed,chosen,executed,challenger,rechecks,failures"
+  if paramStr(1).startsWith("--lot63-f32"):lot63Bench(float32,paramStr(1).endsWith("-quick"))
+  else:lot63Bench(float64,paramStr(1).endsWith("-quick"))
+elif paramCount()==1 and paramStr(1) in ["--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick"]:
   echo "dtype,threads,context,keys,head_width,kv_heads,window,causal,backend,arm,phase,rep,ms,schedule,layout,isa,staging_bytes,waves,query_ns,kv_ns,pwrites,tiles,empty_tiles,delta_native,compact,full_span,kv_pairs,kv_singles,skipped_keys,joint_phase,arms,completed,chosen,executed,challenger,rechecks,failures"
   if paramStr(1).startsWith("--lot62-f32"):lot62Bench(float32,paramStr(1).endsWith("-quick"))
   else:lot62Bench(float64,paramStr(1).endsWith("-quick"))
