@@ -1,0 +1,59 @@
+{
+  "number": 1557,
+  "version": "6e6d9d4e90cbb251b618849f9720d5fe3e5f4769",
+  "commands": [
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot63-trace"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_attention.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot63-f32"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot63-f64"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot63-forward"
+    ]
+  ],
+  "timeout_seconds": 3600,
+  "stop_on_error": false,
+  "redo": false
+}
