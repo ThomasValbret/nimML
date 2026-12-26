@@ -27,6 +27,7 @@ type
     gradientProducts*:TypedGradientProducts ## affine and normalization VJP; no forward change
     attentionBackwardTuning*:TypedAttentionBackwardTuning ## opt-in two-arm anchor available
     legacyPreciseNormKernel*:bool ## compare/replay the pre-lot65 precise execution path
+    preferAvx2Norm32*:bool ## opt-in narrow SIMD for small precise FP32 norms, auto backend only
     accurateForwardNorm*:bool ## opt-in row-local precise forward LayerNorm
     accurateForwardNormSite*:int ## 0=all, 1..2*blocks in execution order; LM final=2*blocks+1
     accurateForwardAffine*:bool ## opt-in product-residual contractions in forward; bias add unchanged
@@ -105,11 +106,11 @@ func finite[F:SomeFloat](x:F):bool {.inline.} =
 proc typedTransformerConfig*(d,heads,hidden:int; kvHeads=0; causal=true;
     window=0; epsilon=1e-5; ropeBase=10000.0;
     activation=tfaGelu;gradientAccumulation=tgaCompensated;gradientProducts=tgpRounded;
-    accurateForwardAffine=false;accurateForwardNorm=false;accurateForwardNormSite=0;attentionBackwardTuning=tbtAdaptive;legacyPreciseNormKernel=false):TypedTransformerConfig =
+    accurateForwardAffine=false;accurateForwardNorm=false;accurateForwardNormSite=0;attentionBackwardTuning=tbtAdaptive;legacyPreciseNormKernel=false;preferAvx2Norm32=false):TypedTransformerConfig =
   TypedTransformerConfig(d:d,heads:heads,kvHeads:(if kvHeads==0:heads else:kvHeads),
     hidden:hidden,causal:causal,window:window,epsilon:epsilon,ropeBase:ropeBase,
     activation:activation,gradientAccumulation:gradientAccumulation,gradientProducts:gradientProducts,
-    accurateForwardAffine:accurateForwardAffine,accurateForwardNorm:accurateForwardNorm,accurateForwardNormSite:accurateForwardNormSite,attentionBackwardTuning:attentionBackwardTuning,legacyPreciseNormKernel:legacyPreciseNormKernel)
+    accurateForwardAffine:accurateForwardAffine,accurateForwardNorm:accurateForwardNorm,accurateForwardNormSite:accurateForwardNormSite,attentionBackwardTuning:attentionBackwardTuning,legacyPreciseNormKernel:legacyPreciseNormKernel,preferAvx2Norm32:preferAvx2Norm32)
 
 proc checkedConfig[F:SomeFloat](c:TypedTransformerConfig; _:typedesc[F]) =
   when not (F is float32 or F is float64):
@@ -246,7 +247,7 @@ proc normFw[F:SomeFloat](m:TypedTransformer[F]; s:Norm;x:TensorOf[F];
   let gamma=m.owners[s.gamma].valueAs(F);let beta=m.owners[s.beta].valueAs(F)
   result=typedLayerNormForward(x,gamma,beta,F(m.cfg.epsilon),capture,
     m.cfg.accurateForwardNorm and (m.cfg.accurateForwardNormSite==0 or m.cfg.accurateForwardNormSite==site),
-    not m.cfg.legacyPreciseNormKernel)
+    not m.cfg.legacyPreciseNormKernel,m.cfg.preferAvx2Norm32)
   when defined(nimmlOperatorTrace63):
     if operatorTrace!=nil:
       operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.gamma].stableKey,kind:"normForward",
@@ -833,7 +834,7 @@ proc typedLanguageCheckpoint*[F:SomeFloat](m:TypedLanguageModel[F];o:TypedOptimi
   result= %*{"schema":"nimml-typed-language/v1","dtype":ord(dtypeOf(F)),
     "config":{"d":c.d,"heads":c.heads,"kvHeads":c.kvHeads,"hidden":c.hidden,
       "causal":c.causal,"window":c.window,"epsilon":c.epsilon,"ropeBase":c.ropeBase,
-      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts),"accurateForwardAffine":c.accurateForwardAffine,"accurateForwardNorm":c.accurateForwardNorm,"accurateForwardNormSite":c.accurateForwardNormSite,"legacyPreciseNormKernel":c.legacyPreciseNormKernel,"attentionBackwardTuning":ord(c.attentionBackwardTuning)},"maxTokens":m.maxTokens,
+      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts),"accurateForwardAffine":c.accurateForwardAffine,"accurateForwardNorm":c.accurateForwardNorm,"accurateForwardNormSite":c.accurateForwardNormSite,"legacyPreciseNormKernel":c.legacyPreciseNormKernel,"preferAvx2Norm32":c.preferAvx2Norm32,"attentionBackwardTuning":ord(c.attentionBackwardTuning)},"maxTokens":m.maxTokens,
     "embedding":key(m.embedding),"blocks":blocks,"finalNorm":nor(m.finalNorm),
     "head":aff(m.head),"tied":m.head.transpose,"optimizer":typedSnapshot(o)}
 
@@ -867,6 +868,7 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let af=if c.hasKey("accurateForwardAffine"):field(c,"accurateForwardAffine",{JBool}).getBool() else:false
   let an=if c.hasKey("accurateForwardNorm"):field(c,"accurateForwardNorm",{JBool}).getBool() else:false
   let lk=if c.hasKey("legacyPreciseNormKernel"):field(c,"legacyPreciseNormKernel",{JBool}).getBool() else:false
+  let narrow=if c.hasKey("preferAvx2Norm32"):field(c,"preferAvx2Norm32",{JBool}).getBool() else:false
   let ns=if c.hasKey("accurateForwardNormSite"):field(c,"accurateForwardNormSite",{JInt}).getInt() else:0
   let at=if c.hasKey("attentionBackwardTuning"):field(c,"attentionBackwardTuning",{JInt}).getInt(-1) else:ord(tbtAdaptive)
   if at<ord(low(TypedAttentionBackwardTuning)) or at>ord(high(TypedAttentionBackwardTuning)):
@@ -874,7 +876,7 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let cfg=TypedTransformerConfig(d:c["d"].getInt(),heads:c["heads"].getInt(),
     kvHeads:c["kvHeads"].getInt(),hidden:c["hidden"].getInt(),causal:c["causal"].getBool(),
     window:c["window"].getInt(),epsilon:c["epsilon"].getFloat(),ropeBase:c["ropeBase"].getFloat(),
-    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp),accurateForwardAffine:af,accurateForwardNorm:an,accurateForwardNormSite:ns,attentionBackwardTuning:TypedAttentionBackwardTuning(at),legacyPreciseNormKernel:lk)
+    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp),accurateForwardAffine:af,accurateForwardNorm:an,accurateForwardNormSite:ns,attentionBackwardTuning:TypedAttentionBackwardTuning(at),legacyPreciseNormKernel:lk,preferAvx2Norm32:narrow)
   checkedConfig(cfg,F)
   let o=restoreTypedOptimizer(field(j,"optimizer",{JObject}))
   var byKey=initTable[string,TypedParameter]()

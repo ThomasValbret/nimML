@@ -75,6 +75,20 @@ proc resolveForcedIsa*(isa: CpuIsa): CpuIsa =
   of isaScalar:
     isaScalar
 
+# Kernel-side verification cache, separate from the public uncached probe.
+# Bounded slots per requested ISA per calling thread. Override changes
+# select a verified slot; raw TLS values are never trusted as capabilities.
+# As for process dispatch, assume stable CPU/OS feature support across
+# the process's allowed execution domain. No allocation or locks.
+var kernelIsaKnown {.threadvar.}: array[CpuIsa,bool]
+var kernelIsaResolved {.threadvar.}: array[CpuIsa,CpuIsa]
+
+proc cachedKernelIsa*(requested: CpuIsa): CpuIsa =
+  if not kernelIsaKnown[requested]:
+    kernelIsaResolved[requested] = resolveForcedIsa(requested)
+    kernelIsaKnown[requested] = true
+  kernelIsaResolved[requested]
+
 proc forceIsaForTests*(isa: CpuIsa) =
   ## Tests : force le chemin (ISA ignorée si matériel incapable). Thread-safe.
   acquire(gDispatchLock)

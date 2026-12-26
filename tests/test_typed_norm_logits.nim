@@ -499,8 +499,63 @@ proc smallRows[F:SomeFloat](_:typedesc[F]) =
     if resolveBackend(backendAuto)!=isaScalar:doAssert vectorChecks>0
   echo "Lot65 bitwise output/cache VJP: ",checks," comparisons; SIMD configurations: ",vectorChecks
 
+# Lot66: compare uncached legacy with generalized dispatch on both
+# sides of the row and worker-admission boundaries.
+proc normDispatchBoundaries[F:SomeFloat](_:typedesc[F]) =
+  var comparisons=0
+  for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    if backend in {backendAvx2,backendAvx512,backendNeon} and resolveBackend(backend)!=
+        (case backend
+         of backendAvx2:isaAvx2Fma
+         of backendAvx512:isaAvx512Fma
+         of backendNeon:isaNeon
+         else:isaScalar):continue
+    let ctx=newExecutionContext(threads=4,backend=backend)
+    withContext(ctx):
+      for n in [7,8,9,10,16,32,64]:
+        for w in [3,16,17,65,1023,1024,1025,1026]:
+          let x=emptyOf[F]([n,w]);let g=onesOf[F]([w]);let b=zerosOf[F]([w])
+          for j in 0..<x.numel:x.basePtr[j]=F((j mod 97)-48)/F(37)
+          for capture in [false,true]:
+            let old=typedLayerNormForward(x,g,b,capture=capture,accurateForward=true,preciseSmallRows=false)
+            let fast=typedLayerNormForward(x,g,b,capture=capture,accurateForward=true)
+            let narrow=typedLayerNormForward(x,g,b,capture=capture,accurateForward=true,preferAvx2Norm32=true)
+            exactSmallNorm(old.output,fast.output)
+            exactSmallNorm(old.output,narrow.output)
+            if capture and n in [7,9,16] and w in [17,1025]:
+              let dy=fullOf[F]([n,w],F(0.125))
+              let a=typedNormBackwardAccurate(old.cache,dy,residualProjection=true)
+              let z=typedNormBackwardAccurate(narrow.cache,dy,residualProjection=true)
+              exactSmallNorm(a.dx,z.dx);exactSmallNorm(a.dGamma,z.dGamma);exactSmallNorm(a.dBeta,z.dBeta)
+            inc comparisons
+      let wideKernel=accurateNormKernel(F is float64,65,true,false)
+      let narrowKernel=accurateNormKernel(F is float64,65,true,true)
+      if F is float64 or backend!=backendAuto or not orderedTuningAllowed() or ctx.isa!=isaAvx512Fma:
+        doAssert narrowKernel==wideKernel
+      else:
+        let saved=threadIsaOverride()
+        try:
+          setThreadIsaOverride(isaAvx2Fma)
+          doAssert narrowKernel==accurateNormKernel(false,65,true,false)
+          doAssert narrowKernel!=wideKernel
+        finally:
+          if saved.enabled:setThreadIsaOverride(saved.isa)
+          else:clearThreadIsaOverride()
+    ctx.shutdown()
+  let saved=threadIsaOverride()
+  try:
+    for requested in [isaScalar,isaAvx512Fma,isaNeon,isaAvx2Fma,isaSve,isaScalar,isaAvx512Fma]:
+      setThreadIsaOverride(requested)
+      doAssert cachedKernelIsa(activeIsa())==resolveForcedIsa(requested)
+      doAssert cachedKernelIsa(activeIsa())==resolveForcedIsa(requested)
+  finally:
+    if saved.enabled:setThreadIsaOverride(saved.isa)
+    else:clearThreadIsaOverride()
+  echo "Lot66 dispatch boundary and narrow policy parity: ",comparisons
+
 preciseRows(float32);preciseRows(float64)
 smallRows(float32);smallRows(float64)
+normDispatchBoundaries(float32);normDispatchBoundaries(float64)
 if paramCount()>0:writeFile(paramStr(1) & ".norm64.json",$norm64Obs & "\n")
 normCases(float32); normCases(float64)
 logitCases(float32); logitCases(float64)

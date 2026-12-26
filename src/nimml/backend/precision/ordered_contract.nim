@@ -41,7 +41,7 @@ proc orderedDispatch*(mode: OrderedMode): OrderedDispatch =
   # Revalidate once per eligible operation, including raw TLS test overrides.
   # Never probe or dispatch inside K. Unsupported compilers remain scalar.
   when not defined(nimmlForceScalar):
-    let isa = resolveForcedIsa(activeIsa())
+    let isa = cachedKernelIsa(activeIsa())
     when defined(amd64) and (defined(gcc) or defined(clang)):
       if isa == isaAvx512Fma:
         return OrderedDispatch(isa:isa,lanes:8,kernel:
@@ -94,7 +94,7 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
 
 proc strictTileDispatch*(wide: bool; accurate=false; requested=activeIsa()): StrictTileDispatch =
   when not defined(nimmlForceScalar):
-    let isa = resolveForcedIsa(requested)
+    let isa = cachedKernelIsa(requested)
     when defined(amd64) and (defined(gcc) or defined(clang)):
       if isa == isaAvx512Fma:
         return StrictTileDispatch(isa:isa,lanes:(if wide or accurate: 8 else: 16),
@@ -265,28 +265,22 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or
     declareCheck(nml_nsn_check_f32)
     declareCheck(nml_nsn_check_f64)
 
-# CPUID/XGETBV cost several microseconds in virtualized environments. For
-# tiny normalization calls it can exceed all arithmetic. Cache only the
-# verified requested ISA on the calling thread, invalidating on override
-# changes. As for process dispatch, hardware capabilities are assumed
-# stable across cores on the OS execution domain. Never trust raw TLS values.
-var normIsaReady {.threadvar.}:bool
-var normIsaRequested,normIsaVerified {.threadvar.}:CpuIsa
-
+# Shared verification cache; the explicit legacy normalization comparison
+# retains its uncached probe. Cache admission is independent of geometry.
 proc normIsa(cache:bool):CpuIsa =
   let requested=activeIsa()
-  if cache and normIsaReady and normIsaRequested==requested:return normIsaVerified
-  result=resolveForcedIsa(requested)
-  if cache:
-    normIsaRequested=requested
-    normIsaVerified=result
-    normIsaReady=true
+  if cache: cachedKernelIsa(requested) else: resolveForcedIsa(requested)
 
-proc accurateNormKernel*(wide:bool; smallWidth=0; cachedSmall=false):AccurateNormKernel =
+proc accurateNormKernel*(wide:bool; smallWidth=0; cachedSmall=false;
+    preferNarrowFp32=false):AccurateNormKernel =
   when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
     when defined(amd64) and not defined(nimmlForceScalar):
       let isa=normIsa(cachedSmall or smallWidth>0)
-      if isa==isaAvx512Fma and smallWidth>=16:
+      # Narrow FP32 is opt-in, not a universal CPU ranking. AVX512
+      # verification also proves AVX2/FMA/YMM support. Forced backends and
+      # forced-ISA builds keep their established selection.
+      if isa==isaAvx512Fma and smallWidth>=16 and
+          (wide or not preferNarrowFp32 or not orderedTuningAllowed()):
         return (if wide:nml_ns5_f64 else:nml_ns5_f32)
       if isa in {isaAvx2Fma,isaAvx512Fma}:
         if smallWidth>=4:
