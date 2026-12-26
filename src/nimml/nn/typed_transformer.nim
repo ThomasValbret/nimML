@@ -106,6 +106,8 @@ type
 # counter or branch is emitted in ordinary builds.
 when defined(nimmlForwardProfile):
   import std/[monotimes,times]
+  import ../backend/dispatch
+  static:doAssert not defined(nimmlOperatorTrace),"forward profile must not include operator-trace contractions"
   type
     TypedForwardPhase* = enum
       pfEmbedding, pfNorm, pfQkv, pfRope, pfCacheAppend, pfAttention,
@@ -113,6 +115,9 @@ when defined(nimmlForwardProfile):
       pfMatmul, pfBias, pfFinite, pfModel, pfReadScope
     TypedForwardSample* = object
       calls*, nanoseconds*:int64
+      nativeCalls*, nativeCells*, scalarCells*, replayedCells*, tileTasks*:int64
+      isaCalls*:array[CpuIsa,int64]
+  const TypedForwardAffinePhases* = {pfQkv,pfOut,pfFfIn,pfFfOut,pfHead}
   var forwardProfile {.threadvar.}:array[TypedForwardPhase,TypedForwardSample]
   proc resetTypedForwardProfile*() =
     forwardProfile=default(typeof(forwardProfile))
@@ -121,6 +126,17 @@ when defined(nimmlForwardProfile):
   proc recordForwardPhase(phase:TypedForwardPhase;started:MonoTime) {.inline.} =
     inc forwardProfile[phase].calls
     forwardProfile[phase].nanoseconds+=(getMonoTime()-started).inNanoseconds
+    # A parent affine phase contains exactly one raw contraction; bias and
+    # finite checks do not replace its TLS receipt. Read it only after the
+    # parent timer, never double-count it in the nested pfMatmul stage.
+    if phase in TypedForwardAffinePhases:
+      let receipt=lastTypedContractionStats()
+      inc forwardProfile[phase].isaCalls[receipt.isa]
+      if receipt.nativeCells>0:inc forwardProfile[phase].nativeCalls
+      inc forwardProfile[phase].nativeCells,int64(receipt.nativeCells)
+      inc forwardProfile[phase].scalarCells,int64(receipt.scalarCells)
+      inc forwardProfile[phase].replayedCells,int64(receipt.replayedCells)
+      inc forwardProfile[phase].tileTasks,int64(receipt.tileTasks)
 
 template profileValue(phase,expression:untyped):untyped =
   when defined(nimmlForwardProfile):

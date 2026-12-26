@@ -512,7 +512,7 @@ proc normDispatchBoundaries[F:SomeFloat](_:typedesc[F]) =
          else:isaScalar):continue
     let ctx=newExecutionContext(threads=4,backend=backend)
     withContext(ctx):
-      for n in [7,8,9,10,16,32,64]:
+      for n in [7,8,9,10,16,32,64,128]:
         for w in [3,16,17,65,1023,1024,1025,1026]:
           let x=emptyOf[F]([n,w]);let g=onesOf[F]([w]);let b=zerosOf[F]([w])
           for j in 0..<x.numel:x.basePtr[j]=F((j mod 97)-48)/F(37)
@@ -527,7 +527,7 @@ proc normDispatchBoundaries[F:SomeFloat](_:typedesc[F]) =
             exactSmallNorm(fast.output,extended.output)
             exactSmallNorm(fast.output,extendedNarrow.output)
             if not capture:doAssert extended.cache==nil and extendedNarrow.cache==nil
-            if capture and n in [7,9,16] and w in [17,1025]:
+            if capture and n in [7,9,16,128] and w in [17,1025]:
               let dy=fullOf[F]([n,w],F(0.125))
               let a=typedNormBackwardAccurate(old.cache,dy,residualProjection=true)
               let z=typedNormBackwardAccurate(narrow.cache,dy,residualProjection=true)
@@ -569,8 +569,19 @@ proc extendedNormReplay[F:SomeFloat](_:typedesc[F]) =
     let w=257
     let ctx=newExecutionContext(threads=4)
     withContext(ctx):
-      let x=emptyOf[F]([n,w]);let g=onesOf[F]([w]);let b=zerosOf[F]([w])
-      for j in 0..<x.numel:x.basePtr[j]=F((j mod 97)-48)/F(37)
+      # Offset each contiguous buffer; odd width leaves a real scalar tail.
+      let xb=emptyOf[F]([n*w+1]);let gb=emptyOf[F]([w+1]);let bb=emptyOf[F]([w+1])
+      let x=unsafeTensorOf(xb.unsafeStorage,[n,w],[w,1],1)
+      let g=unsafeTensorOf(gb.unsafeStorage,[w],[1],1)
+      let b=unsafeTensorOf(bb.unsafeStorage,[w],[1],1)
+      for j in 0..<w:
+        g.basePtr[j]=F(1);b.basePtr[j]=F(0)
+      for i in 0..<n:
+        for j in 0..<w:
+          x.basePtr[i*w+j]=if i mod 2==0:F(32)+F((j mod 7)-3)*F(0.00000762939453125)
+            else:F(((i*19+j*17) mod 97)-48)/F(37)
+      exactSmallNorm(typedLayerNormForward(x,g,b,capture=false,accurateForward=true).output,
+        typedLayerNormForward(x,g,b,capture=false,accurateForward=true,extendPreciseNormRows=true).output)
       let view=strided(x)
       let old=typedLayerNormForward(view,g,b,capture=false,accurateForward=true)
       let ext=typedLayerNormForward(view,g,b,capture=false,accurateForward=true,extendPreciseNormRows=true)

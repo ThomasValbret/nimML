@@ -311,6 +311,12 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
                     var line=mode & "," & common & $total & "," & $ctx.memoryPeakUsed
                     for phase in TypedForwardPhase:
                       line.add("," & $samples[phase].calls & "," & $samples[phase].nanoseconds)
+                    for phase in TypedForwardPhase:
+                      if phase in TypedForwardAffinePhases:
+                        let item=samples[phase]
+                        line.add("," & $item.nativeCalls & "," & $item.nativeCells & "," &
+                          $item.scalarCells & "," & $item.replayedCells & "," & $item.tileTasks)
+                        for isa in CpuIsa:line.add("," & $item.isaCalls[isa])
                     echo line
                 else:
                   echo "prefill,",common,float64(preNs)/1e6,",",ctx.memoryPeakUsed
@@ -1047,6 +1053,11 @@ elif paramCount()==2 and paramStr(1)=="--lot67-profile":
     var header="phase,dtype,seed,threads,width,prefix,arm,rep,elapsed_ns,peak_bytes"
     for phase in TypedForwardPhase:
       header.add("," & $phase & "_calls," & $phase & "_ns")
+    for phase in TypedForwardPhase:
+      if phase in TypedForwardAffinePhases:
+        for field in ["native_calls","native_cells","scalar_cells","replayed_cells","tile_tasks"]:
+          header.add("," & $phase & "_" & field)
+        for isa in CpuIsa:header.add("," & $phase & "_" & $isa)
     echo header
     for width in [64,128,256,512]:
       benchLanguage(float32,decodeSmall=true,decodeWidth=width,decodeSeed=seed,compareNormRows=true)

@@ -306,12 +306,25 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
     block:
       let normal=build(c,F,products=tgpAccurateResidual,normAccurate=true).model
       let extended=build(c,F,products=tgpAccurateResidual,normAccurate=true,extendPreciseNormRows=true).model
-      let a=normal.accumulateLanguageLoss(ids,labels);let z=extended.accumulateLanguageLoss(ids,labels)
+      # A longer sequence actually crosses the old eight-row boundary;
+      # both models have capacity 16 and use identical repeated fixture ids.
+      var tokens,targets:seq[int]
+      let sourceTargets=ints(c["labels"])
+      for i in 0..<12:
+        tokens.add(raw[i mod raw.len])
+        targets.add(sourceTargets[i mod sourceTargets.len])
+      let longIds=tokenIds([1,12],tokens);let longLabels=tokenIds([1,12],targets)
+      let a=normal.accumulateLanguageLoss(longIds,longLabels)
+      let z=extended.accumulateLanguageLoss(longIds,longLabels)
       doAssert a.accepted and z.accepted and asJson(a.logits)==asJson(z.logits) and a.sumLoss==z.sumLoss
       let p=normal.parameters;let q=extended.parameters
       doAssert p.len==q.len
       for i in 0..<p.len:
         if p[i].isTrainable:doAssert asJson(p[i].gradientAs(F))==asJson(q[i].gradientAs(F))
+      let sn=newTypedGenerationSession(normal,16,pageSize=2)
+      let se=newTypedGenerationSession(extended,16,pageSize=2)
+      doAssert asJson(sn.appendTypedTokens(tokens))==asJson(se.appendTypedTokens(tokens))
+      doAssert asJson(sn.appendTypedTokens([tokens[0]]))==asJson(se.appendTypedTokens([tokens[0]]))
       let opt=newTypedOptimizer(typedAdamWConfig(),extended.parameters)
       var ck=extended.typedLanguageCheckpoint(opt)
       doAssert restoreTypedLanguageCheckpoint(ck,F).model.config.extendPreciseNormRows

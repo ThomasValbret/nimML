@@ -1593,6 +1593,8 @@ def summarize_lot67(path, mode):
               "pfMatmul","pfBias","pfFinite","pfModel","pfReadScope")
     leaf = phases[:13]
     affine = ("pfQkv","pfOut","pfFfIn","pfFfOut","pfHead")
+    isa_fields = ("isaScalar","isaAvx2Fma","isaAvx512Fma","isaNeon","isaSve")
+    receipt_fields = ("native_calls","native_cells","scalar_cells","replayed_cells","tile_tasks")+isa_fields
     calls = dict(zip(phases,(1,5,6,2,2,2,2,2,4,2,2,2,1,13,13,13,1,1)))
     reps = 4 if mode=="profile" else 12
     assert mode in ("norm","lm","profile")
@@ -1614,6 +1616,12 @@ def summarize_lot67(path, mode):
                 ns=lambda phase:int(r[phase+"_ns"])
                 assert sum(ns(x) for x in leaf)<=ns("pfModel")<=ns("pfReadScope")<=total
                 assert sum(ns(x) for x in ("pfMatmul","pfBias","pfFinite"))<=sum(ns(x) for x in affine)
+                for phase in affine:
+                    receipt={f:int(r[phase+"_"+f]) for f in receipt_fields}
+                    assert min(receipt.values())>=0
+                    assert sum(receipt[f] for f in isa_fields)==calls[phase]*count
+                    assert receipt["native_calls"]<=calls[phase]*count
+                    assert (receipt["native_cells"]>0)==(receipt["native_calls"]>0)
             else:
                 ms=float(r["ms"])
                 assert math.isfinite(ms) and ms>0
@@ -1660,6 +1668,8 @@ def summarize_lot67(path, mode):
                         median_ns=stat.median(vals(phase+"_ns")),
                         median_fraction_of_elapsed=stat.median(x/y for x,y in zip(vals(phase+"_ns"),totals)))
                         for phase in phases},
+                    contraction_receipts={phase:{field:stat.median(vals(phase+"_"+field))
+                        for field in receipt_fields} for phase in affine},
                     median_other_model_ns=stat.median(x[0] for x in remainder),
                     median_scope_outside_model_ns=stat.median(x[1] for x in remainder),
                     median_session_outside_scope_ns=stat.median(x[2] for x in remainder)))
