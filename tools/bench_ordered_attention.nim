@@ -230,15 +230,15 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
     for ctx in contexts:ctx.shutdown()
 
 proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false;
-    decodeSmall=false;decodeWidth=256;decodeSeed=17;compareNormIsa=false) =
+    decodeSmall=false;decodeWidth=256;decodeSeed=17;compareNormIsa=false;compareNormRows=false) =
   # Larger than the Decimal fixtures; performance only, no claim of
   # high-precision reference on this synthetic model.
   let d=if decodeSmall:decodeWidth else:256
   let hidden=d*3 div 2;const vocab=128
-  let n=if not decodeSmall:32 elif compareNormIsa and d<=128:136 else:64
+  let n=if not decodeSmall:32 elif compareNormRows:132 elif compareNormIsa and d<=128:136 else:64
   const dtype=(when F is float64:"f64" else:"f32")
   const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
-  proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false;legacyNorm=false;preferNarrow=false):TypedLanguageModel[F] =
+  proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false;legacyNorm=false;preferNarrow=false;extendRows=false):TypedLanguageModel[F] =
     let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
     var salt=if decodeSmall:decodeSeed else:0
     proc param(key:string;shape:openArray[int];gamma=false):TypedParameter =
@@ -258,11 +258,71 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
         q:aff(p&".q",d,d),k:aff(p&".k",d,d div 2),v:aff(p&".v",d,d div 2),
         outProj:aff(p&".o",d,d),ffIn:aff(p&".up",d,hidden),ffOut:aff(p&".down",hidden,d)))
     let emb=param("emb",[vocab,d])
-    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward,accurateForwardNorm=accurateNorm,legacyPreciseNormKernel=legacyNorm,preferAvx2Norm32=preferNarrow),
+    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward,accurateForwardNorm=accurateNorm,legacyPreciseNormKernel=legacyNorm,preferAvx2Norm32=preferNarrow,extendPreciseNormRows=extendRows),
       n,emb,blocks,norm("final"),typedAffine(emb,param("head.b",[vocab])),F,tieEmbeddings=true)
   var input,target:seq[int]
   for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
   let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
+  if compareNormRows:
+    # Exact lot66 row admission versus extended SIMD, same default ISA,
+    # weights and cache. Uninstrumented timings and phase attribution use
+    # separate binaries. The prefill and decode arms share the same session.
+    let models=[build(tgpAccurateResidual,accurateNorm=true),
+                build(tgpAccurateResidual,accurateNorm=true,extendRows=true)]
+    const repetitions=(when defined(nimmlForwardProfile):4 else:12)
+    for threads in [1,4,8]:
+      let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
+      withContext(ctx):
+        for prefix in [8,9,32,128]:
+          var referencePrefill:TensorOf[F]
+          var reference:seq[TensorOf[F]]
+          for rep in -2..<repetitions:
+            for j in 0..<4:
+              let arm=(j+rep+2+decodeSeed) mod 4
+              let sess=newTypedGenerationSession(models[arm div 2],n,pageSize=8)
+              when defined(nimmlForwardProfile):
+                resetTypedForwardProfile()
+              let preStart=getMonoTime()
+              let prefill=sess.appendTypedTokens(input[0..<prefix])
+              let preNs=(getMonoTime()-preStart).inNanoseconds
+              when defined(nimmlForwardProfile):
+                let preProfile=lastTypedForwardProfile()
+                resetTypedForwardProfile()
+              var logits:array[4,TensorOf[F]]
+              let decStart=getMonoTime()
+              for i in 0..<4:logits[i]=sess.appendTypedTokens([input[prefix+i]])
+              let decNs=(getMonoTime()-decStart).inNanoseconds
+              when defined(nimmlForwardProfile):
+                let decProfile=lastTypedForwardProfile()
+              if referencePrefill==nil:
+                referencePrefill=prefill
+                reference= @logits
+              else:
+                exactNormBits(prefill,referencePrefill)
+                for i in 0..<4:exactNormBits(logits[i],reference[i])
+              doAssert sess.sessionStats.tokens==prefix+4
+              if rep>=0:
+                let common=dtype & "," & $decodeSeed & "," & $threads & "," & $d & "," &
+                  $prefix & "," & $arm & "," & $rep & ","
+                when defined(nimmlForwardProfile):
+                  for mode in ["prefill","decode"]:
+                    let samples=if mode=="prefill":preProfile else:decProfile
+                    let total=if mode=="prefill":preNs else:decNs
+                    var line=mode & "," & common & $total & "," & $ctx.memoryPeakUsed
+                    for phase in TypedForwardPhase:
+                      line.add("," & $samples[phase].calls & "," & $samples[phase].nanoseconds)
+                    for phase in TypedForwardPhase:
+                      if phase in TypedForwardAffinePhases:
+                        let item=samples[phase]
+                        line.add("," & $item.nativeCalls & "," & $item.nativeCells & "," &
+                          $item.scalarCells & "," & $item.replayedCells & "," & $item.tileTasks)
+                        for isa in CpuIsa:line.add("," & $item.isaCalls[isa])
+                    echo line
+                else:
+                  echo "prefill,",common,float64(preNs)/1e6,",",ctx.memoryPeakUsed
+                  echo "decode,",common,float64(decNs)/4e6,",",ctx.memoryPeakUsed
+      ctx.shutdown()
+    return
   if decodeSmall:
     let models=[build(tgpAccurateResidual,accurateNorm=true,legacyNorm=not compareNormIsa),
                 build(tgpAccurateResidual,accurateNorm=true,preferNarrow=compareNormIsa)]
@@ -844,12 +904,15 @@ proc lot64Norm[F:SomeFloat](_:typedesc[F]) =
                   ord(capture),",",i,",",rep,",",ms,",",ctx.memoryPeakUsed
         ctx.shutdown()
 
-proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F];boundary=false) =
+proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F];boundary=false;extension=false) =
   const dt=(when F is float64:"f64" else:"f32")
   let widths =
-    if boundary: @[3,16,17,65,257,513,1023,1024,1025,1026]
+    if boundary or extension: @[3,16,17,65,257,513,1023,1024,1025,1026]
     else: @[1,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025]
-  let rows=if boundary: @[1,7,8,9,10,16,32,64] else: @[1,2,4,8,9]
+  let rows=
+    if extension: @[1,7,8,9,10,16,32,64,128]
+    elif boundary: @[1,7,8,9,10,16,32,64]
+    else: @[1,2,4,8,9]
   # End-to-end raw API: preallocation checks, dispatch, context and output
   #/cache allocations included. Four arms = two repeats of each policy;
   # balance every position in each four-repetition block.
@@ -860,7 +923,7 @@ proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F];boundary=false) =
         let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
         withContext(ctx):
           for capture in [false,true]:
-            let refOut=typedLayerNormForward(x,g,beta,capture=capture,accurateForward=true,preciseSmallRows=false).output
+            let refOut=typedLayerNormForward(x,g,beta,capture=capture,accurateForward=true,preciseSmallRows=extension).output
             let iters=max(4,min(128,8192 div (n*w)))
             for rep in -4..<12:
               for j in 0..<4:
@@ -868,13 +931,14 @@ proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F];boundary=false) =
                 var outp:TensorOf[F]
                 let start=getMonoTime()
                 for k in 0..<iters:
-                  outp=typedLayerNormForward(x,g,beta,capture=capture,accurateForward=true,preciseSmallRows=arm>=2).output
+                  outp=typedLayerNormForward(x,g,beta,capture=capture,accurateForward=true,
+                    preciseSmallRows=extension or arm>=2,extendPreciseNormRows=extension and arm>=2).output
                 let ms=elapsed(start)/float64(iters)
                 exactNormBits(outp,refOut)
                 if rep>=0:echo "api,",dt,",",seed,",",n,",",w,",",threads,",",ord(capture),",",backendAuto,",",ctx.isa,",",
                   arm,",",rep,",",iters,",",ms,",",ctx.memoryPeakUsed
         ctx.shutdown()
-  if boundary:return
+  if boundary or extension:return
   # Low-level native kernel timings: no API, validation or allocation in
   # the timed interval. Include forced hardware-backed ISA controls.
   for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
@@ -969,7 +1033,38 @@ proc lot66Dispatch(seed:int) =
       if rep>=0:echo "dispatch,none,",seed,",1,0,1,0,",backendAuto,",",isa,",",
         arm,",",rep,",",iters,",",ms,",0"
 
-if paramCount()==2 and paramStr(1)=="--lot66-norm":
+if paramCount()==2 and paramStr(1)=="--lot67-norm":
+  let seed=parseInt(paramStr(2))
+  echo "phase,dtype,seed,rows,width,threads,capture,backend,isa,arm,rep,iters,ms,peak_bytes"
+  lot65Small(seed,float32,extension=true)
+  lot65Small(seed,float64,extension=true)
+elif paramCount()==2 and paramStr(1)=="--lot67-lm":
+  when defined(nimmlForwardProfile):
+    quit("lot67-lm requires an uninstrumented binary",1)
+  else:
+    let seed=parseInt(paramStr(2))
+    echo "phase,dtype,seed,threads,width,prefix,arm,rep,ms,peak_bytes"
+    for width in [64,128,256,512]:
+      benchLanguage(float32,decodeSmall=true,decodeWidth=width,decodeSeed=seed,compareNormRows=true)
+      benchLanguage(float64,decodeSmall=true,decodeWidth=width,decodeSeed=seed,compareNormRows=true)
+elif paramCount()==2 and paramStr(1)=="--lot67-profile":
+  when defined(nimmlForwardProfile):
+    let seed=parseInt(paramStr(2))
+    var header="phase,dtype,seed,threads,width,prefix,arm,rep,elapsed_ns,peak_bytes"
+    for phase in TypedForwardPhase:
+      header.add("," & $phase & "_calls," & $phase & "_ns")
+    for phase in TypedForwardPhase:
+      if phase in TypedForwardAffinePhases:
+        for field in ["native_calls","native_cells","scalar_cells","replayed_cells","tile_tasks"]:
+          header.add("," & $phase & "_" & field)
+        for isa in CpuIsa:header.add("," & $phase & "_" & $isa)
+    echo header
+    for width in [64,128,256,512]:
+      benchLanguage(float32,decodeSmall=true,decodeWidth=width,decodeSeed=seed,compareNormRows=true)
+      benchLanguage(float64,decodeSmall=true,decodeWidth=width,decodeSeed=seed,compareNormRows=true)
+  else:
+    quit("lot67-profile requires -d:nimmlForwardProfile",1)
+elif paramCount()==2 and paramStr(1)=="--lot66-norm":
   let seed=parseInt(paramStr(2))
   echo "phase,dtype,seed,rows,width,threads,capture,backend,isa,arm,rep,iters,ms,peak_bytes"
   lot65Small(seed,float32,boundary=true)

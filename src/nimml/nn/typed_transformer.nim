@@ -27,7 +27,8 @@ type
     gradientProducts*:TypedGradientProducts ## affine and normalization VJP; no forward change
     attentionBackwardTuning*:TypedAttentionBackwardTuning ## opt-in two-arm anchor available
     legacyPreciseNormKernel*:bool ## compare/replay the pre-lot65 precise execution path
-    preferAvx2Norm32*:bool ## opt-in narrow SIMD for small precise FP32 norms, auto backend only
+    preferAvx2Norm32*:bool ## opt-in narrow SIMD for eligible precise FP32 norms, auto backend only
+    extendPreciseNormRows*:bool ## opt-in row-local SIMD beyond eight rows
     accurateForwardNorm*:bool ## opt-in row-local precise forward LayerNorm
     accurateForwardNormSite*:int ## 0=all, 1..2*blocks in execution order; LM final=2*blocks+1
     accurateForwardAffine*:bool ## opt-in product-residual contractions in forward; bias add unchanged
@@ -98,6 +99,64 @@ type
     last:TensorOf[F]
     finished:bool
 
+# Diagnostic only. Times are initiating-thread wall time, including
+# synchronous worker completion, not summed worker CPU time. Leaf stages
+# partition successful model work; affine internals and enclosing scopes
+# are separate nested views, never added to the leaf total. No clock,
+# counter or branch is emitted in ordinary builds.
+when defined(nimmlForwardProfile):
+  import std/[monotimes,times]
+  import ../backend/dispatch
+  static:doAssert not defined(nimmlOperatorTrace),"forward profile must not include operator-trace contractions"
+  type
+    TypedForwardPhase* = enum
+      pfEmbedding, pfNorm, pfQkv, pfRope, pfCacheAppend, pfAttention,
+      pfMerge, pfOut, pfResidual, pfFfIn, pfActivation, pfFfOut, pfHead,
+      pfMatmul, pfBias, pfFinite, pfModel, pfReadScope
+    TypedForwardSample* = object
+      calls*, nanoseconds*:int64
+      nativeCalls*, nativeCells*, scalarCells*, replayedCells*, tileTasks*:int64
+      isaCalls*:array[CpuIsa,int64]
+  const TypedForwardAffinePhases* = {pfQkv,pfOut,pfFfIn,pfFfOut,pfHead}
+  var forwardProfile {.threadvar.}:array[TypedForwardPhase,TypedForwardSample]
+  proc resetTypedForwardProfile*() =
+    forwardProfile=default(typeof(forwardProfile))
+  proc lastTypedForwardProfile*():array[TypedForwardPhase,TypedForwardSample] =
+    forwardProfile
+  proc recordForwardPhase(phase:TypedForwardPhase;started:MonoTime) {.inline.} =
+    inc forwardProfile[phase].calls
+    forwardProfile[phase].nanoseconds+=(getMonoTime()-started).inNanoseconds
+    # A parent affine phase contains exactly one raw contraction; bias and
+    # finite checks do not replace its TLS receipt. Read it only after the
+    # parent timer, never double-count it in the nested pfMatmul stage.
+    if phase in TypedForwardAffinePhases:
+      let receipt=lastTypedContractionStats()
+      inc forwardProfile[phase].isaCalls[receipt.isa]
+      if receipt.nativeCells>0:inc forwardProfile[phase].nativeCalls
+      inc forwardProfile[phase].nativeCells,int64(receipt.nativeCells)
+      inc forwardProfile[phase].scalarCells,int64(receipt.scalarCells)
+      inc forwardProfile[phase].replayedCells,int64(receipt.replayedCells)
+      inc forwardProfile[phase].tileTasks,int64(receipt.tileTasks)
+
+template profileValue(phase,expression:untyped):untyped =
+  when defined(nimmlForwardProfile):
+    block:
+      let started=getMonoTime()
+      let value=expression
+      recordForwardPhase(phase,started)
+      value
+  else:
+    expression
+
+template profileVoid(phase,body:untyped) =
+  when defined(nimmlForwardProfile):
+    block:
+      let started=getMonoTime()
+      body
+      recordForwardPhase(phase,started)
+  else:
+    body
+
 proc invalid(msg:string) {.noreturn.} = raise newException(ValueError,msg)
 proc numeric(msg:string) {.noreturn.} = raise newException(TypedNumericalError,msg)
 func finite[F:SomeFloat](x:F):bool {.inline.} =
@@ -106,11 +165,11 @@ func finite[F:SomeFloat](x:F):bool {.inline.} =
 proc typedTransformerConfig*(d,heads,hidden:int; kvHeads=0; causal=true;
     window=0; epsilon=1e-5; ropeBase=10000.0;
     activation=tfaGelu;gradientAccumulation=tgaCompensated;gradientProducts=tgpRounded;
-    accurateForwardAffine=false;accurateForwardNorm=false;accurateForwardNormSite=0;attentionBackwardTuning=tbtAdaptive;legacyPreciseNormKernel=false;preferAvx2Norm32=false):TypedTransformerConfig =
+    accurateForwardAffine=false;accurateForwardNorm=false;accurateForwardNormSite=0;attentionBackwardTuning=tbtAdaptive;legacyPreciseNormKernel=false;preferAvx2Norm32=false;extendPreciseNormRows=false):TypedTransformerConfig =
   TypedTransformerConfig(d:d,heads:heads,kvHeads:(if kvHeads==0:heads else:kvHeads),
     hidden:hidden,causal:causal,window:window,epsilon:epsilon,ropeBase:ropeBase,
     activation:activation,gradientAccumulation:gradientAccumulation,gradientProducts:gradientProducts,
-    accurateForwardAffine:accurateForwardAffine,accurateForwardNorm:accurateForwardNorm,accurateForwardNormSite:accurateForwardNormSite,attentionBackwardTuning:attentionBackwardTuning,legacyPreciseNormKernel:legacyPreciseNormKernel,preferAvx2Norm32:preferAvx2Norm32)
+    accurateForwardAffine:accurateForwardAffine,accurateForwardNorm:accurateForwardNorm,accurateForwardNormSite:accurateForwardNormSite,attentionBackwardTuning:attentionBackwardTuning,legacyPreciseNormKernel:legacyPreciseNormKernel,preferAvx2Norm32:preferAvx2Norm32,extendPreciseNormRows:extendPreciseNormRows)
 
 proc checkedConfig[F:SomeFloat](c:TypedTransformerConfig; _:typedesc[F]) =
   when not (F is float32 or F is float64):
@@ -226,9 +285,12 @@ proc residual[F:SomeFloat](a,b:TensorOf[F]):TensorOf[F] =
 
 proc affine[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]]; s:Affine;x:TensorOf[F];
     operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):TensorOf[F] =
-  result=readParameterMatmul(r[s.w],x,s.transpose,accurateProducts=m.cfg.accurateForwardAffine)
-  if s.b>=0: addParameterBias(r[s.b],result)
-  ensureFinite(result)
+  result=profileValue(pfMatmul,readParameterMatmul(r[s.w],x,s.transpose,accurateProducts=m.cfg.accurateForwardAffine))
+  if s.b>=0:
+    profileVoid(pfBias):
+      addParameterBias(r[s.b],result)
+  profileVoid(pfFinite):
+    ensureFinite(result)
   when defined(nimmlOperatorTrace63):
     if operatorTrace!=nil:
       let weight=m.owners[s.w].valueAs(F)
@@ -247,7 +309,7 @@ proc normFw[F:SomeFloat](m:TypedTransformer[F]; s:Norm;x:TensorOf[F];
   let gamma=m.owners[s.gamma].valueAs(F);let beta=m.owners[s.beta].valueAs(F)
   result=typedLayerNormForward(x,gamma,beta,F(m.cfg.epsilon),capture,
     m.cfg.accurateForwardNorm and (m.cfg.accurateForwardNormSite==0 or m.cfg.accurateForwardNormSite==site),
-    not m.cfg.legacyPreciseNormKernel,m.cfg.preferAvx2Norm32)
+    not m.cfg.legacyPreciseNormKernel,m.cfg.preferAvx2Norm32,m.cfg.extendPreciseNormRows)
   when defined(nimmlOperatorTrace63):
     if operatorTrace!=nil:
       operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.gamma].stableKey,kind:"normForward",
@@ -355,11 +417,13 @@ proc blockFw[F:SomeFloat](m:TypedTransformer[F]; s:BlockSpec;r:seq[TypedRead[F]]
     x:TensorOf[F]; b,t,start:int; capture:bool; blockIndex:int;cache:TypedKvCache[F]=nil;operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):
     tuple[y:TensorOf[F],tape:BlockTape[F]] =
   let c=m.cfg; let dh=c.d div c.heads
-  let n1=normFw(m,s.n1,x,capture,2*blockIndex+1,operatorTrace)
-  let q=affine(m,r,s.q,n1.output,operatorTrace); let k=affine(m,r,s.k,n1.output,operatorTrace)
-  let v=affine(m,r,s.v,n1.output,operatorTrace)
-  rotateObserved(q,b,t,c.heads,dh,start,F(c.ropeBase),false,ropeTraceKey(m,s.q),operatorTrace)
-  rotateObserved(k,b,t,c.kvHeads,dh,start,F(c.ropeBase),false,ropeTraceKey(m,s.k),operatorTrace)
+  let n1=profileValue(pfNorm,normFw(m,s.n1,x,capture,2*blockIndex+1,operatorTrace))
+  let q=profileValue(pfQkv,affine(m,r,s.q,n1.output,operatorTrace))
+  let k=profileValue(pfQkv,affine(m,r,s.k,n1.output,operatorTrace))
+  let v=profileValue(pfQkv,affine(m,r,s.v,n1.output,operatorTrace))
+  profileVoid(pfRope):
+    rotateObserved(q,b,t,c.heads,dh,start,F(c.ropeBase),false,ropeTraceKey(m,s.q),operatorTrace)
+    rotateObserved(k,b,t,c.kvHeads,dh,start,F(c.ropeBase),false,ropeTraceKey(m,s.k),operatorTrace)
   let qh=headView(q,b,t,c.heads,dh)
   let kh=headView(k,b,t,c.kvHeads,dh)
   let vh=headView(v,b,t,c.kvHeads,dh)
@@ -368,19 +432,20 @@ proc blockFw[F:SomeFloat](m:TypedTransformer[F]; s:BlockSpec;r:seq[TypedRead[F]]
   var att:TypedAttentionCache[F]
   if cache!=nil:
     if capture or not c.causal: invalid("cached typed Transformer is inference-only and causal")
-    cache.appendKv(kh,vh)
-    a=typedAttentionCached(qh,cache,attCfg)
+    profileVoid(pfCacheAppend):
+      cache.appendKv(kh,vh)
+    a=profileValue(pfAttention,typedAttentionCached(qh,cache,attCfg))
   else:
-    let fw=typedAttentionForward(qh,kh,vh,attCfg,capture)
+    let fw=profileValue(pfAttention,typedAttentionForward(qh,kh,vh,attCfg,capture))
     a=fw.output;att=fw.cache
-  let merged=mergeHeads(a)
-  let projected=affine(m,r,s.o,merged,operatorTrace)
-  let z=residual(x,projected)
-  let n2=normFw(m,s.n2,z,capture,2*blockIndex+2,operatorTrace)
-  let pre=affine(m,r,s.up,n2.output,operatorTrace)
-  let act=activate(pre,c.activation)
-  let down=affine(m,r,s.down,act,operatorTrace)
-  result.y=residual(z,down)
+  let merged=profileValue(pfMerge,mergeHeads(a))
+  let projected=profileValue(pfOut,affine(m,r,s.o,merged,operatorTrace))
+  let z=profileValue(pfResidual,residual(x,projected))
+  let n2=profileValue(pfNorm,normFw(m,s.n2,z,capture,2*blockIndex+2,operatorTrace))
+  let pre=profileValue(pfFfIn,affine(m,r,s.up,n2.output,operatorTrace))
+  let act=profileValue(pfActivation,activate(pre,c.activation))
+  let down=profileValue(pfFfOut,affine(m,r,s.down,act,operatorTrace))
+  result.y=profileValue(pfResidual,residual(z,down))
   when defined(nimmlOperatorTrace63):
     if operatorTrace!=nil:
       operatorTrace[].add(TypedOperatorAdjoint[F](key:m.owners[s.o.w].stableKey,kind:"residualForward",
@@ -616,7 +681,7 @@ proc lmFw[F:SomeFloat](m:TypedLanguageModel[F];r:seq[TypedRead[F]];
     operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):
     tuple[logits,finalX:TensorOf[F],norm:TypedNormCache[F],tapes:seq[BlockTape[F]]] =
   let b=ids.shape[0];let t=ids.shape[1]
-  var h=readParameterRows(r[m.embedding],ids.data)
+  var h=profileValue(pfEmbedding,readParameterRows(r[m.embedding],ids.data))
   for i,s in m.body.blocks:
     let fw=blockFw(m.body,s,r,h,b,t,start,capture,i,(if caches.len==0:nil else:caches[i]),operatorTrace)
     h=fw.y
@@ -624,9 +689,9 @@ proc lmFw[F:SomeFloat](m:TypedLanguageModel[F];r:seq[TypedRead[F]];
   if lastOnly:
     if b!=1 or capture: invalid("last-only typed LM path requires one inference sequence")
     h=unsafeSlice(h,0,t-1,t)
-  let n=normFw(m.body,m.finalNorm,h,capture,2*m.body.blocks.len+1,operatorTrace)
+  let n=profileValue(pfNorm,normFw(m.body,m.finalNorm,h,capture,2*m.body.blocks.len+1,operatorTrace))
   result.finalX=n.output;result.norm=n.cache
-  result.logits=affine(m.body,r,m.head,n.output,operatorTrace)
+  result.logits=profileValue(pfHead,affine(m.body,r,m.head,n.output,operatorTrace))
 
 proc predict*[F:SomeFloat](m:TypedLanguageModel[F];ids:TokenIds):TensorOf[F] =
   checkIds(m,ids)
@@ -759,12 +824,13 @@ proc appendTypedTokens*[F:SomeFloat](s:TypedGenerationSession[F];ids:openArray[i
   var y,last:TensorOf[F]
   var committed=false
   try:
-    withTypedReads(s.model.body.owners,F,proc(r:seq[TypedRead[F]]) =
-      if revisionSnapshot(s.model)!=s.revisions: invalid("stale typed generation session")
-      let fw=lmFw(s.model,r,input,old,false,s.caches,not allLogits)
-      let n=fw.logits.shape[0]
-      y=fw.logits.reshape([1,n,s.model.vocab])
-      last=unsafeSlice(y,1,n-1,n).to(F))
+    profileVoid(pfReadScope):
+      withTypedReads(s.model.body.owners,F,proc(r:seq[TypedRead[F]]) =
+        if revisionSnapshot(s.model)!=s.revisions: invalid("stale typed generation session")
+        let fw=profileValue(pfModel,lmFw(s.model,r,input,old,false,s.caches,not allLogits))
+        let n=fw.logits.shape[0]
+        y=fw.logits.reshape([1,n,s.model.vocab])
+        last=unsafeSlice(y,1,n-1,n).to(F))
     s.history.add(input.data)
     s.last=last
     committed=true
@@ -834,7 +900,7 @@ proc typedLanguageCheckpoint*[F:SomeFloat](m:TypedLanguageModel[F];o:TypedOptimi
   result= %*{"schema":"nimml-typed-language/v1","dtype":ord(dtypeOf(F)),
     "config":{"d":c.d,"heads":c.heads,"kvHeads":c.kvHeads,"hidden":c.hidden,
       "causal":c.causal,"window":c.window,"epsilon":c.epsilon,"ropeBase":c.ropeBase,
-      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts),"accurateForwardAffine":c.accurateForwardAffine,"accurateForwardNorm":c.accurateForwardNorm,"accurateForwardNormSite":c.accurateForwardNormSite,"legacyPreciseNormKernel":c.legacyPreciseNormKernel,"preferAvx2Norm32":c.preferAvx2Norm32,"attentionBackwardTuning":ord(c.attentionBackwardTuning)},"maxTokens":m.maxTokens,
+      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts),"accurateForwardAffine":c.accurateForwardAffine,"accurateForwardNorm":c.accurateForwardNorm,"accurateForwardNormSite":c.accurateForwardNormSite,"legacyPreciseNormKernel":c.legacyPreciseNormKernel,"preferAvx2Norm32":c.preferAvx2Norm32,"extendPreciseNormRows":c.extendPreciseNormRows,"attentionBackwardTuning":ord(c.attentionBackwardTuning)},"maxTokens":m.maxTokens,
     "embedding":key(m.embedding),"blocks":blocks,"finalNorm":nor(m.finalNorm),
     "head":aff(m.head),"tied":m.head.transpose,"optimizer":typedSnapshot(o)}
 
@@ -869,6 +935,7 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let an=if c.hasKey("accurateForwardNorm"):field(c,"accurateForwardNorm",{JBool}).getBool() else:false
   let lk=if c.hasKey("legacyPreciseNormKernel"):field(c,"legacyPreciseNormKernel",{JBool}).getBool() else:false
   let narrow=if c.hasKey("preferAvx2Norm32"):field(c,"preferAvx2Norm32",{JBool}).getBool() else:false
+  let extended=if c.hasKey("extendPreciseNormRows"):field(c,"extendPreciseNormRows",{JBool}).getBool() else:false
   let ns=if c.hasKey("accurateForwardNormSite"):field(c,"accurateForwardNormSite",{JInt}).getInt() else:0
   let at=if c.hasKey("attentionBackwardTuning"):field(c,"attentionBackwardTuning",{JInt}).getInt(-1) else:ord(tbtAdaptive)
   if at<ord(low(TypedAttentionBackwardTuning)) or at>ord(high(TypedAttentionBackwardTuning)):
@@ -876,7 +943,7 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let cfg=TypedTransformerConfig(d:c["d"].getInt(),heads:c["heads"].getInt(),
     kvHeads:c["kvHeads"].getInt(),hidden:c["hidden"].getInt(),causal:c["causal"].getBool(),
     window:c["window"].getInt(),epsilon:c["epsilon"].getFloat(),ropeBase:c["ropeBase"].getFloat(),
-    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp),accurateForwardAffine:af,accurateForwardNorm:an,accurateForwardNormSite:ns,attentionBackwardTuning:TypedAttentionBackwardTuning(at),legacyPreciseNormKernel:lk,preferAvx2Norm32:narrow)
+    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp),accurateForwardAffine:af,accurateForwardNorm:an,accurateForwardNormSite:ns,attentionBackwardTuning:TypedAttentionBackwardTuning(at),legacyPreciseNormKernel:lk,preferAvx2Norm32:narrow,extendPreciseNormRows:extended)
   checkedConfig(cfg,F)
   let o=restoreTypedOptimizer(field(j,"optimizer",{JObject}))
   var byKey=initTable[string,TypedParameter]()

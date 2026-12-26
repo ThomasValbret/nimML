@@ -1578,8 +1578,122 @@ def summarize_lot65(path, mode):
         "Paired same-input legacy/optimized precise forward, two replicas each; time per raw call or decoded token. Exact parity asserted by executable; high-water memory is cumulative, no speed gate.")
     return dict(schema=1,mode=mode,seed=int(seed),samples=len(rows)*48,scope=scope,geometries=rows)
 
+
+def summarize_lot67(path, mode):
+    """Lot66 exact row-policy control vs extended admission.
+    Profiling and latency runs are separate. Check every group, arm, rep,
+    and profile call count. Nested counters are never added to leaf sums."""
+    import csv
+    import statistics as stat
+    from collections import defaultdict
+    keys = ("phase","dtype","seed","rows","width","threads","capture","backend","isa") if mode=="norm" else (
+        "phase","dtype","seed","threads","width","prefix")
+    phases = ("pfEmbedding","pfNorm","pfQkv","pfRope","pfCacheAppend","pfAttention",
+              "pfMerge","pfOut","pfResidual","pfFfIn","pfActivation","pfFfOut","pfHead",
+              "pfMatmul","pfBias","pfFinite","pfModel","pfReadScope")
+    leaf = phases[:13]
+    affine = ("pfQkv","pfOut","pfFfIn","pfFfOut","pfHead")
+    isa_fields = ("isaScalar","isaAvx2Fma","isaAvx512Fma","isaNeon","isaSve")
+    receipt_fields = ("native_calls","native_cells","scalar_cells","replayed_cells","tile_tasks")+isa_fields
+    calls = dict(zip(phases,(1,5,6,2,2,2,2,2,4,2,2,2,1,13,13,13,1,1)))
+    reps = 4 if mode=="profile" else 12
+    assert mode in ("norm","lm","profile")
+    groups=defaultdict(dict)
+    with Path(path).open(newline="") as src:
+        reader=csv.DictReader(src)
+        for r in reader:
+            tag=tuple(r[k] for k in keys)
+            arm,rep=int(r["arm"]),int(r["rep"])
+            assert 0<=arm<4 and 0<=rep<reps and (arm,rep) not in groups[tag]
+            assert int(r["peak_bytes"])>=0
+            if mode=="profile":
+                count=1 if r["phase"]=="prefill" else 4
+                total=int(r["elapsed_ns"])
+                assert total>0
+                for phase in phases:
+                    assert int(r[phase+"_calls"])==calls[phase]*count
+                    assert int(r[phase+"_ns"])>=0
+                ns=lambda phase:int(r[phase+"_ns"])
+                assert sum(ns(x) for x in leaf)<=ns("pfModel")<=ns("pfReadScope")<=total
+                assert sum(ns(x) for x in ("pfMatmul","pfBias","pfFinite"))<=sum(ns(x) for x in affine)
+                for phase in affine:
+                    receipt={f:int(r[phase+"_"+f]) for f in receipt_fields}
+                    assert min(receipt.values())>=0
+                    assert sum(receipt[f] for f in isa_fields)==calls[phase]*count
+                    assert receipt["native_calls"]<=calls[phase]*count
+                    assert (receipt["native_cells"]>0)==(receipt["native_calls"]>0)
+            else:
+                ms=float(r["ms"])
+                assert math.isfinite(ms) and ms>0
+                if mode=="norm":assert 1<=int(r["iters"])<=128
+            groups[tag][arm,rep]=r
+    assert groups
+    seeds={tag[keys.index("seed")] for tag in groups}
+    assert len(seeds)==1
+    seed=next(iter(seeds))
+    assert seed.isdigit()
+    if mode=="norm":
+        isas={tag[-1] for tag in groups}
+        assert len(isas)==1
+        isa=next(iter(isas))
+        assert isa in ("isaScalar","isaAvx2Fma","isaAvx512Fma","isaNeon")
+        want={("api",dt,seed,str(n),str(w),str(t),str(c),"backendAuto",isa)
+              for dt in ("f32","f64") for n in (1,7,8,9,10,16,32,64,128)
+              for w in (3,16,17,65,257,513,1023,1024,1025,1026)
+              for t in (1,4,8) for c in (0,1)}
+    else:
+        want={(phase,dt,seed,str(t),str(w),str(prefix))
+              for phase in ("prefill","decode") for dt in ("f32","f64")
+              for t in (1,4,8) for w in (64,128,256,512) for prefix in (8,9,32,128)}
+    assert set(groups)==want
+    rows=[]
+    for tag,rs in groups.items():
+        assert set(rs)=={(a,r) for a in range(4) for r in range(reps)}
+        row=dict(zip(keys,tag))
+        if mode=="profile":
+            policies=[]
+            for a0 in (0,2):
+                samples=[rs[a,r] for a in (a0,a0+1) for r in range(reps)]
+                vals=lambda name:[int(s[name]) for s in samples]
+                totals=vals("elapsed_ns")
+                def derived(s):
+                    ns=lambda phase:int(s[phase+"_ns"])
+                    return (ns("pfModel")-sum(ns(x) for x in leaf),
+                            ns("pfReadScope")-ns("pfModel"),
+                            int(s["elapsed_ns"])-ns("pfReadScope"))
+                remainder=[derived(s) for s in samples]
+                policies.append(dict(policy="lot66" if a0==0 else "extended",
+                    median_elapsed_ns=stat.median(totals),
+                    stages={phase:dict(calls=int(samples[0][phase+"_calls"]),
+                        median_ns=stat.median(vals(phase+"_ns")),
+                        median_fraction_of_elapsed=stat.median(x/y for x,y in zip(vals(phase+"_ns"),totals)))
+                        for phase in phases},
+                    contraction_receipts={phase:{field:stat.median(vals(phase+"_"+field))
+                        for field in receipt_fields} for phase in affine},
+                    median_other_model_ns=stat.median(x[0] for x in remainder),
+                    median_scope_outside_model_ns=stat.median(x[1] for x in remainder),
+                    median_session_outside_scope_ns=stat.median(x[2] for x in remainder)))
+            row["policies"]=policies
+        else:
+            if mode=="norm":assert len({r["iters"] for r in rs.values()})==1
+            ms=lambda a,r:float(rs[a,r]["ms"])
+            ratio=[(ms(0,r)+ms(1,r))/(ms(2,r)+ms(3,r)) for r in range(reps)]
+            row.update(median_ms=[stat.median(ms(a,r) for r in range(reps)) for a in range(4)],
+                speedup=stat.median(ratio),wins=sum(x>1 for x in ratio),
+                legacy_aa_abs_log=stat.median(abs(math.log(ms(0,r)/ms(1,r))) for r in range(reps)),
+                small_aa_abs_log=stat.median(abs(math.log(ms(2,r)/ms(3,r))) for r in range(reps)))
+        row["cumulative_peak_bytes"]=max(int(x["peak_bytes"]) for x in rs.values())
+        rows.append(row)
+    scope=("Instrumented initiating-thread wall time; includes synchronous workers, not CPU sums. Leaf, affine substage and enclosing scopes overlap by design; compare fractions only within the instrumented run, not speedup."
+           if mode=="profile" else
+           "Uninstrumented paired exact lot66 row admission versus opt-in extended SIMD, same binary and ISA; prefill per chunk, decode per token; cumulative context peak."
+           if mode=="lm" else
+           "Uninstrumented paired lot66 precise LayerNorm versus extended row SIMD; n<=8 no-op control. Same dtype, ISA and pool policy; cumulative context peak.")
+    return dict(schema=1,mode=mode,seed=int(seed),samples=len(rows)*4*reps,scope=scope,geometries=rows)
+
 if __name__=="__main__":
-    report=((lambda path:summarize_lot65(path,"norm66" if sys.argv[3]=="--lot66-norm" else "decode66")) if len(sys.argv)==4 and sys.argv[3] in ("--lot66-norm","--lot66-decode") else
+    report=((lambda path:summarize_lot67(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot67-norm","--lot67-lm","--lot67-profile") else
+            (lambda path:summarize_lot65(path,"norm66" if sys.argv[3]=="--lot66-norm" else "decode66")) if len(sys.argv)==4 and sys.argv[3] in ("--lot66-norm","--lot66-decode") else
             (lambda path:summarize_lot65(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot65-small","--lot65-decode") else
             (lambda path:summarize_lot64(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot64-raw","--lot64-lm","--lot64-stages","--lot64-tuner","--lot64-norm-bench","--lot64-lm-bench") else
             (lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"),lot63=True)) if len(sys.argv)==4 and sys.argv[3] in ("--lot63-f32","--lot63-f64","--lot63-f32-quick","--lot63-f64-quick") else
