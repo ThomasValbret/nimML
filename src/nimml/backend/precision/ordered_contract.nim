@@ -235,3 +235,26 @@ proc finishOrderedTune*(t:var OrderedTuneTicket;successful=true):OrderedTuneStat
         if float64(e.narrow[i])*1.05<float64(e.wide[i]):inc votes
       if votes>=2 and float64(result.avx2Ns)*1.05<float64(result.avx512Ns):
         e.chosen=isaAvx2Fma
+
+## Runtime-dispatched row-local precise LayerNorm (no activation scratch).
+type AccurateNormKernel* = proc(x,g,b,y,hat,inv:pointer;
+    n,xs,gs,bs:int64;eps:float64):cint {.cdecl,gcsafe,raises:[].}
+
+when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
+  template declare(name:untyped) =
+    proc name(x,g,b,y,hat,inv:pointer;n,xs,gs,bs:int64;eps:float64):cint {.importc,cdecl,gcsafe,raises:[].}
+  declare(nml_norm_precise_f32)
+  declare(nml_norm_precise_f64)
+  when defined(amd64):
+    declare(nml_norm_fma_f32)
+    declare(nml_norm_fma_f64)
+
+proc accurateNormKernel*(wide:bool):AccurateNormKernel =
+  when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
+    when defined(amd64) and not defined(nimmlForceScalar):
+      if resolveForcedIsa(activeIsa()) in {isaAvx2Fma,isaAvx512Fma}:
+        return (if wide:nml_norm_fma_f64 else:nml_norm_fma_f32)
+    return (if wide:nml_norm_precise_f64 else:nml_norm_precise_f32)
+  else:
+    # Unsupported C backend: caller replays the established implementation.
+    return nil

@@ -7,6 +7,27 @@ source tools/omnitest_proof.sh
 nimml_proof_init
 out=build/ordered-attention/bench
 mkdir -p "$out"
+case "${1:-}" in
+  lot64-raw|lot64-norm|lot64-lm|lot64-tuner)
+    publish_lot64_proof() {
+      local status=$?
+      trap - EXIT
+      if [[ "$NIMML_PROOF_LEVEL" -ge 2 ]]; then
+        nimml_proof_status "$1" "$status" || echo "proof status failed" >&2
+        nimml_proof_provenance || echo "proof provenance failed" >&2
+      fi
+      exit "$status"
+    }
+    trap 'publish_lot64_proof "${1:-lot64}"' EXIT ;;
+esac
+if [[ "${1:-}" == lot64-raw ]]; then
+  bash tools/run_typed_norm_logits.sh release
+  obs=build/typed-norm-logits/release/observations.json.norm64.json
+  python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot64-norm-summary.json" --lot64-raw
+  nimml_proof_copy 3 "$obs" lot64-norm-observations.json
+  nimml_proof_copy 3 "$out/lot64-norm-summary.json" lot64-norm-summary.json
+  exit 0
+fi
 if [[ "${1:-}" == lot60-trace ]]; then
   # Generate fresh observations in the same command; never analyze a
   # stale cache after a failed qualification. This replaces the separate
@@ -20,14 +41,15 @@ if [[ "${1:-}" == lot60-trace ]]; then
   nimml_proof_copy 3 "$out/lot60-bias-trace.json" lot60-bias-trace.json
   exit 0
 fi
-if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace ]]; then
+if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace || "${1:-}" == lot64-trace ]]; then
   lot="${1%-trace}"
   trace_flags=(-d:nimmlOperatorTrace)
   operator_mode=--operator-trace
-  if [[ "$lot" == lot63 ]]; then
+  if [[ "$lot" == lot63 || "$lot" == lot64 ]]; then
     trace_flags+=(-d:nimmlOperatorTrace63)
     operator_mode=--lot63-operator-trace
   fi
+  if [[ "$lot" == lot64 ]]; then trace_flags+=(-d:nimmlOperatorTrace64); fi
   # The diagnostic build qualifies the same Transformer suite and produces
   # the historical stage/bias reports plus local operator evidence.
   publish_trace_proof() {
@@ -42,7 +64,7 @@ if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace ]]; then
   }
   trap publish_trace_proof EXIT
   trace=build/typed-transformer/operator-trace
-  if [[ "$lot" == lot63 ]]; then trace=build/typed-transformer/operator-trace63; fi
+  if [[ "$lot" == lot63 || "$lot" == lot64 ]]; then trace=build/typed-transformer/operator-trace63; fi
   mkdir -p "$trace"
   python3 tools/typed_transformer_oracle.py
   "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release "${trace_flags[@]}" \
@@ -57,11 +79,20 @@ if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace ]]; then
   nimml_proof_copy 3 "$trace/test.txt" typed-transformer-test.txt
   nimml_proof_copy 3 "$obs" typed-transformer-observations.json
   nimml_proof_copy 3 "$obs.operators.json" "$lot-operator-observations.json"
-  if [[ "$lot" == lot63 ]]; then
+  if [[ "$lot" == lot63 || "$lot" == lot64 ]]; then
     test -s "$obs.forward.json"
     python3 tools/ordered_attention_bench_report.py "$obs.forward.json" "$out/lot63-forward-prototype.json" --lot63-forward-prototype
     nimml_proof_copy 3 "$obs.forward.json" lot63-forward-observations.json
     nimml_proof_copy 3 "$out/lot63-forward-prototype.json" lot63-forward-prototype.json
+  fi
+  if [[ "$lot" == lot64 ]]; then
+    python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot64-lm-precision.json" --lot64-lm
+    python3 tools/ordered_attention_bench_report.py "$obs.stages64.json" "$out/lot64-attention-stages.json" --lot64-stages
+    for side in norm64 sites64 stages64; do
+      nimml_proof_copy 3 "$obs.$side.json" "lot64-$side-observations.json"
+    done
+    nimml_proof_copy 3 "$out/lot64-lm-precision.json" lot64-lm-precision.json
+    nimml_proof_copy 3 "$out/lot64-attention-stages.json" lot64-attention-stages.json
   fi
   for kind in stage bias operator; do
     nimml_proof_copy 3 "$out/$lot-$kind-trace.json" "$lot-$kind-trace.json"
@@ -111,6 +142,22 @@ case "${1:-forward}" in
     nimml_proof_copy 3 "$out/$mode.csv" "$mode-cpu.csv"
     python3 tools/ordered_attention_bench_report.py "$out/$mode.csv" "$out/$mode-summary.json" "--$mode"
     nimml_proof_copy 3 "$out/$mode-summary.json" "$mode-cpu-summary.json" ;;
+  lot64-norm|lot64-lm|lot64-tuner)
+    mode="$1"
+    if [[ "$mode" == lot64-tuner ]]; then
+      seed="${2:-17}"
+      [[ "$seed" =~ ^[0-9]{1,6}$ ]]
+      label="$mode-$seed"
+      "$out/bench" --lot64-tuner "$seed" | tee "$out/$label.csv"
+      report=tuner
+    else
+      label="$mode"
+      "$out/bench" "--$mode" | tee "$out/$label.csv"
+      report="${mode#lot64-}-bench"
+    fi
+    python3 tools/ordered_attention_bench_report.py "$out/$label.csv" "$out/$label-summary.json" "--lot64-$report"
+    nimml_proof_copy 3 "$out/$label.csv" "$label-cpu.csv"
+    nimml_proof_copy 3 "$out/$label-summary.json" "$label-cpu-summary.json" ;;
   lot61)
     "$out/bench" --lot61 | tee "$out/lot61.csv"
     nimml_proof_copy 3 "$out/lot61.csv" lot61-cpu.csv

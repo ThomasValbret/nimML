@@ -26,12 +26,12 @@ type
   TypedAttentionBackwardSchedule* = enum tbsAuto, tbsGroups, tbsSplit
   TypedAttentionBackwardLayout* = enum tblAuto,tblRows,tblPairs
   TypedAttentionStaging* = enum tasAuto,tasRectangular,tasCompact,tasFullSpan
-  TypedAttentionBackwardTuning* = enum tbtAdaptive,tbtLegacy,tbtJointCyclic,tbtJointRankedLegacy
+  TypedAttentionBackwardTuning* = enum tbtAdaptive,tbtLegacy,tbtJointCyclic,tbtJointRankedLegacy,tbtAnchored
   TypedAttentionJointPhase* = enum jtpBypass,jtpWarmup,jtpSample,jtpSettled,jtpProbeWarmup,jtpProbeSample,jtpAbandoned,jtpFull
   TypedAttentionJointStats* = object
     phase*:TypedAttentionJointPhase
     arms*,completed*,failures*,stableCalls*,rechecks*,probeCompleted*:int
-    chosenArm*,executedArm*,challenger*:int ## 0/1/2 = groups/rows/pairs; +3 = AVX2
+    chosenArm*,executedArm*,challenger*:int ## 0/1/2 = groups/rows/pairs; +3 = AVX2. tbtAnchored: 0=groups, 1=geometry-selected split
     initialNs*:array[6,array[5,int64]]
     probeNs*:array[2,array[3,int64]]
   TypedAttentionSchedulePhase* = enum tspBypass,tspWarmup,tspSample,tspSettled,tspAbandoned,tspFull
@@ -411,7 +411,7 @@ proc backwardDelta[F:SomeFloat](dispatch:OrderedAttentionDispatch;
 proc backwardProbabilities[F:SomeFloat](dispatch:OrderedAttentionDispatch;
     qp,kp,vp,gy:ptr UncheckedArray[F];qi,ki,vi,gi,gs,kw,vw,count:int;
     scale,peak,mass,delta:F;probs,derivs:ptr UncheckedArray[F];
-    counters:var BackwardCounts):bool {.inline.} =
+    counters:var BackwardCounts;traceScore:ptr UncheckedArray[F]=nil;traceProduct:ptr UncheckedArray[F]=nil):bool {.inline.} =
   var scores,products {.noinit.}:array[TypedAttentionTile,F]
   var sm,pm:uint64
   var sa,pa,st,pt:int
@@ -445,6 +445,9 @@ proc backwardProbabilities[F:SomeFloat](dispatch:OrderedAttentionDispatch;
     if not finite(score) or not finite(p):
       return false
     probs[t]=p
+    when defined(nimmlOperatorTrace64):
+      if traceScore!=nil:traceScore[t]=score
+      if traceProduct!=nil:traceProduct[t]=F(0) # skip when p=0
     if p==F(0):continue
     var prod:F
     if (pm and (1'u64 shl t))!=0:
@@ -454,6 +457,8 @@ proc backwardProbabilities[F:SomeFloat](dispatch:OrderedAttentionDispatch;
     else:
       prod=rowDot(gy,vp,gi,vi+t*vw,gs,1,vw,F(1));inc counters.ps
       if t<max(pa,pt):inc counters.pr
+    when defined(nimmlOperatorTrace64):
+      if traceProduct!=nil:traceProduct[t]=prod
     let ds=(p*(prod-delta))*scale
     if not finite(ds):
       return false
@@ -571,7 +576,7 @@ type
     visited:uint8
   JointTicket=object
     slot,arm,step,interval:int
-    probing,settled,ranked,balanced,densePairs:bool
+    probing,settled,ranked,balanced,densePairs,anchored:bool
     stats:TypedAttentionJointStats
     started:MonoTime
 var jointCache {.threadvar.}:array[ScheduleTuneSlots,JointEntry]
@@ -641,9 +646,9 @@ func credibleBalanced(candidate,baseline:openArray[int64];margin:float64):bool =
       wins[i mod 2]=true
   wins[0] and wins[1]
 
-func chooseJoint(samples:array[6,array[5,int64]];arms:int;balanced,densePairs:bool):int =
+func chooseJoint(samples:array[6,array[5,int64]];arms:int;balanced,densePairs:bool;anchored=false):int =
   for candidate in 1..<arms:
-    let margin=if candidate mod 3==0:1.05 else:1.10
+    let margin=if anchored:1.15 elif candidate mod 3==0:1.05 else:1.10
     template wins(a,b:untyped;m:float64):bool =
       (if balanced:credibleBalanced(a,b,m) else:credible(a,b,m))
     # Dense square pairs may replace rows on a consistent small win, but
@@ -656,7 +661,7 @@ func chooseJoint(samples:array[6,array[5,int64]];arms:int;balanced,densePairs:bo
 static:
   doAssert not credibleBalanced([8'i64,12,8,12,8],[10'i64,10,10,10,10],1.05)
   doAssert credibleBalanced([8'i64,8,80,900,8],[10'i64,10,100,100,10],1.05)
-  for arms in [3,6]:
+  for arms in [2,3,6]:
     for r in 0..5:
       var seen:array[6,bool]
       for i in 0..<arms:
@@ -669,9 +674,13 @@ static:
   a[0]=[100'i64,100,100,100,100];a[1]=[70'i64,70,70,70,70];a[2]=[68'i64,68,68,68,68]
   doAssert chooseJoint(a,3,true,false)==1
   doAssert chooseJoint(a,3,true,true)==2
+  a[1]=[90'i64,90,90,90,90]
+  doAssert chooseJoint(a,2,true,false,anchored=true)==0
+  a[1]=[80'i64,80,80,80,80]
+  doAssert chooseJoint(a,2,true,false,anchored=true)==1
 
-proc beginJoint(key:JointKey;arms,interval:int;ranked,balanced,densePairs:bool):JointTicket =
-  result.interval=interval;result.ranked=ranked;result.balanced=balanced;result.densePairs=densePairs
+proc beginJoint(key:JointKey;arms,interval:int;ranked,balanced,densePairs:bool;anchored=false):JointTicket =
+  result.interval=interval;result.ranked=ranked;result.balanced=balanced;result.densePairs=densePairs;result.anchored=anchored
   let start=int(cast[uint](hash(key)) mod uint(ScheduleTuneSlots))
   for offset in 0..<ScheduleTuneSlots:
     let at=(start+offset) mod ScheduleTuneSlots
@@ -737,7 +746,7 @@ proc finishJoint(t:var JointTicket;success:bool):TypedAttentionJointStats =
       e.stats.probeNs[arm][(t.step-2) div 2]=ns
     inc e.stats.probeCompleted
     if e.stats.probeCompleted==8:
-      let margin=if e.stats.chosenArm mod 3==0 and e.stats.challenger mod 3!=0:1.10 else:1.05
+      let margin=if t.anchored:1.15 elif e.stats.chosenArm mod 3==0 and e.stats.challenger mod 3!=0:1.10 else:1.05
       if (if t.balanced:credibleBalanced(e.stats.probeNs[1],e.stats.probeNs[0],margin)
           else:credible(e.stats.probeNs[1],e.stats.probeNs[0],margin)):
         e.stats.chosenArm=e.stats.challenger
@@ -750,7 +759,7 @@ proc finishJoint(t:var JointTicket;success:bool):TypedAttentionJointStats =
     if t.step>=arms:e.stats.initialNs[t.arm][(t.step-arms) div arms]=ns
     inc e.stats.completed
     if e.stats.completed==6*arms:
-      e.stats.chosenArm=chooseJoint(e.stats.initialNs,arms,t.balanced,t.densePairs)
+      e.stats.chosenArm=chooseJoint(e.stats.initialNs,arms,t.balanced,t.densePairs,t.anchored)
   result=e.stats
   result.phase=t.stats.phase
   result.executedArm=t.arm
@@ -847,19 +856,25 @@ proc typedAttentionBackward*[F:SomeFloat](cache:TypedAttentionCache[F];
           upstream.strides[1],upstream.strides[2],capacity,candidate,ord(orderedTuningAllowed()),2*ord(fixedLayout)+ord(threeWay),ord(s.backwardScalarTails)+2*ord(s.backwardDenseStaging)+4*ord(s.backwardScalarDelta)+8*ord(s.backwardStaging)+32*ord(compact)]
         if threeWay and s.backwardTuning!=tbtLegacy:
           jointActive=true
-          let narrow=resolved.isa==isaAvx512Fma and orderedTuningAllowed() and
+          # Opt-in geometry anchor: one split layout on the resolved ISA
+          # competes against groups. No secondary ISA and no third layout.
+          # Compact panels favor row producer locality; broad spans use
+          # pairs. This is a hypothesis measured against the old tuner,
+          # not a replacement of the production default.
+          let anchored=s.backwardTuning==tbtAnchored
+          let narrow=not anchored and resolved.isa==isaAvx512Fma and orderedTuningAllowed() and
             orderedAttentionDispatch(F is float64,isaAvx2Fma).isa==isaAvx2Fma
-          let arms=if narrow:6 else:3
+          let arms=if anchored:2 elif narrow:6 else:3
           let interval=if s.backwardRecheckCalls==0:64 else:s.backwardRecheckCalls
           var jointKey:JointKey
           for i,x in key:jointKey[i]=x
           jointKey[21]=arms;jointKey[22]=interval;jointKey[23]=ord(s.backwardTuning)
           jointKey[24]=s.backwardTuneReplica
           jointTrial=beginJoint(jointKey,arms,interval,
-            s.backwardTuning in {tbtAdaptive,tbtJointRankedLegacy},s.backwardTuning==tbtAdaptive,
-            s.causal and s.window==0 and s.queries==s.keys and s.start==0)
+            s.backwardTuning in {tbtAdaptive,tbtJointRankedLegacy,tbtAnchored},s.backwardTuning in {tbtAdaptive,tbtAnchored},
+            s.causal and s.window==0 and s.queries==s.keys and s.start==0,anchored)
           wantSplit=jointTrial.arm mod 3!=0
-          pairLayout=jointTrial.arm mod 3==2
+          pairLayout=if anchored:wantSplit and not compact else:jointTrial.arm mod 3==2
           if jointTrial.arm>=3:resolved=orderedAttentionDispatch(F is float64,isaAvx2Fma)
         else:
           scheduleTrial=beginSchedule(key,fixedLayout,threeWay)
@@ -1367,3 +1382,51 @@ when defined(nimmlOperatorTrace):
     ## forward intermediates. Diagnostic-only, absent in production builds.
     @[cache.q.to(F),cache.k.to(F),cache.v.to(F),cache.y.to(F),cache.stats.to(F),
       fullOf[F]([1],cache.shape.scale)]
+
+when defined(nimmlOperatorTrace64):
+  proc attentionBackwardStageReplay*[F:SomeFloat](cache:TypedAttentionCache[F];
+      upstream:TensorOf[F]):TensorOf[F] =
+    ## Diagnostic-only replay of the exact probability/delta helpers on
+    ## frozen inputs, using the last VJP's resolved ISA. No production
+    ## scratch or instrumentation, no claim of recording the timed VJP.
+    ## Cap visible cells before allocating a [cell,7] trace.
+    let s=cache.shape
+    let rows=numel([s.batch,s.heads,s.queries])
+    if rows>4096 or s.keys>4096 or rows>4096 div s.keys:
+      fail("attention stage replay exceeds diagnostic limit")
+    var visible=0
+    for i in 0..<s.queries:
+      let (lo,hi)=keyRange(s,i)
+      visible+=(hi-lo)*s.batch*s.heads
+    result=emptyOf[F]([visible,7])
+    let dispatch=orderedAttentionDispatch(F is float64,lastTypedAttentionBackwardStats().isa)
+    let qp=cache.q.basePtr;let kp=cache.k.basePtr;let vp=cache.v.basePtr
+    let gy=upstream.basePtr;let yp=cache.y.basePtr;let stats=cache.stats.basePtr
+    let gs=upstream.strides[3]
+    var pos=0
+    var counts:BackwardCounts
+    var score,prod,prob,ds:array[TypedAttentionTile,F]
+    for b in 0..<s.batch:
+      for h in 0..<s.heads:
+        let group=b*s.groups+h div (s.heads div s.groups)
+        for i in 0..<s.queries:
+          let row=(b*s.heads+h)*s.queries+i
+          let gi=rowBase(upstream,b,h,i)
+          let delta=backwardDelta(dispatch,gy,yp,gi,row*s.dv,gs,s.dv,s.backwardScalarDelta,counts)
+          let (lo,hi)=keyRange(s,i)
+          var j=lo
+          while j<hi:
+            let count=min(TypedAttentionTile,hi-j)
+            zeroMem(addr ds[0],count*sizeof(F))
+            if not backwardProbabilities(dispatch,qp,kp,vp,gy,row*s.dk,
+                (group*s.keys+j)*s.dk,(group*s.keys+j)*s.dv,gi,gs,s.dk,s.dv,count,
+                s.scale,stats[row*2],stats[row*2+1],delta,
+                cast[ptr UncheckedArray[F]](addr prob[0]),cast[ptr UncheckedArray[F]](addr ds[0]),counts,
+                cast[ptr UncheckedArray[F]](addr score[0]),cast[ptr UncheckedArray[F]](addr prod[0])):
+              failNumber("nonfinite attention stage replay")
+            for k in 0..<count:
+              for z,value in [F(row),F(j+k),score[k],prod[k],prob[k],delta,ds[k]]:
+                result.basePtr[pos*7+z]=value
+              inc pos
+            j+=count
+    doAssert pos==visible

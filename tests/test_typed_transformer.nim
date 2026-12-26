@@ -13,6 +13,10 @@ when defined(nimmlOperatorTrace):
   var operatorObs=newJArray()
 when defined(nimmlOperatorTrace63):
   var forwardObs=newJArray()
+  var norm64Obs=newJArray()
+when defined(nimmlOperatorTrace64):
+  var stages64Obs=newJArray()
+  var sites64Obs=newJArray()
 var counts:array[2,int]
 var maxima:array[2,float64]
 var gradCounts:array[2,int]
@@ -58,7 +62,7 @@ proc strided[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
       for z in 0..<d:backing.basePtr[(i*d+z)*(t+1)+j+1]=x.basePtr[(i*t+j)*d+z]
   unsafeTensorOf(backing.unsafeStorage,x.shape,[d*(t+1),1,t+1],1)
 
-proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded;forwardAccurate=false):
+proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded;forwardAccurate=false;normAccurate=false;normSite=0;tuning=tbtAdaptive):
     tuple[model:TypedLanguageModel[F],stack:TypedTransformer[F]] =
   var owners=initTable[string,TypedParameter]()
   let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
@@ -77,10 +81,10 @@ proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;pr
   let cfg=typedTransformerConfig(p["d"].getInt(),p["heads"].getInt(),p["hidden"].getInt(),
     kvHeads=p["kvHeads"].getInt(),causal=p["causal"].getBool(),window=p["window"].getInt(),
     epsilon=p["epsilon"].getFloat(),ropeBase=p["ropeBase"].getFloat(),
-    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products,accurateForwardAffine=forwardAccurate)
+    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products,accurateForwardAffine=forwardAccurate,accurateForwardNorm=normAccurate,accurateForwardNormSite=normSite,attentionBackwardTuning=tuning)
   result.model=newTypedLanguageModel(cfg,16,owner(c["embedding"]),blocks,nor(c["finalNorm"]),
     aff(c["head"]),F,tieEmbeddings=c["tied"].getBool())
-  result.stack=newTypedTransformer(cfg,blocks,F)
+  if normSite<=2*blocks.len:result.stack=newTypedTransformer(cfg,blocks,F)
 
 proc traceJson[F:SomeFloat](batch:TypedLanguageBatch[F]):JsonNode =
   result=newJArray()
@@ -89,13 +93,18 @@ proc traceJson[F:SomeFloat](batch:TypedLanguageBatch[F]):JsonNode =
 
 when defined(nimmlOperatorTrace):
   proc recordOperators[F:SomeFloat](name,policy:string;batch:TypedLanguageBatch[F];blocks:int) =
-    when defined(nimmlOperatorTrace63):doAssert batch.operatorAdjoints.len==4+28*blocks
+    when defined(nimmlOperatorTrace64):doAssert batch.operatorAdjoints.len==4+29*blocks
+    elif defined(nimmlOperatorTrace63):doAssert batch.operatorAdjoints.len==4+28*blocks
     else:doAssert batch.operatorAdjoints.len==1+7*blocks
     var records=newJArray()
     for stage in batch.operatorAdjoints:
       var inputs,outputs=newJArray()
       for t in stage.inputs:inputs.add(%*{"shape":t.shape,"values":asJson(t)})
       for t in stage.outputs:outputs.add(%*{"shape":t.shape,"values":asJson(t)})
+      when defined(nimmlOperatorTrace64):
+        if stage.kind=="attentionStages64":
+          stages64Obs.add(%*{"name":name,"policy":policy,"key":stage.key,"inputs":inputs,"outputs":outputs})
+          continue
       records.add(%*{"key":stage.key,"kind":stage.kind,"inputs":inputs,"outputs":outputs})
     operatorObs.add(%*{"name":name,"policy":policy,"records":records})
 
@@ -221,6 +230,75 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
     when defined(nimmlOperatorTrace63):
       forwardObs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
         "logits":asJson(fw.logits),"loss":float64(fw.sumLoss),"grads":fwGrads})
+    for affinePrecise in [false,true]:
+      let nm=build(c,F,products=tgpAccurateResidual,forwardAccurate=affinePrecise,normAccurate=true).model
+      let nr=nm.accumulateLanguageLoss(ids,labels)
+      doAssert nr.accepted and asJson(nr.logits)==asJson(nm.predict(ids))
+      check(nr.logits,r["output"],name & " precise norm logits")
+      var ng=newJObject()
+      for p in nm.parameters:
+        if p.isTrainable:
+          check(p.gradientAs(F),r["grads"][p.stableKey],name & " precise norm gradient")
+          when defined(nimmlOperatorTrace63):ng[p.stableKey]=asJson(p.gradientAs(F))
+      let opt=newTypedOptimizer(typedAdamWConfig(),nm.parameters)
+      let snapshot=nm.typedLanguageCheckpoint(opt)
+      let restored=restoreTypedLanguageCheckpoint(snapshot,F)
+      doAssert restored.model.config.accurateForwardNorm
+      doAssert asJson(restored.model.predict(ids))==asJson(nr.logits)
+      let oneRow=raw[0..<t]
+      let dense=restored.model.predict(tokenIds(oneRow))
+      let sess=newTypedGenerationSession(restored.model,t,pageSize=2)
+      check(sess.appendTypedTokens(oneRow,allLogits=true),asJson(dense),name & " norm prefill")
+      doAssert opt.step(divisor=float64(b*t)).status==typedApplied
+      doAssert restored.optimizer.step(divisor=float64(b*t)).status==typedApplied
+      doAssert nm.typedLanguageCheckpoint(opt)==restored.model.typedLanguageCheckpoint(restored.optimizer)
+      var old=parseJson($snapshot)
+      old["config"].delete("accurateForwardNorm")
+      doAssert not restoreTypedLanguageCheckpoint(old,F).model.config.accurateForwardNorm
+      var bad=parseJson($snapshot)
+      bad["config"]["accurateForwardNorm"] = %1
+      reject:discard restoreTypedLanguageCheckpoint(bad,F)
+      when defined(nimmlOperatorTrace63):
+        norm64Obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
+          "affine":affinePrecise,"logits":asJson(nr.logits),"loss":float64(nr.sumLoss),"grads":ng})
+    # Exercise selector + tuner checkpoint even in the ordinary CI build.
+    let selected=build(c,F,products=tgpAccurateResidual,normAccurate=true,normSite=1,tuning=tbtAnchored).model
+    let selectedOut=selected.accumulateLanguageLoss(ids,labels)
+    doAssert selectedOut.accepted
+    let so=newTypedOptimizer(typedAdamWConfig(),selected.parameters)
+    let selectedCheckpoint=selected.typedLanguageCheckpoint(so)
+    let resumed=restoreTypedLanguageCheckpoint(selectedCheckpoint,F)
+    doAssert resumed.model.config.accurateForwardNormSite==1
+    doAssert resumed.model.config.attentionBackwardTuning==tbtAnchored
+    doAssert asJson(resumed.model.predict(ids))==asJson(selectedOut.logits)
+    var oldTuner=parseJson($selectedCheckpoint)
+    oldTuner["config"].delete("attentionBackwardTuning")
+    doAssert restoreTypedLanguageCheckpoint(oldTuner,F).model.config.attentionBackwardTuning==tbtAdaptive
+    var invalidSite=parseJson($selectedCheckpoint)
+    invalidSite["config"]["accurateForwardNormSite"] = %999
+    reject:discard restoreTypedLanguageCheckpoint(invalidSite,F)
+    var invalidTuner=parseJson($selectedCheckpoint)
+    invalidTuner["config"]["attentionBackwardTuning"] = %999
+    reject:discard restoreTypedLanguageCheckpoint(invalidTuner,F)
+    when defined(nimmlOperatorTrace64):
+      # A single occurrence at a time (even if parameter owners are tied).
+      # All other arithmetic and gradients remain identical.
+      for site in 1..2*c["blocks"].len+1:
+        let one=build(c,F,products=tgpAccurateResidual,normAccurate=true,normSite=site).model
+        let single=one.accumulateLanguageLoss(ids,labels)
+        doAssert single.accepted and asJson(single.logits)==asJson(one.predict(ids))
+        var singleGrads=newJObject()
+        for p in one.parameters:
+          if p.isTrainable:singleGrads[p.stableKey]=asJson(p.gradientAs(F))
+        let opt=newTypedOptimizer(typedAdamWConfig(),one.parameters)
+        let saved=one.typedLanguageCheckpoint(opt)
+        let restored=restoreTypedLanguageCheckpoint(saved,F)
+        doAssert restored.model.config.accurateForwardNormSite==site
+        doAssert asJson(restored.model.predict(ids))==asJson(single.logits)
+        sites64Obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),"site":site,
+          "logits":asJson(single.logits),"loss":float64(single.sumLoss),"grads":singleGrads})
+      reject:discard build(c,F,normAccurate=true,normSite=2*c["blocks"].len+2)
+      reject:discard build(c,F,normAccurate=false,normSite=1)
     obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
       "output":asJson(pred),"loss":float64(loss.sumLoss),"grads":grads,"nativeGradients":nativeGrads,"accurateGradients":accurateGrads,"affineAccurateGradients":ablations["tgpAffineOnly"],
       "normAccurateGradients":ablations["tgpNormOnly"],
@@ -534,3 +612,12 @@ when defined(nimmlOperatorTrace):
 
 when defined(nimmlOperatorTrace63):
   if paramCount()>0:writeFile(paramStr(1) & ".forward.json",$forwardObs & "\n")
+
+when defined(nimmlOperatorTrace63):
+  if paramCount()>0:writeFile(paramStr(1) & ".norm64.json",$norm64Obs & "\n")
+
+when defined(nimmlOperatorTrace64):
+  if paramCount()>0:writeFile(paramStr(1) & ".stages64.json",$stages64Obs & "\n")
+
+when defined(nimmlOperatorTrace64):
+  if paramCount()>0:writeFile(paramStr(1) & ".sites64.json",$sites64Obs & "\n")
