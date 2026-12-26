@@ -7,6 +7,19 @@ source tools/omnitest_proof.sh
 nimml_proof_init
 out=build/ordered-attention/bench
 mkdir -p "$out"
+if [[ "${1:-}" == lot60-trace ]]; then
+  # Generate fresh observations in the same command; never analyze a
+  # stale cache after a failed qualification. This replaces the separate
+  # release Transformer campaign command, so no duplicated build.
+  bash tools/run_typed_transformer.sh release
+  obs=build/typed-transformer/release/observations.json
+  test -s "$obs"
+  python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot60-stage-trace.json" --stage-trace
+  python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot60-bias-trace.json" --bias-trace
+  nimml_proof_copy 3 "$out/lot60-stage-trace.json" lot60-stage-trace.json
+  nimml_proof_copy 3 "$out/lot60-bias-trace.json" lot60-bias-trace.json
+  exit 0
+fi
 "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm \
   "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" "--nimcache:$out/cache" "-o:$out/bench" tools/bench_ordered_attention.nim
 case "${1:-forward}" in
@@ -44,5 +57,10 @@ case "${1:-forward}" in
     python3 tools/ordered_attention_bench_report.py "$out/lot59.csv" "$out/lot59-summary.json" --lot59
     nimml_proof_copy 3 "$out/lot59.csv" lot59-cpu.csv
     nimml_proof_copy 3 "$out/lot59-summary.json" lot59-cpu-summary.json ;;
+  lot60)
+    "$out/bench" --lot60 | tee "$out/lot60.csv"
+    nimml_proof_copy 3 "$out/lot60.csv" lot60-cpu.csv
+    python3 tools/ordered_attention_bench_report.py "$out/lot60.csv" "$out/lot60-summary.json" --lot60
+    nimml_proof_copy 3 "$out/lot60-summary.json" lot60-cpu-summary.json ;;
   *) echo "Invalid benchmark mode" >&2; exit 2 ;;
 esac

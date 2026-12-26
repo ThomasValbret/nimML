@@ -135,19 +135,25 @@ def dec(v):
     return D.from_float(float(v))
 
 
-def scalar_reference(c, stack=False):
+def scalar_reference(c, stack=False, trace=None):
     with localcontext() as ctx:
         ctx.prec=85
         tape=Tape()
         cfg=c["config"]; b,t,d,h,g=c["b"],c["t"],cfg["d"],cfg["heads"],cfg["kvHeads"]
         dh=d//h; v=c["vocab"]
         params={k:[tape.node(dec(x)) for x in p["values"]] for k,p in c["params"].items()}
+        affine_nodes={}
         def dense(x,s,transpose=False):
             w=params[s["weight"]]; sh=c["params"][s["weight"]]["shape"]
             ni,no=(sh[1],sh[0]) if transpose else sh
             bias=params[s["bias"]] if s["bias"] else [D(0)]*no
-            return [[sum(row[i]*w[j*ni+i if transpose else i*no+j] for i in range(ni))+bias[j]
-                     for j in range(no)] for row in x]
+            y=[[sum(row[i]*w[j*ni+i if transpose else i*no+j] for i in range(ni))+bias[j]
+                for j in range(no)] for row in x]
+            if trace is not None and s["bias"]:
+                # Flatten now: RoPE mutates the row containers, not the
+                # pre-RoPE nodes whose adjoints correspond to the bias.
+                affine_nodes.setdefault(s["bias"],[]).append([z for row in y for z in row])
+            return y
         def norm(x,s):
             gamma,beta=params[s["gamma"]],params[s["beta"]]
             result=[]
@@ -211,6 +217,10 @@ def scalar_reference(c, stack=False):
                 peak=max(z.v for z in row)
                 loss += sum((z-peak).exp() for z in row).ln()+peak-row[label]
         tape.backward(loss)
+        if trace is not None:
+            trace.update(affines={k:[[str(z.g) for z in nodes] for nodes in uses]
+                                  for k,uses in affine_nodes.items()},
+                         output=[str(z.v) for z in flat])
         r=dict(output=[float(z.v) for z in flat],loss=float(loss.v),
                grads={k:[float(z.g) for z in p] for k,p in params.items() if c["params"][k]["trainable"]})
         if stack:r["dx"]=[float(z.g) for z in leaves]
