@@ -1490,8 +1490,74 @@ def summarize_lot64(path,mode):
     r={"raw":raw_norm,"lm":lm,"stages":stages}.get(mode)
     return r(path) if r else timings(path,mode)
 
+def summarize_lot65(path, mode):
+    """Fail closed on missing/repeated pairs and geographies. Performance is
+    evidence, not a gate: per-rep mean of independent A/A and B/B replicas."""
+    import csv
+    import statistics as stat
+    from collections import defaultdict
+    keys = ("dtype","seed","threads","width","prefix") if mode=="decode" else (
+        "phase","dtype","seed","rows","width","threads","capture","backend","isa")
+    groups=defaultdict(dict)
+    for r in csv.DictReader(Path(path).open(newline="")):
+        tag=tuple(r[k] for k in keys)
+        arm,rep=int(r["arm"]),int(r["rep"])
+        ms=float(r["ms"])
+        assert 0<=arm<4 and 0<=rep<12 and math.isfinite(ms) and ms>0
+        assert (arm,rep) not in groups[tag]
+        assert int(r["peak_bytes"])>=0
+        if mode=="small":assert 1<=int(r["iters"])<=4096
+        groups[tag][arm,rep]=r
+    assert groups
+    assert len({tag[keys.index("seed")] for tag in groups})==1
+    seed=next(iter(groups))[keys.index("seed")]
+    assert seed.isdigit()
+    if mode=="decode":
+        want={(dt,seed,str(t),str(w),str(p)) for dt in ("f32","f64")
+              for t in (1,4,8) for w in (64,256) for p in (8,32)}
+        assert set(groups)==want
+    else:
+        widths=(1,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025)
+        api={tag for tag in groups if tag[0]=="api"}
+        assert len({tag[-1] for tag in api})==1
+        isa=next(iter(api))[-1]
+        want={("api",dt,seed,str(n),str(w),str(t),str(c),"backendAuto",isa)
+              for dt in ("f32","f64") for n in (1,2,4,8,9) for w in widths
+              for t in (1,4,8) for c in (0,1)}
+        assert api==want
+        native={tag for tag in groups if tag[0]=="kernel"}
+        variants={(tag[-2],tag[-1]) for tag in native}
+        assert ("backendScalar","isaScalar") in variants and ("backendAuto",isa) in variants
+        assert all(b in ("backendScalar","backendAuto","backendAvx2","backendAvx512","backendNeon") for b,i in variants)
+        for b,i in variants:
+            if b=="backendAvx2":assert i=="isaAvx2Fma"
+            if b=="backendAvx512":assert i=="isaAvx512Fma"
+            if b=="backendNeon":assert i=="isaNeon"
+        if isa=="isaAvx512Fma":assert ("backendAvx2","isaAvx2Fma") in variants and ("backendAvx512","isaAvx512Fma") in variants
+        if isa=="isaAvx2Fma":assert ("backendAvx2","isaAvx2Fma") in variants
+        if isa=="isaNeon":assert ("backendNeon","isaNeon") in variants
+        assert native=={("kernel",dt,seed,"1",str(w),"1",str(c),b,i)
+                      for dt in ("f32","f64") for w in widths for c in (0,1) for b,i in variants}
+        assert set(groups)==api|native
+    rows=[]
+    for tag,rs in groups.items():
+        assert set(rs)=={(a,r) for a in range(4) for r in range(12)}
+        if mode=="small":assert len({r["iters"] for r in rs.values()})==1
+        ms=lambda a,r:float(rs[a,r]["ms"])
+        old=lambda r:(ms(0,r)+ms(1,r))/2
+        new=lambda r:(ms(2,r)+ms(3,r))/2
+        ratio=[old(r)/new(r) for r in range(12)]
+        rows.append(dict(zip(keys,tag),median_ms=[stat.median(ms(a,r) for r in range(12)) for a in range(4)],
+            speedup=stat.median(ratio),wins=sum(x>1 for x in ratio),
+            legacy_aa_abs_log=stat.median(abs(math.log(ms(0,r)/ms(1,r))) for r in range(12)),
+            small_aa_abs_log=stat.median(abs(math.log(ms(2,r)/ms(3,r))) for r in range(12)),
+            cumulative_peak_bytes=max(int(x["peak_bytes"]) for x in rs.values())))
+    return dict(schema=1,mode=mode,seed=int(seed),samples=len(rows)*48,
+        scope="Paired same-input legacy/optimized precise forward, two replicas each; time per raw call or decoded token. Exact parity asserted by executable; high-water memory is cumulative, no speed gate.",geometries=rows)
+
 if __name__=="__main__":
-    report=((lambda path:summarize_lot64(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot64-raw","--lot64-lm","--lot64-stages","--lot64-tuner","--lot64-norm-bench","--lot64-lm-bench") else
+    report=((lambda path:summarize_lot65(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot65-small","--lot65-decode") else
+            (lambda path:summarize_lot64(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot64-raw","--lot64-lm","--lot64-stages","--lot64-tuner","--lot64-norm-bench","--lot64-lm-bench") else
             (lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"),lot63=True)) if len(sys.argv)==4 and sys.argv[3] in ("--lot63-f32","--lot63-f64","--lot63-f32-quick","--lot63-f64-quick") else
             (lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"))) if len(sys.argv)==4 and sys.argv[3] in ("--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick") else
             summarize_lot61 if sys.argv[3:]==["--lot61"] else

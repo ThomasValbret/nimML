@@ -239,22 +239,78 @@ proc finishOrderedTune*(t:var OrderedTuneTicket;successful=true):OrderedTuneStat
 ## Runtime-dispatched row-local precise LayerNorm (no activation scratch).
 type AccurateNormKernel* = proc(x,g,b,y,hat,inv:pointer;
     n,xs,gs,bs:int64;eps:float64):cint {.cdecl,gcsafe,raises:[].}
+type NormWeightKernel* = proc(g,b:pointer;n:int64):cint {.cdecl,gcsafe,raises:[].}
 
 when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
   template declare(name:untyped) =
     proc name(x,g,b,y,hat,inv:pointer;n,xs,gs,bs:int64;eps:float64):cint {.importc,cdecl,gcsafe,raises:[].}
+  template declareCheck(name:untyped) =
+    proc name(g,b:pointer;n:int64):cint {.importc,cdecl,gcsafe,raises:[].}
   declare(nml_norm_precise_f32)
   declare(nml_norm_precise_f64)
   when defined(amd64):
     declare(nml_norm_fma_f32)
     declare(nml_norm_fma_f64)
+    declare(nml_ns2_f32)
+    declare(nml_ns2_f64)
+    declare(nml_ns5_f32)
+    declare(nml_ns5_f64)
+    declareCheck(nml_ns2_check_f32)
+    declareCheck(nml_ns2_check_f64)
+    declareCheck(nml_ns5_check_f32)
+    declareCheck(nml_ns5_check_f64)
+  else:
+    declare(nml_nsn_f32)
+    declare(nml_nsn_f64)
+    declareCheck(nml_nsn_check_f32)
+    declareCheck(nml_nsn_check_f64)
 
-proc accurateNormKernel*(wide:bool):AccurateNormKernel =
+# CPUID/XGETBV cost several microseconds in virtualized environments. For
+# tiny normalization calls it can exceed all arithmetic. Cache only the
+# verified requested ISA on the calling thread, invalidating on override
+# changes. As for process dispatch, hardware capabilities are assumed
+# stable across cores on the OS execution domain. Never trust raw TLS values.
+var normIsaReady {.threadvar.}:bool
+var normIsaRequested,normIsaVerified {.threadvar.}:CpuIsa
+
+proc normIsa(cache:bool):CpuIsa =
+  let requested=activeIsa()
+  if cache and normIsaReady and normIsaRequested==requested:return normIsaVerified
+  result=resolveForcedIsa(requested)
+  if cache:
+    normIsaRequested=requested
+    normIsaVerified=result
+    normIsaReady=true
+
+proc accurateNormKernel*(wide:bool; smallWidth=0; cachedSmall=false):AccurateNormKernel =
   when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
     when defined(amd64) and not defined(nimmlForceScalar):
-      if resolveForcedIsa(activeIsa()) in {isaAvx2Fma,isaAvx512Fma}:
+      let isa=normIsa(cachedSmall or smallWidth>0)
+      if isa==isaAvx512Fma and smallWidth>=16:
+        return (if wide:nml_ns5_f64 else:nml_ns5_f32)
+      if isa in {isaAvx2Fma,isaAvx512Fma}:
+        if smallWidth>=4:
+          return (if wide:nml_ns2_f64 else:nml_ns2_f32)
         return (if wide:nml_norm_fma_f64 else:nml_norm_fma_f32)
+    when (defined(arm64) or defined(aarch64)) and not defined(nimmlForceScalar):
+      if smallWidth>=2 and normIsa(cachedSmall or smallWidth>0)==isaNeon:
+        return (if wide:nml_nsn_f64 else:nml_nsn_f32)
     return (if wide:nml_norm_precise_f64 else:nml_norm_precise_f32)
   else:
     # Unsupported C backend: caller replays the established implementation.
     return nil
+
+
+proc accurateNormWeightKernel*(kernel:AccurateNormKernel):NormWeightKernel =
+  ## The row selector has already verified the hardware. Do not query
+  ## CPUID again or choose an unrelated ISA for the validation pass.
+  when (defined(gcc) or defined(clang)) and not defined(nimmlForceScalar):
+    when defined(amd64):
+      if kernel==nml_ns2_f32:return nml_ns2_check_f32
+      if kernel==nml_ns2_f64:return nml_ns2_check_f64
+      if kernel==nml_ns5_f32:return nml_ns5_check_f32
+      if kernel==nml_ns5_f64:return nml_ns5_check_f64
+    elif defined(arm64) or defined(aarch64):
+      if kernel==nml_nsn_f32:return nml_nsn_check_f32
+      if kernel==nml_nsn_f64:return nml_nsn_check_f64
+  nil

@@ -62,7 +62,7 @@ proc strided[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
       for z in 0..<d:backing.basePtr[(i*d+z)*(t+1)+j+1]=x.basePtr[(i*t+j)*d+z]
   unsafeTensorOf(backing.unsafeStorage,x.shape,[d*(t+1),1,t+1],1)
 
-proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded;forwardAccurate=false;normAccurate=false;normSite=0;tuning=tbtAdaptive):
+proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded;forwardAccurate=false;normAccurate=false;normSite=0;tuning=tbtAdaptive;legacyNorm=false):
     tuple[model:TypedLanguageModel[F],stack:TypedTransformer[F]] =
   var owners=initTable[string,TypedParameter]()
   let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
@@ -81,7 +81,7 @@ proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;pr
   let cfg=typedTransformerConfig(p["d"].getInt(),p["heads"].getInt(),p["hidden"].getInt(),
     kvHeads=p["kvHeads"].getInt(),causal=p["causal"].getBool(),window=p["window"].getInt(),
     epsilon=p["epsilon"].getFloat(),ropeBase=p["ropeBase"].getFloat(),
-    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products,accurateForwardAffine=forwardAccurate,accurateForwardNorm=normAccurate,accurateForwardNormSite=normSite,attentionBackwardTuning=tuning)
+    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products,accurateForwardAffine=forwardAccurate,accurateForwardNorm=normAccurate,accurateForwardNormSite=normSite,attentionBackwardTuning=tuning,legacyPreciseNormKernel=legacyNorm)
   result.model=newTypedLanguageModel(cfg,16,owner(c["embedding"]),blocks,nor(c["finalNorm"]),
     aff(c["head"]),F,tieEmbeddings=c["tied"].getBool())
   if normSite<=2*blocks.len:result.stack=newTypedTransformer(cfg,blocks,F)
@@ -261,6 +261,29 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
       when defined(nimmlOperatorTrace63):
         norm64Obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
           "affine":affinePrecise,"logits":asJson(nr.logits),"loss":float64(nr.sumLoss),"grads":ng})
+    # Lot65: identical full model, gradient and KV decoder results with the
+    # historical precise kernel and the new specialized execution path.
+    block:
+      let normal=build(c,F,products=tgpAccurateResidual,normAccurate=true).model
+      let legacy=build(c,F,products=tgpAccurateResidual,normAccurate=true,legacyNorm=true).model
+      let a=normal.accumulateLanguageLoss(ids,labels);let z=legacy.accumulateLanguageLoss(ids,labels)
+      doAssert a.accepted and z.accepted and asJson(a.logits)==asJson(z.logits) and a.sumLoss==z.sumLoss
+      let p=normal.parameters;let q=legacy.parameters
+      doAssert p.len==q.len
+      for i in 0..<p.len:
+        doAssert p[i].stableKey==q[i].stableKey
+        if p[i].isTrainable:doAssert asJson(p[i].gradientAs(F))==asJson(q[i].gradientAs(F))
+      let sa=newTypedGenerationSession(normal,t,pageSize=2)
+      let sz=newTypedGenerationSession(legacy,t,pageSize=2)
+      for tok in raw[0..<t]:
+        doAssert asJson(sa.appendTypedTokens([tok]))==asJson(sz.appendTypedTokens([tok]))
+      let opt=newTypedOptimizer(typedAdamWConfig(),legacy.parameters)
+      var ck=legacy.typedLanguageCheckpoint(opt)
+      doAssert restoreTypedLanguageCheckpoint(ck,F).model.config.legacyPreciseNormKernel
+      ck["config"].delete("legacyPreciseNormKernel")
+      doAssert not restoreTypedLanguageCheckpoint(ck,F).model.config.legacyPreciseNormKernel
+      ck["config"]["legacyPreciseNormKernel"] = %1
+      reject:discard restoreTypedLanguageCheckpoint(ck,F)
     # Exercise selector + tuner checkpoint even in the ordinary CI build.
     let selected=build(c,F,products=tgpAccurateResidual,normAccurate=true,normSite=1,tuning=tbtAnchored).model
     let selectedOut=selected.accumulateLanguageLoss(ids,labels)
