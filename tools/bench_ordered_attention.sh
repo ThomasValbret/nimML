@@ -20,6 +20,40 @@ if [[ "${1:-}" == lot60-trace ]]; then
   nimml_proof_copy 3 "$out/lot60-bias-trace.json" lot60-bias-trace.json
   exit 0
 fi
+if [[ "${1:-}" == lot62-trace ]]; then
+  # The diagnostic build qualifies the same Transformer suite and produces
+  # the historical stage/bias reports plus local operator evidence.
+  publish_trace_proof() {
+    local status=$?
+    trap - EXIT
+    if [[ "$NIMML_PROOF_LEVEL" -ge 2 ]]; then
+      nimml_proof_status typed_transformer "$status" || echo "proof status failed" >&2
+      nimml_proof_provenance || echo "proof provenance failed" >&2
+      sha256sum tests/fixtures/typed_transformer.json > "$OMNITEST_PROOF_DIR/2/typed-transformer-fixture.sha256"
+    fi
+    exit "$status"
+  }
+  trap publish_trace_proof EXIT
+  trace=build/typed-transformer/operator-trace
+  mkdir -p "$trace"
+  python3 tools/typed_transformer_oracle.py
+  "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release -d:nimmlOperatorTrace \
+    --passC:-O3 --passL:-lm "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" \
+    "--nimcache:$trace/cache" "-o:$trace/test" tests/test_typed_transformer.nim
+  obs="$trace/observations.json"
+  "$trace/test" "$obs" | tee "$trace/test.txt"
+  test -s "$obs" && test -s "$obs.operators.json"
+  python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot62-stage-trace.json" --stage-trace
+  python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot62-bias-trace.json" --bias-trace
+  python3 tools/ordered_attention_bench_report.py "$obs.operators.json" "$out/lot62-operator-trace.json" --operator-trace
+  nimml_proof_copy 3 "$trace/test.txt" typed-transformer-test.txt
+  nimml_proof_copy 3 "$obs" typed-transformer-observations.json
+  nimml_proof_copy 3 "$obs.operators.json" lot62-operator-observations.json
+  for kind in stage bias operator; do
+    nimml_proof_copy 3 "$out/lot62-$kind-trace.json" "lot62-$kind-trace.json"
+  done
+  exit 0
+fi
 "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm \
   "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" "--nimcache:$out/cache" "-o:$out/bench" tools/bench_ordered_attention.nim
 case "${1:-forward}" in
@@ -57,6 +91,12 @@ case "${1:-forward}" in
     python3 tools/ordered_attention_bench_report.py "$out/lot59.csv" "$out/lot59-summary.json" --lot59
     nimml_proof_copy 3 "$out/lot59.csv" lot59-cpu.csv
     nimml_proof_copy 3 "$out/lot59-summary.json" lot59-cpu-summary.json ;;
+  lot62-f32|lot62-f64)
+    mode="$1"
+    "$out/bench" "--$mode" | tee "$out/$mode.csv"
+    nimml_proof_copy 3 "$out/$mode.csv" "$mode-cpu.csv"
+    python3 tools/ordered_attention_bench_report.py "$out/$mode.csv" "$out/$mode-summary.json" "--$mode"
+    nimml_proof_copy 3 "$out/$mode-summary.json" "$mode-cpu-summary.json" ;;
   lot61)
     "$out/bench" --lot61 | tee "$out/lot61.csv"
     nimml_proof_copy 3 "$out/lot61.csv" lot61-cpu.csv

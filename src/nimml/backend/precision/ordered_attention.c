@@ -206,6 +206,18 @@ A void NAME(T*dk,T*dv,const T*q,const T*gy,const T*prob,const T*ds, \
     else{ KV_REDUCE(T,V,U,L,0,dk,q,kw,ds,(queries*kw),kw); KV_REDUCE(T,V,U,L,0,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
 }
 
+/* Compact panels contain only the visible query interval of each head.
+ * The source head stride is still that of the original tensor; using the
+ * compact query length as the physical stride would be incorrect for GQA. */
+#define KV_COMPACT_GRAD(A,NAME,T,V,U,L) \
+A void NAME(T*dk,T*dv,const T*q,const T*gy,const T*prob,const T*ds, \
+            int64_t nrows,int64_t kw,int64_t vw,int64_t step,int64_t queries, \
+            int64_t qHeadStep,int64_t gyHeadStep,int64_t gyRowStep,int comp){ \
+    const int64_t first=0,last=queries; \
+    if(comp){ KV_REDUCE(T,V,U,L,1,dk,q,kw,ds,qHeadStep,kw); KV_REDUCE(T,V,U,L,1,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
+    else{ KV_REDUCE(T,V,U,L,0,dk,q,kw,ds,qHeadStep,kw); KV_REDUCE(T,V,U,L,0,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
+}
+
 /* Pair-owned keys: the probabilities are adjacent, and the same Q/gy
  * load serves both independent ordered accumulators. The union of the
  * two mask intervals is safe because each lane independently skips p=0,
@@ -247,6 +259,15 @@ A void NAME(T*dk,T*dv,const T*q,const T*gy,const T*prob,const T*ds, \
     (void)step; /* complete packed pair: fixed stride of two weights */ \
     if(comp){ KV_PAIR_REDUCE(T,V,U,L,1,dk,q,kw,ds,(queries*kw),kw); KV_PAIR_REDUCE(T,V,U,L,1,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
     else{ KV_PAIR_REDUCE(T,V,U,L,0,dk,q,kw,ds,(queries*kw),kw); KV_PAIR_REDUCE(T,V,U,L,0,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
+}
+
+#define KV_COMPACT_PAIR_GRAD(A,NAME,T,V,U,L) \
+A void NAME(T*dk,T*dv,const T*q,const T*gy,const T*prob,const T*ds, \
+            int64_t nrows,int64_t kw,int64_t vw,int64_t step,int64_t queries, \
+            int64_t qHeadStep,int64_t gyHeadStep,int64_t gyRowStep,int comp){ \
+    (void)step; const int64_t first=0,last=queries; \
+    if(comp){ KV_PAIR_REDUCE(T,V,U,L,1,dk,q,kw,ds,qHeadStep,kw); KV_PAIR_REDUCE(T,V,U,L,1,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
+    else{ KV_PAIR_REDUCE(T,V,U,L,0,dk,q,kw,ds,qHeadStep,kw); KV_PAIR_REDUCE(T,V,U,L,0,dv,gy,vw,prob,gyHeadStep,gyRowStep); } \
 }
 
 /* Ordered row reductions for projection bias and grouped embedding
@@ -344,25 +365,33 @@ VALUE(A2,nml_attn_values_avx2_f32,float,f8,8)
 GRAD(A2,nml_attn_grad_avx2_f32,float,f8,u8,8)
 QUERY_GRAD(A2,nml_attn_query_grad_avx2_f32,float,f8,u8,8)
 KV_GRAD(A2,nml_attn_kv_grad_avx2_f32,float,f8,u8,8)
+KV_COMPACT_GRAD(A2,nml_attn_kv_compact_grad_avx2_f32,float,f8,u8,8)
 KV_PAIR_GRAD(A2,nml_attn_kv_pair_grad_avx2_f32,float,f8,u8,8)
+KV_COMPACT_PAIR_GRAD(A2,nml_attn_kv_compact_pair_grad_avx2_f32,float,f8,u8,8)
 ROWS(A2,nml_grad_rows_avx2_f32,float,f8,u8,8)
 VALUE(A2,nml_attn_values_avx2_f64,double,d4,4)
 GRAD(A2,nml_attn_grad_avx2_f64,double,d4,u4,4)
 QUERY_GRAD(A2,nml_attn_query_grad_avx2_f64,double,d4,u4,4)
 KV_GRAD(A2,nml_attn_kv_grad_avx2_f64,double,d4,u4,4)
+KV_COMPACT_GRAD(A2,nml_attn_kv_compact_grad_avx2_f64,double,d4,u4,4)
 KV_PAIR_GRAD(A2,nml_attn_kv_pair_grad_avx2_f64,double,d4,u4,4)
+KV_COMPACT_PAIR_GRAD(A2,nml_attn_kv_compact_pair_grad_avx2_f64,double,d4,u4,4)
 ROWS(A2,nml_grad_rows_avx2_f64,double,d4,u4,4)
 VALUE(A5,nml_attn_values_avx512_f32,float,f16,16)
 GRAD(A5,nml_attn_grad_avx512_f32,float,f16,u16,16)
 QUERY_GRAD(A5,nml_attn_query_grad_avx512_f32,float,f16,u16,16)
 KV_GRAD(A5,nml_attn_kv_grad_avx512_f32,float,f16,u16,16)
+KV_COMPACT_GRAD(A5,nml_attn_kv_compact_grad_avx512_f32,float,f16,u16,16)
 KV_PAIR_GRAD(A5,nml_attn_kv_pair_grad_avx512_f32,float,f16,u16,16)
+KV_COMPACT_PAIR_GRAD(A5,nml_attn_kv_compact_pair_grad_avx512_f32,float,f16,u16,16)
 ROWS(A5,nml_grad_rows_avx512_f32,float,f16,u16,16)
 VALUE(A5,nml_attn_values_avx512_f64,double,d8,8)
 GRAD(A5,nml_attn_grad_avx512_f64,double,d8,ud8,8)
 QUERY_GRAD(A5,nml_attn_query_grad_avx512_f64,double,d8,ud8,8)
 KV_GRAD(A5,nml_attn_kv_grad_avx512_f64,double,d8,ud8,8)
+KV_COMPACT_GRAD(A5,nml_attn_kv_compact_grad_avx512_f64,double,d8,ud8,8)
 KV_PAIR_GRAD(A5,nml_attn_kv_pair_grad_avx512_f64,double,d8,ud8,8)
+KV_COMPACT_PAIR_GRAD(A5,nml_attn_kv_compact_pair_grad_avx512_f64,double,d8,ud8,8)
 ROWS(A5,nml_grad_rows_avx512_f64,double,d8,ud8,8)
 #elif defined(__aarch64__)
 typedef float f4 __attribute__((vector_size(16)));
@@ -378,13 +407,17 @@ VALUE(,nml_attn_values_neon_f32,float,f4,4)
 GRAD(,nml_attn_grad_neon_f32,float,f4,u4,4)
 QUERY_GRAD(,nml_attn_query_grad_neon_f32,float,f4,u4,4)
 KV_GRAD(,nml_attn_kv_grad_neon_f32,float,f4,u4,4)
+KV_COMPACT_GRAD(,nml_attn_kv_compact_grad_neon_f32,float,f4,u4,4)
 KV_PAIR_GRAD(,nml_attn_kv_pair_grad_neon_f32,float,f4,u4,4)
+KV_COMPACT_PAIR_GRAD(,nml_attn_kv_compact_pair_grad_neon_f32,float,f4,u4,4)
 ROWS(,nml_grad_rows_neon_f32,float,f4,u4,4)
 VALUE(,nml_attn_values_neon_f64,double,d2,2)
 GRAD(,nml_attn_grad_neon_f64,double,d2,u2,2)
 QUERY_GRAD(,nml_attn_query_grad_neon_f64,double,d2,u2,2)
 KV_GRAD(,nml_attn_kv_grad_neon_f64,double,d2,u2,2)
+KV_COMPACT_GRAD(,nml_attn_kv_compact_grad_neon_f64,double,d2,u2,2)
 KV_PAIR_GRAD(,nml_attn_kv_pair_grad_neon_f64,double,d2,u2,2)
+KV_COMPACT_PAIR_GRAD(,nml_attn_kv_compact_pair_grad_neon_f64,double,d2,u2,2)
 ROWS(,nml_grad_rows_neon_f64,double,d2,u2,2)
 #endif
 

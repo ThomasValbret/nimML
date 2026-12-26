@@ -14,6 +14,9 @@ type
   AttentionKvGradKernel* = proc(dk,dv,q,gy,prob,ds:pointer;
     rows,keyWidth,valueWidth,step,queries,first,last,gyHeadStep,gyRowStep:int64;comp:cint)
     {.cdecl,gcsafe,raises:[].}
+  AttentionKvCompactKernel* = proc(dk,dv,q,gy,prob,ds:pointer;
+    rows,keyWidth,valueWidth,step,queries,qHeadStep,gyHeadStep,gyRowStep:int64;comp:cint)
+    {.cdecl,gcsafe,raises:[].}
   GradientRowsKernel* = proc(outp,src,indices:pointer;count,width,step:int64;
     add:cint) {.cdecl,gcsafe,raises:[].}
   OrderedAttentionDispatch* = object
@@ -24,6 +27,7 @@ type
     gradients*:AttentionGradKernel
     queryGrad*:AttentionQueryGradKernel
     kvGrad*,kvPairGrad*:AttentionKvGradKernel
+    kvCompact*,kvCompactPair*:AttentionKvCompactKernel
     rows*:GradientRowsKernel
 
 when (defined(amd64) or defined(arm64) or defined(aarch64)) and
@@ -48,6 +52,9 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
   template kvGradDecl(name:untyped) =
     proc name(dk,dv,q,gy,prob,ds:pointer;rows,keyWidth,valueWidth,step,queries,first,last,gyHeadStep,gyRowStep:int64;comp:cint)
       {.importc,cdecl,gcsafe,raises:[].}
+  template kvCompactDecl(name:untyped) =
+    proc name(dk,dv,q,gy,prob,ds:pointer;rows,keyWidth,valueWidth,step,queries,qHeadStep,gyHeadStep,gyRowStep:int64;comp:cint)
+      {.importc,cdecl,gcsafe,raises:[].}
   template rowsDecl(name:untyped) =
     proc name(outp,src,indices:pointer;count,width,step:int64;add:cint)
       {.importc,cdecl,gcsafe,raises:[].}
@@ -62,25 +69,33 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     gradDecl(nml_attn_grad_avx2_f32)
     queryGradDecl(nml_attn_query_grad_avx2_f32)
     kvGradDecl(nml_attn_kv_grad_avx2_f32)
+    kvCompactDecl(nml_attn_kv_compact_grad_avx2_f32)
     kvGradDecl(nml_attn_kv_pair_grad_avx2_f32)
+    kvCompactDecl(nml_attn_kv_compact_pair_grad_avx2_f32)
     rowsDecl(nml_grad_rows_avx2_f32)
     valueDecl(nml_attn_values_avx2_f64)
     gradDecl(nml_attn_grad_avx2_f64)
     queryGradDecl(nml_attn_query_grad_avx2_f64)
     kvGradDecl(nml_attn_kv_grad_avx2_f64)
+    kvCompactDecl(nml_attn_kv_compact_grad_avx2_f64)
     kvGradDecl(nml_attn_kv_pair_grad_avx2_f64)
+    kvCompactDecl(nml_attn_kv_compact_pair_grad_avx2_f64)
     rowsDecl(nml_grad_rows_avx2_f64)
     valueDecl(nml_attn_values_avx512_f32)
     gradDecl(nml_attn_grad_avx512_f32)
     queryGradDecl(nml_attn_query_grad_avx512_f32)
     kvGradDecl(nml_attn_kv_grad_avx512_f32)
+    kvCompactDecl(nml_attn_kv_compact_grad_avx512_f32)
     kvGradDecl(nml_attn_kv_pair_grad_avx512_f32)
+    kvCompactDecl(nml_attn_kv_compact_pair_grad_avx512_f32)
     rowsDecl(nml_grad_rows_avx512_f32)
     valueDecl(nml_attn_values_avx512_f64)
     gradDecl(nml_attn_grad_avx512_f64)
     queryGradDecl(nml_attn_query_grad_avx512_f64)
     kvGradDecl(nml_attn_kv_grad_avx512_f64)
+    kvCompactDecl(nml_attn_kv_compact_grad_avx512_f64)
     kvGradDecl(nml_attn_kv_pair_grad_avx512_f64)
+    kvCompactDecl(nml_attn_kv_compact_pair_grad_avx512_f64)
     rowsDecl(nml_grad_rows_avx512_f64)
   else:
     scoreDecl(nml_attn_scores_neon_f32)
@@ -89,13 +104,17 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     gradDecl(nml_attn_grad_neon_f32)
     queryGradDecl(nml_attn_query_grad_neon_f32)
     kvGradDecl(nml_attn_kv_grad_neon_f32)
+    kvCompactDecl(nml_attn_kv_compact_grad_neon_f32)
     kvGradDecl(nml_attn_kv_pair_grad_neon_f32)
+    kvCompactDecl(nml_attn_kv_compact_pair_grad_neon_f32)
     rowsDecl(nml_grad_rows_neon_f32)
     valueDecl(nml_attn_values_neon_f64)
     gradDecl(nml_attn_grad_neon_f64)
     queryGradDecl(nml_attn_query_grad_neon_f64)
     kvGradDecl(nml_attn_kv_grad_neon_f64)
+    kvCompactDecl(nml_attn_kv_compact_grad_neon_f64)
     kvGradDecl(nml_attn_kv_pair_grad_neon_f64)
+    kvCompactDecl(nml_attn_kv_compact_pair_grad_neon_f64)
     rowsDecl(nml_grad_rows_neon_f64)
 
 proc orderedAttentionDispatch*(wide:bool; requested=activeIsa()):OrderedAttentionDispatch =
@@ -111,6 +130,8 @@ proc orderedAttentionDispatch*(wide:bool; requested=activeIsa()):OrderedAttentio
           queryGrad:(if wide:nml_attn_query_grad_avx512_f64 else:nml_attn_query_grad_avx512_f32),
           kvGrad:(if wide:nml_attn_kv_grad_avx512_f64 else:nml_attn_kv_grad_avx512_f32),
           kvPairGrad:(if wide:nml_attn_kv_pair_grad_avx512_f64 else:nml_attn_kv_pair_grad_avx512_f32),
+          kvCompact:(if wide:nml_attn_kv_compact_grad_avx512_f64 else:nml_attn_kv_compact_grad_avx512_f32),
+          kvCompactPair:(if wide:nml_attn_kv_compact_pair_grad_avx512_f64 else:nml_attn_kv_compact_pair_grad_avx512_f32),
           rows:(if wide:nml_grad_rows_avx512_f64 else:nml_grad_rows_avx512_f32))
       if isa==isaAvx2Fma:
         return OrderedAttentionDispatch(isa:isa,lanes:(if wide:4 else:8),
@@ -121,6 +142,8 @@ proc orderedAttentionDispatch*(wide:bool; requested=activeIsa()):OrderedAttentio
           queryGrad:(if wide:nml_attn_query_grad_avx2_f64 else:nml_attn_query_grad_avx2_f32),
           kvGrad:(if wide:nml_attn_kv_grad_avx2_f64 else:nml_attn_kv_grad_avx2_f32),
           kvPairGrad:(if wide:nml_attn_kv_pair_grad_avx2_f64 else:nml_attn_kv_pair_grad_avx2_f32),
+          kvCompact:(if wide:nml_attn_kv_compact_grad_avx2_f64 else:nml_attn_kv_compact_grad_avx2_f32),
+          kvCompactPair:(if wide:nml_attn_kv_compact_pair_grad_avx2_f64 else:nml_attn_kv_compact_pair_grad_avx2_f32),
           rows:(if wide:nml_grad_rows_avx2_f64 else:nml_grad_rows_avx2_f32))
     when (defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
       if isa==isaNeon:
@@ -132,6 +155,8 @@ proc orderedAttentionDispatch*(wide:bool; requested=activeIsa()):OrderedAttentio
           queryGrad:(if wide:nml_attn_query_grad_neon_f64 else:nml_attn_query_grad_neon_f32),
           kvGrad:(if wide:nml_attn_kv_grad_neon_f64 else:nml_attn_kv_grad_neon_f32),
           kvPairGrad:(if wide:nml_attn_kv_pair_grad_neon_f64 else:nml_attn_kv_pair_grad_neon_f32),
+          kvCompact:(if wide:nml_attn_kv_compact_grad_neon_f64 else:nml_attn_kv_compact_grad_neon_f32),
+          kvCompactPair:(if wide:nml_attn_kv_compact_pair_grad_neon_f64 else:nml_attn_kv_compact_pair_grad_neon_f32),
           rows:(if wide:nml_grad_rows_neon_f64 else:nml_grad_rows_neon_f32))
   OrderedAttentionDispatch(isa:isaScalar)
 

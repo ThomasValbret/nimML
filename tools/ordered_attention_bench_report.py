@@ -131,7 +131,7 @@ def optional_torch_backward(rows):
         torch.set_num_threads(threads)
         def pattern(shape,seed):
             return (((torch.arange(math.prod(shape),dtype=torch.int64)*17+seed*13)%97)-48).to(dt).reshape(shape)/512
-        q,k,v=[x.requires_grad_() for x in (pattern((1,h,n,d),3),pattern((1,g,n,d),1),pattern((1,g,n,d),2))]
+        q,k,v=[x.requires_grad_() for x in (pattern((1,h,n,d),3),pattern((1,g,m,d),1),pattern((1,g,m,d),2))]
         dy=pattern((1,h,n,d),4)
         geom=dict(dtype=dtype,threads=threads,context=n,head_width=d,kv_heads=g)
         # Native SDPA math/GQA retains its own saved intermediates. No
@@ -139,7 +139,7 @@ def optional_torch_backward(rows):
         try:
             with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
                 kwargs={"enable_gqa":True} if g!=h else {}
-                y=F.scaled_dot_product_attention(q,k,v,is_causal=True,dropout_p=0.0,**kwargs)
+                y=F.scaled_dot_product_attention(q,k,v,attn_mask=mask,is_causal=fast_causal,dropout_p=0.0,**kwargs)
                 def run():
                     return torch.autograd.grad(y,(q,k,v),dy,retain_graph=True)
                 out=run()
@@ -312,14 +312,21 @@ def optional_torch58(groups, repetitions=5, max_context=512):
     for r in groups:
         if r["backend"]!="backendAuto" or r["requested"]!="tbsAuto":continue
         n,d,g,t=map(int,(r["context"],r["head_width"],r["kv_heads"],r["threads"]))
-        if n>max_context or t not in (1,4,8):continue
+        m=int(r.get("keys",n)); win=int(r.get("window",0)); causal=bool(int(r.get("causal",1)))
+        if max(n,m)>max_context or t not in (1,4,8):continue
         dt=torch.float64 if r["dtype"]=="f64" else torch.float32
         torch.set_num_threads(t)
         def pattern(shape,seed):
             return (((torch.arange(math.prod(shape),dtype=torch.int64)*17+seed*13)%97)-48).to(dt).reshape(shape)/512
-        q,k,v=[x.requires_grad_() for x in (pattern((1,4,n,d),3),pattern((1,g,n,d),1),pattern((1,g,n,d),2))]
+        q,k,v=[x.requires_grad_() for x in (pattern((1,4,n,d),3),pattern((1,g,m,d),1),pattern((1,g,m,d),2))]
         gy=pattern((1,4,n,d),4)
         geom={k:r[k] for k in ("dtype","threads","context","head_width","kv_heads")}
+        if "keys" in r:geom.update(keys=m,window=win,causal=int(causal))
+        mask=None; fast_causal=causal and m==n and win==0
+        if causal and not fast_causal:
+            qi=torch.arange(n)[:,None]+m-n; ki=torch.arange(m)[None,:]
+            mask=ki<=qi
+            if win:mask=mask & (ki>qi-win)
         # Create each saved forward separately; alternate warmed backward
         # calls. Default means framework policy, not a claimed flash kernel.
         runs={}
@@ -329,7 +336,7 @@ def optional_torch58(groups, repetitions=5, max_context=512):
         for mode in ("default","math"):
             try:
                 with scope(mode):
-                    y=F.scaled_dot_product_attention(q,k,v,is_causal=True,dropout_p=0.0,**({"enable_gqa":True} if g!=4 else {}))
+                    y=F.scaled_dot_product_attention(q,k,v,attn_mask=mask,is_causal=fast_causal,dropout_p=0.0,**({"enable_gqa":True} if g!=4 else {}))
                     for _ in range(2):
                         out=torch.autograd.grad(y,(q,k,v),gy,retain_graph=True)
                     assert all(torch.isfinite(x).all() for x in out)
@@ -719,6 +726,119 @@ def summarize_lot61(path, quick=False):
     return {"schema":1,"scope":"Same host paired fixed ISA and layout: scalar/native delta, dense/sparse staging. Probability writes are logical element stores including dense row initialization, not hardware traffic. Producer/consumer timings include barriers. Auto cyclic/ranked share new kernels; diagnostic recheck period 9 (production 64), two rechecks minimum. Torch compares separately timed settled square causal auto subset. No speed gate.",
             "geometries":result,"torch":torch}
 
+def summarize_lot62(path, dtype, quick=False):
+    keys=("dtype","threads","context","keys","head_width","kv_heads","window","causal")
+    grid=[(31,31,64,4,1,0,1),(65,65,128,1,4,0,1),(128,128,64,1,4,0,1),
+          (128,128,64,4,8,0,1),(257,257,128,1,4,0,1),(512,512,64,1,8,0,1),
+          (1024,1024,64,1,4,0,1),(129,513,64,1,4,17,1),(65,513,64,2,8,1,1),
+          (513,2049,64,1,8,17,1),(257,1025,128,2,4,65,1),
+          (65,129,64,2,4,0,0),(257,513,64,2,8,0,0),(17,19,64,2,4,1,1)]
+    if quick:grid=[v for v in grid if v[0] in (31,129,17) or (v[0]==65 and v[1] in (129,513))]
+    data=defaultdict(lambda:defaultdict(dict))
+    for r in csv.DictReader(Path(path).open(newline="")):
+        geom=tuple(r[k] for k in keys);arm=(r["backend"],r["arm"],r["phase"]);rep=int(r["rep"])
+        assert rep not in data[geom][arm] and math.isfinite(float(r["ms"])) and float(r["ms"])>0
+        data[geom][arm][rep]=r
+    assert set(data)=={(dtype,str(t),str(n),str(m),str(w),str(g),str(win),str(c)) for n,m,w,g,t,win,c in grid}
+    size=8 if dtype=="f64" else 4
+    def med(rows,key="ms"):return statistics.median(float(r[key]) for r in rows)
+    def ratio(a,b,key="ms"):
+        assert len(a)==len(b) and all(float(r[key])>0 for r in b)
+        return statistics.median(float(x[key])/float(y[key]) for x,y in zip(a,b))
+    def stats(rows):
+        return dict(samples=len(rows),median_ms=med(rows),min_ms=min(float(r["ms"]) for r in rows),
+                    max_ms=max(float(r["ms"]) for r in rows),staging_bytes=sorted({int(r["staging_bytes"]) for r in rows}),
+                    waves=sorted({int(r["waves"]) for r in rows}),skipped_keys=sorted({int(r["skipped_keys"]) for r in rows}),
+                    median_query_ns=med(rows,"query_ns"),median_kv_ns=med(rows,"kv_ns"),
+                    schedules=sorted({r["schedule"]+"/"+r["layout"]+"/"+r["isa"] for r in rows}))
+    result=[]; torch_groups=[]; native_set=None
+    for geom,arms in sorted(data.items()):
+        g=dict(zip(keys,geom))
+        n,m,w,h,t,win,c=map(int,(g["context"],g["keys"],g["head_width"],g["kv_heads"],g["threads"],g["window"],g["causal"]))
+        work=4*n*(win or m)*2*w
+        narrow=win>0 and min(n,win+1)<=n//2
+        long=t>1 and 4*n>=t*4 and h<=t//2 and (work>=1000000 or narrow and work>=262144)
+        spans=[(max(0,m-n+i+1-win) if c and win else 0,m-n+i+1 if c else m) for i in range(n)]
+        visible=4*sum(hi-lo for lo,hi in spans)
+        packed=4*sum(min(m,((hi+1)//2)*2)-(lo//2)*2 for lo,hi in spans)
+        live=4*sum((hi-1)//64-lo//64+1 for lo,hi in spans)
+        backends={b for b,a,p in arms if p=="fixed"}
+        assert backends and backends<={"backendAvx2","backendAvx512","backendNeon"}
+        if native_set is None:native_set=backends
+        assert backends==native_set
+        names=["groups"]
+        if t>1:
+            names+=["rows-rect","pairs-rect"]
+            if win or not c:names+=["rows-new","pairs-new"]
+            if not c:names+=["rows-dense","pairs-dense"]
+        expected={(b,a,p) for b in backends for a in names for p in ("warm","fixed")}
+        expected|={("backendAuto",a,p) for a in ("old","auto") for p in ("cold","stream")}
+        assert set(arms)==expected
+        for (b,a,p),reps in arms.items():
+            assert set(reps)==set(range({"warm":2,"fixed":9,"cold":36 if long else 12,"stream":34 if long else 9}[p]))
+            for r in reps.values():
+                stage,waves,pwrites,tiles,empty,dn,compact,full,pairs,singles,skip,fail=map(int,
+                    (r[k] for k in ("staging_bytes","waves","pwrites","tiles","empty_tiles","delta_native","compact","full_span","kv_pairs","kv_singles","skipped_keys","failures")))
+                assert fail==0 and dn==4*n and 0<=stage<=4*1024*1024
+                split=r["schedule"]=="tbsSplit"; pair=r["layout"]=="tblPairs"; dense=a.endswith("-dense")
+                if b!="backendAuto":
+                    assert split==(a!="groups") and pair==a.startswith("pairs-")
+                if not split:
+                    assert stage==waves==pwrites==tiles==empty==compact==full==pairs==singles==skip==0
+                    continue
+                want_compact=bool(win and (a.endswith("-new") or a=="auto" and narrow))
+                assert compact==want_compact and full==int(not c and (a.endswith("-new") or a=="auto"))
+                assert pwrites==(4*n*m+(0 if pair else visible) if dense else packed if pair else visible)
+                assert tiles==(4*n*((m+63)//64) if dense else live) and empty==tiles-live
+                tile=min(64,m); lo=max(0,m-n+1-win) if compact else 0
+                extent=m-(lo//tile)*tile
+                panel=4*min(n,win+1) if compact else 4*n
+                slots=min((extent+tile-1)//tile,(4*1024*1024//(2*size)//panel)//tile)*tile
+                assert slots>0
+                assert stage==2*size*panel*(min(slots,extent) if compact else slots)
+                assert waves==(extent+slots-1)//slots
+                covered=h*(m-((lo//2)*2 if pair else lo))
+                assert 2*pairs+singles==covered and skip==h*m-covered
+                assert int(r["query_ns"])>0 and int(r["kv_ns"])>0
+        fixed={}; comparisons=[]
+        for b in sorted(backends):
+            rows={a:[arms[b,a,"fixed"][i] for i in range(9)] for a in names}
+            fixed.update({b+"/"+a:stats(v) for a,v in rows.items()})
+            for layout in ("rows","pairs"):
+                old,new=layout+"-rect",layout+"-new"
+                if new in rows:
+                    x,y=rows[old],rows[new]
+                    comparisons.append(dict(backend=b,old=old,new=new,speedup=ratio(x,y),
+                        producer_speedup=ratio(x,y,"query_ns"),kv_speedup=ratio(x,y,"kv_ns"),
+                        old_bytes=int(x[0]["staging_bytes"]),new_bytes=int(y[0]["staging_bytes"]),
+                        skipped_keys=int(y[0]["skipped_keys"])))
+        modes={}; streams={}
+        for a in ("old","auto"):
+            cold=list(arms["backendAuto",a,"cold"].values())
+            stream=[arms["backendAuto",a,"stream"][i] for i in range(34 if long else 9)]
+            trace=cold+stream; count=int(trace[0]["arms"])
+            assert count in (0,3,6)
+            assert all(int(r["arms"])==count for r in trace)
+            if count:
+                initial=[r for r in trace if r["joint_phase"] in ("jtpWarmup","jtpSample")]
+                assert len(initial)==6*count and all(sum(int(r["executed"])==i for r in initial)==6 for i in range(count))
+                assert max(int(r["rechecks"]) for r in trace)>=2
+            stable=[r for r in stream if r["joint_phase"] in ("jtpSettled","jtpBypass")]
+            assert stable
+            modes[a]=dict(cold=stats(cold),stream=stats(stream),settled=stats(stable),arms=count,
+                          rechecks=max(int(r["rechecks"]) for r in trace))
+            streams[a]=stream
+            if a=="auto":
+                last=stable[-1]
+                torch_groups.append(g|dict(backend="backendAuto",requested="tbsAuto",median_ms=med(stable),
+                                          schedule=last["schedule"],isa=last["isa"]))
+        modes["auto_over_old_speedup"]=ratio(streams["old"],streams["auto"])
+        result.append(g|dict(visible=visible,packed=packed,fixed=fixed,comparisons=comparisons,auto=modes))
+    torch={"status":"not requested (quick validation)"} if quick else optional_torch58(torch_groups,repetitions=9,max_context=2049)
+    print("Lot 62:",dtype,len(result),"geometries;",sum(len(v) for a in data.values() for v in a.values()),"validated samples")
+    return {"schema":1,"scope":"Paired cached VJP on fixed native ISA; compact/rectangular or full-span/rectangular controls. Timings include barriers. Staging bytes are actual payload, not total working set. Auto traces include calibration and rechecks; settled Torch comparison timed separately. No speed gate.",
+            "geometries":result,"torch":torch}
+
 def summarize_stage_trace(path):
     from decimal import Decimal as D, localcontext
     from typed_transformer_oracle import scalar_reference
@@ -763,11 +883,128 @@ def summarize_stage_trace(path):
     return {"schema":1,"scope":"Decimal85 unrounded affine output adjoints; CE decomposition uses exact binary64 observed logits and independent Decimal softmax. Other stage errors combine inherited and local contributions, not a local operator attribution.",
             "stages":stages,"cross_entropy":ce}
 
+def summarize_operator_trace(path):
+    """Decimal85 on frozen binary64 inputs; no claim of global derivatives."""
+    from decimal import Decimal as D, localcontext
+    fixture=Path("tests/fixtures/typed_transformer.json")
+    cases={c["name"]:c for c in json.loads(fixture.read_text())}
+    policies={"tgpRounded","tgpAccurate","tgpAffineOnly","tgpNormOnly","tgpNormResidual","tgpAccurateResidual"}
+    source=json.loads(Path(path).read_text()); seen=set(); results=[]
+    def tensor(t):
+        shape=t["shape"]; vals=t["values"]
+        assert shape and all(isinstance(n,int) and n>0 for n in shape) and math.prod(shape)==len(vals)
+        assert all(math.isfinite(x) for x in vals)
+        return shape,[D.from_float(float(x)) for x in vals]
+    def metrics(observed,reference):
+        assert len(observed)==len(reference)>0
+        errors=[abs(a-b) for a,b in zip(observed,reference)]
+        return dict(count=len(errors),mae=str(sum(errors)/len(errors)),max_abs=str(max(errors)),
+                    correctly_rounded=sum(float(a)==float(b) for a,b in zip(observed,reference)))
+    def attention(ins,conf,recompute):
+        (qs,q),(ks,k),(vs,v),(ys,y),(ss,stats),(sc,scale),(gs,gy)=ins
+        b,h,n,d=qs; bk,g,m,dk=ks; bv,gv,mv,dv=vs
+        assert b==bk==bv and g==gv and m==mv and d==dk and h%g==0
+        assert ys==gs==[b,h,n,dv] and ss==[b,h,n,2] and sc==[1]
+        dq=[D(0)]*len(q);dk=[D(0)]*len(k);dv_grad=[D(0)]*len(v)
+        def dot(a,b):return sum((x*z for x,z in zip(a,b)),D(0))
+        for batch in range(b):
+            for head in range(h):
+                group=batch*g+head//(h//g)
+                for i in range(n):
+                    row=(batch*h+head)*n+i; qi=row*d; yi=row*dv
+                    hi=m-n+i+1 if conf["causal"] else m
+                    lo=max(0,hi-conf["window"]) if conf["causal"] and conf["window"] else 0
+                    js=list(range(lo,hi)); assert js
+                    scores=[dot(q[qi:qi+d],k[(group*m+j)*d:(group*m+j+1)*d])*scale[0] for j in js]
+                    peak=max(scores) if recompute else stats[2*row]
+                    weights=[(z-peak).exp() for z in scores]
+                    mass=sum(weights) if recompute else stats[2*row+1]
+                    assert mass>0
+                    probs=[z/mass for z in weights]
+                    upstream=gy[yi:yi+dv]
+                    dps=[dot(upstream,v[(group*m+j)*dv:(group*m+j+1)*dv]) for j in js]
+                    delta=dot(probs,dps) if recompute else dot(upstream,y[yi:yi+dv])
+                    for j,p,dp in zip(js,probs,dps):
+                        ds=p*(dp-delta)*scale[0]; ki=(group*m+j)*d; vi=(group*m+j)*dv
+                        for z in range(d):
+                            dq[qi+z]+=ds*k[ki+z];dk[ki+z]+=ds*q[qi+z]
+                        for z in range(dv):dv_grad[vi+z]+=p*upstream[z]
+        return dq,dk,dv_grad
+    with localcontext() as ctx:
+        ctx.prec=85
+        for obs in source:
+            name,policy=obs["name"],obs["policy"]; tag=(name,policy)
+            assert name in cases and policy in policies and tag not in seen;seen.add(tag)
+            c=cases[name]; conf=c["config"]
+            expected=defaultdict(int)
+            expected[(c["finalNorm"]["gamma"],"norm")]+=1
+            for b in c["blocks"]:
+                for norm in ("norm1","norm2"):
+                    expected[(b[norm]["gamma"],"norm")]+=1
+                    expected[(b[norm]["gamma"],"residual2")]+=1
+                expected[(b["norm1"]["gamma"],"residual3")]+=1
+                expected[(b["ffIn"]["weight"],"tfaGelu" if conf["activation"]=="gelu" else "tfaRelu")]+=1
+                expected[(b["outProj"]["weight"],"attention")]+=1
+            actual=defaultdict(int)
+            for record in obs["records"]:
+                key,kind=record["key"],record["kind"]; actual[(key,kind)]+=1
+                ins=[tensor(x) for x in record["inputs"]];outs=[tensor(x) for x in record["outputs"]]
+                if kind.startswith("residual"):
+                    assert len(ins)==int(kind[-1]) and len(outs)==1 and all(x[0]==outs[0][0] for x in ins)
+                    refs=[list(map(sum,zip(*(v for _,v in ins))))]; labels=["sum"]
+                elif kind in ("tfaRelu","tfaGelu"):
+                    assert len(ins)==2 and len(outs)==1 and ins[0][0]==ins[1][0]==outs[0][0]
+                    vals=[]
+                    # Exact binary64 constants of Nim's implemented tanh GELU.
+                    a=D.from_float(0.79788456080286535588);b=D.from_float(0.044715)
+                    for x,dy in zip(ins[0][1],ins[1][1]):
+                        if kind=="tfaRelu":f=D(x>0)
+                        elif x>=20:f=D(1)
+                        elif x<=-20:f=D(0)
+                        else:
+                            u=a*(x+b*x*x*x);e=(2*u).exp();z=(e-1)/(e+1)
+                            f=(1+z)/2+x*(1-z*z)*a*(1+3*b*x*x)/2
+                        vals.append(dy*f)
+                    refs=[vals];labels=["dx"]
+                elif kind=="norm":
+                    (shape,xhat),(ish,inv),(gsh,gamma),(dsh,dy)=ins
+                    n,w=shape;assert dsh==shape and ish==[n] and gsh==[w]
+                    assert [x[0] for x in outs]==[shape,[w],[w]]
+                    dx=[];dg=[D(0)]*w;db=[D(0)]*w
+                    for i in range(n):
+                        p=i*w; h=[dy[p+j]*gamma[j] for j in range(w)]
+                        mu=sum(h)/w; mhu=sum(h[j]*xhat[p+j] for j in range(w))/w
+                        for j in range(w):
+                            dx.append((h[j]-mu-xhat[p+j]*mhu)*inv[i])
+                            dg[j]+=dy[p+j]*xhat[p+j];db[j]+=dy[p+j]
+                    refs=[dx,dg,db];labels=["dx","dgamma","dbeta"]
+                else:
+                    assert kind=="attention" and len(ins)==7 and len(outs)==3
+                    assert [x[0] for x in outs]==[x[0] for x in ins[:3]]
+                    refs=attention(ins,conf,False);labels=["dq","dk","dv"]
+                    forward_refs=attention(ins,conf,True)
+                assert len(refs)==len(outs)==len(labels)
+                for j,(label,(_,got),ref) in enumerate(zip(labels,outs,refs)):
+                    item=dict(case=name,policy=policy,key=key,kind=kind,output=label,
+                              local=metrics(got,ref))
+                    if kind=="attention":
+                        # Signed decomposition per element: observed - fresh =
+                        # (observed - frozen cache) + (frozen cache - fresh).
+                        fresh=forward_refs[j]
+                        item.update(cache_inherited=metrics(ref,fresh),total_frozen_qkv=metrics(got,fresh))
+                    results.append(item)
+            assert actual==expected,(name,policy,actual,expected)
+    assert seen=={(n,p) for n in cases for p in policies}
+    print("Lot 62 operator trace:",len(seen),"case/policy combinations;",len(results),"output tensors")
+    return dict(schema=1,scope="Decimal85 on frozen binary64 operator inputs. Norm uses cached xhat/invStd; GELU uses exact binary64 formula constants; attention uses saved y/peak/mass and compares an independent recomputation from frozen Q/K/V. Cache-inherited and local errors are signed components before MAE; their magnitudes need not add. No claim of inherited error from earlier LM layers or end-to-end attribution. See lot60-stage-trace for full-chain affine adjoints.",outputs=results)
+
 if __name__=="__main__":
-    report=(summarize_lot61 if sys.argv[3:]==["--lot61"] else
+    report=((lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"))) if len(sys.argv)==4 and sys.argv[3] in ("--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick") else
+            summarize_lot61 if sys.argv[3:]==["--lot61"] else
             (lambda path:summarize_lot61(path,quick=True)) if sys.argv[3:]==["--lot61-quick"] else
             summarize_lot60 if sys.argv[3:]==["--lot60"] else
             (lambda path:summarize_lot60(path,quick=True)) if sys.argv[3:]==["--lot60-quick"] else
+            summarize_operator_trace if sys.argv[3:]==["--operator-trace"] else
             summarize_stage_trace if sys.argv[3:]==["--stage-trace"] else
             summarize_lot59 if sys.argv[3:]==["--lot59"] else
             summarize_lot58 if sys.argv[3:]==["--lot58"] else

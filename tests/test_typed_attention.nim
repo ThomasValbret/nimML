@@ -554,7 +554,7 @@ proc splitSchedule[F:SomeFloat](_:typedesc[F]) =
       visible+=b*h*(if window>0:min(window,hi) else:hi)
     for mode in [tgaNative,tgaCompensated]:
       let cfg=typedAttentionConfig(causal,start,window,gradientAccumulation=mode,backwardSchedule=tbsGroups)
-      var scfg=cfg;scfg.backwardSchedule=tbsSplit;scfg.backwardScratchBytes=cap
+      var scfg=cfg;scfg.backwardSchedule=tbsSplit;scfg.backwardScratchBytes=cap;scfg.backwardStaging=tasRectangular
       let cache=typedAttentionForward(q,k,v,cfg).cache
       scfg.backwardLayout=tblRows
       let rowCache=typedAttentionForward(q,k,v,scfg).cache
@@ -850,7 +850,7 @@ proc sparseStaging[F:SomeFloat](_:typedesc[F]) =
         for layout in [tblRows,tblPairs]:
           var cfg=typedAttentionConfig(causal,start,window,gradientAccumulation=mode,
             backwardSchedule=tbsSplit,backwardScratchBytes=cap,backwardLayout=layout,
-            backwardDenseStaging=true,backwardScalarDelta=true)
+            backwardDenseStaging=true,backwardScalarDelta=true,backwardStaging=tasRectangular)
           let dense=typedAttentionForward(q,k,v,cfg).cache
           identicalSchedule(typedAttentionBackward(dense,dy),expected)
           let old=lastTypedAttentionBackwardStats()
@@ -874,3 +874,117 @@ proc sparseStaging[F:SomeFloat](_:typedesc[F]) =
 
 sparseStaging(float32)
 sparseStaging(float64)
+
+# Fixed-size compact panels have no offset table; group/head addressing
+# must stay exact even when the visible span changes at both endpoints.
+# Test early/middle/suffix windows, an odd singleton, multiple batches,
+# unequal feature widths, token-major dY, explicit small cap and fallback.
+proc compactStaging[F:SomeFloat](_:typedesc[F]) =
+  for (b,h,g,n,m,kw,vw,start,window) in [
+      (2,4,2,17,257,65,67,65,3),(1,4,1,65,513,64,64,448,1),
+      (1,4,2,67,193,128,64,1,17),(1,3,1,7,19,3,5,12,2),
+      (2,6,2,11,131,64,128,63,5),(1,4,1,65,129,64,64,64,65)]:
+    let q=patterned([b,h,n,kw],5,F);let k=patterned([b,g,m,kw],6,F)
+    let v=patterned([b,g,m,vw],7,F);let dy=patterned([b,h,n,vw],8,F)
+    let tile=min(m,TypedAttentionTile)
+    let panelQueries=min(n,window+1)
+    let panelRows=b*h*panelQueries
+    let cap=2*panelRows*tile*sizeof(F)
+    let alo=max(0,start+1-window);let ahi=start+n
+    let wlo=(alo div tile)*tile
+    let whi=min(m,((ahi+tile-1) div tile)*tile)
+    var visible,packed,live:int
+    for i in 0..<n:
+      let hi=start+i+1;let lo=max(0,hi-window)
+      visible+=b*h*(hi-lo)
+      packed+=b*h*(min(m,((hi+1) div 2)*2)-(lo div 2)*2)
+      live+=b*h*((hi-1) div tile-lo div tile+1)
+    for mode in [tgaCompensated,tgaNative]:
+      for be in [backendScalar,backendAvx2,backendAvx512,backendNeon]:
+        if be!=backendScalar and (resolveBackend(be)==isaScalar or
+            orderedAttentionDispatch(F is float64,resolveBackend(be)).kvCompact==nil):continue
+        let ctx=newExecutionContext(threads=4,backend=be,memoryLimit=32*1024*1024,deterministic=true)
+        withContext(ctx):
+          let native=orderedAttentionDispatch(F is float64).kvCompact!=nil
+          let rc=typedAttentionForward(q,k,v,typedAttentionConfig(true,start,window,
+            backwardSchedule=tbsGroups,gradientAccumulation=mode)).cache
+          let expected=typedAttentionBackward(rc,dy)
+          for layout in [tblRows,tblPairs]:
+            var cfg=typedAttentionConfig(true,start,window,backwardSchedule=tbsSplit,
+              backwardLayout=layout,gradientAccumulation=mode,backwardStaging=tasCompact,
+              backwardScratchBytes=cap)
+            let cc=typedAttentionForward(q,k,v,cfg).cache
+            for gy in [dy,tokenMajor(dy),strided(dy)]:
+              identicalSchedule(typedAttentionBackward(cc,gy),expected)
+              let st=lastTypedAttentionBackwardStats()
+              if native and gy.strides[3]==1:
+                doAssert st.schedule==tbsSplit and st.compactStaging and not st.fullSpanStaging
+                doAssert st.stagingBytes==2*panelRows*min(tile,whi-wlo)*sizeof(F)
+                doAssert st.stagingBytes<=cap and st.waves==(whi-wlo+tile-1) div tile
+                doAssert st.producerEmptyTiles==0 and st.producerTiles==live
+                doAssert st.stagingProbabilityWrites==(if layout==tblRows:visible else:packed)
+                doAssert 2*st.kvPairs+st.kvSingles+st.kvSkippedKeys==b*g*m
+                let keys=if layout==tblRows:ahi-alo else:min(m,((ahi+1) div 2)*2)-(alo div 2)*2
+                doAssert 2*st.kvPairs+st.kvSingles==b*g*keys
+                doAssert st.kvSkippedKeys==b*g*(m-keys)
+              else:
+                doAssert st.schedule==tbsGroups and not st.compactStaging and st.stagingBytes==0
+            cfg.backwardScratchBytes=cap-1
+            let tiny=typedAttentionForward(q,k,v,cfg).cache
+            identicalSchedule(typedAttentionBackward(tiny,dy),expected)
+            doAssert lastTypedAttentionBackwardStats().schedule==tbsGroups
+        ctx.shutdown()
+        doAssert ctx.memoryUsed==0
+    echo "Compact split: ",b,"/",h,"/",g," ",n,"x",m," window=",window," ",(when F is float64:"FP64" else:"FP32")," PASS"
+
+  # Automatic narrow-window admission is isolated from the rectangular
+  # control. Its group arm must remain available, and every split sample
+  # must really use compact storage. No speed-dependent assertions.
+  let q=patterned([1,4,129,64],1,F);let k=patterned([1,1,513,64],2,F)
+  let v=patterned([1,1,513,64],3,F);let dy=patterned([1,4,129,64],4,F)
+  let ctx=newExecutionContext(threads=4,backend=backendAuto,memoryLimit=32*1024*1024)
+  withContext(ctx):
+    let refc=typedAttentionForward(q,k,v,typedAttentionConfig(true,window=17,backwardSchedule=tbsGroups)).cache
+    let expected=typedAttentionBackward(refc,dy)
+    let legacy=typedAttentionForward(q,k,v,typedAttentionConfig(true,window=17,backwardStaging=tasRectangular)).cache
+    let auto=typedAttentionForward(q,k,v,typedAttentionConfig(true,window=17,backwardRecheckCalls=9)).cache
+    identicalSchedule(typedAttentionBackward(legacy,dy),expected)
+    doAssert lastTypedAttentionBackwardStats().jointTuning.phase==jtpBypass
+    let native=orderedAttentionDispatch(F is float64).kvCompact!=nil
+    for _ in 0..<54:
+      identicalSchedule(typedAttentionBackward(auto,dy),expected)
+      let st=lastTypedAttentionBackwardStats()
+      if native:
+        doAssert st.jointTuning.arms in [3,6]
+        doAssert st.compactStaging==(st.schedule==tbsSplit)
+      else:doAssert st.schedule==tbsGroups
+    if native:doAssert lastTypedAttentionBackwardStats().jointTuning.rechecks>=1
+  ctx.shutdown()
+  doAssert ctx.memoryUsed==0
+
+compactStaging(float32)
+compactStaging(float64)
+
+proc fullSpanStaging[F:SomeFloat](_:typedesc[F]) =
+  let q=patterned([2,4,19,65],2,F);let k=patterned([2,2,131,65],3,F)
+  let v=patterned([2,2,131,67],4,F);let dy=tokenMajor(patterned([2,4,19,67],5,F))
+  for mode in [tgaCompensated,tgaNative]:
+    let ctx=newExecutionContext(threads=4,backend=backendAuto,memoryLimit=32*1024*1024)
+    withContext(ctx):
+      for layout in [tblRows,tblPairs]:
+        var cfg=typedAttentionConfig(backwardSchedule=tbsSplit,backwardLayout=layout,
+          backwardScratchBytes=2*2*4*19*64*sizeof(F),gradientAccumulation=mode,backwardStaging=tasRectangular)
+        let old=typedAttentionBackward(typedAttentionForward(q,k,v,cfg).cache,dy)
+        let baseline=lastTypedAttentionBackwardStats()
+        cfg.backwardStaging=tasAuto
+        identicalSchedule(typedAttentionBackward(typedAttentionForward(q,k,v,cfg).cache,dy),old)
+        let st=lastTypedAttentionBackwardStats()
+        doAssert st.fullSpanStaging==(st.schedule==tbsSplit)
+        doAssert not st.compactStaging and st.stagingBytes==baseline.stagingBytes
+        doAssert st.stagingProbabilityWrites==baseline.stagingProbabilityWrites
+        doAssert st.producerTiles==baseline.producerTiles and st.kvSkippedKeys==0
+    ctx.shutdown()
+    doAssert ctx.memoryUsed==0
+  echo "Noncausal full-span producer exact parity PASS"
+fullSpanStaging(float32)
+fullSpanStaging(float64)

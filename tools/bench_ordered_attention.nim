@@ -2,7 +2,7 @@
 ## Warmed modes alternate per repetition. Full geometry grid plus isolated
 ## score/value phase ablations and explicit hardware-backed ISA comparisons.
 ## Timed regions exclude compilation, setup and validation.
-import std/[monotimes,times,math,os]
+import std/[monotimes,times,math,os,strutils]
 import nimml/core/[tensor,dtype,token_ids]
 import nimml/nn/typed_transformer
 import nimml/optim/typed_optimizer
@@ -507,7 +507,7 @@ proc lot61Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F]) 
           let old=label=="old"
           let policy=if label=="ranked":tbtAdaptive else:tbtJointCyclic
           let cfg=typedAttentionConfig(causal=causal,window=window,backwardTuning=policy,
-            backwardDenseStaging=old,backwardScalarDelta=old,backwardRecheckCalls=9)
+            backwardDenseStaging=old,backwardScalarDelta=old,backwardRecheckCalls=9,backwardStaging=tasRectangular)
           arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be,dense:old,scalarDelta:old))
       else:
         for (label,schedule,layout,dense,scalarDelta) in [
@@ -516,7 +516,7 @@ proc lot61Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F]) 
             ("pairs-dense",tbsSplit,tblPairs,true,false),("pairs-sparse",tbsSplit,tblPairs,false,false)]:
           if t==1 and schedule==tbsSplit:continue
           let cfg=typedAttentionConfig(causal=causal,window=window,backwardSchedule=schedule,
-            backwardLayout=layout,backwardDenseStaging=dense,backwardScalarDelta=scalarDelta)
+            backwardLayout=layout,backwardDenseStaging=dense,backwardScalarDelta=scalarDelta,backwardStaging=tasRectangular)
           arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be,dense:dense,scalarDelta:scalarDelta))
   let autoCount=if autoCase:3 else:0
   # The reference belongs to a fixed ISA, no auto sample is consumed.
@@ -579,7 +579,118 @@ proc lot61Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
     if quick and not (n in [31,128,17] or (n==65 and m==513)):continue
     lot61Case(n,m,width,g,t,window,causal,F)
 
-if paramCount()==1 and paramStr(1) in ["--lot61","--lot61-quick"]:
+
+# Lot 62: only one dtype per output keeps the proof comfortably bounded.
+# Fixed controls isolate layout, compaction, and full-span specialization.
+# Auto compares the exact lot-61 rectangular policy versus production.
+proc lot62Case[F:SomeFloat](n,m,width,g,t,window:int;causal:bool;_:typedesc[F]) =
+  let q=patterned([1,4,n,width],3,F);let k=patterned([1,g,m,width],1,F)
+  let v=patterned([1,g,m,width],2,F);let dy=patterned([1,4,n,width],4,F)
+  type Arm=object
+    ctx:ExecutionContext
+    cache:TypedAttentionCache[F]
+    label:string
+    be:BackendKind
+  var arms:seq[Arm]
+  var expected:TypedAttentionGradients[F]
+  let backends=pairedBackends()
+  doAssert backends.len>1
+  # The 36+34 diagnostic stream is only necessary for geometries where
+  # some old/new auto arm can be admitted; one-thread and tiny shapes
+  # collect nine matched actual auto calls without forced probes.
+  let longAuto=t>1 and 4*n>=t*4 and g<=t div 2 and
+    (float64(4*n)*float64(if window>0:window else:m)*float64(2*width)>=1_000_000 or
+     (window>0 and min(n,window+1)<=n div 2 and float64(4*n)*float64(window)*float64(2*width)>=262144))
+  for be in backends:
+    let ctx=newExecutionContext(threads=t,backend=be,memoryLimit=192*1024*1024)
+    withContext(ctx):
+      if be==backendAuto:
+        for (label,staging) in [("old",tasRectangular),("auto",tasAuto)]:
+          let cfg=typedAttentionConfig(causal=causal,window=window,backwardStaging=staging,
+            backwardRecheckCalls=9)
+          arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be))
+      else:
+        for (label,schedule,layout,staging,dense) in [
+            ("groups",tbsGroups,tblRows,tasRectangular,false),
+            ("rows-rect",tbsSplit,tblRows,tasRectangular,false),
+            ("pairs-rect",tbsSplit,tblPairs,tasRectangular,false),
+            ("rows-new",tbsSplit,tblRows,(if window>0:tasCompact else:tasAuto),false),
+            ("pairs-new",tbsSplit,tblPairs,(if window>0:tasCompact else:tasAuto),false),
+            ("rows-dense",tbsSplit,tblRows,tasRectangular,true),
+            ("pairs-dense",tbsSplit,tblPairs,tasRectangular,true)]:
+          if t==1 and schedule==tbsSplit:continue
+          if dense and causal:continue
+          if window==0 and causal and label in ["rows-new","pairs-new"]:continue
+          let cfg=typedAttentionConfig(causal=causal,window=window,backwardSchedule=schedule,
+            backwardLayout=layout,backwardStaging=staging,backwardDenseStaging=dense)
+          arms.add(Arm(ctx:ctx,cache:typedAttentionForward(q,k,v,cfg).cache,label:label,be:be))
+  let autoCount=2
+  withContext(arms[autoCount].ctx):
+    expected=typedAttentionBackward(arms[autoCount].cache,dy)
+  var visible,packed,liveTiles:int
+  for i in 0..<n:
+    let hi=if causal:m-n+i+1 else:m
+    let lo=if causal and window>0:max(0,hi-window) else:0
+    visible+=4*(hi-lo)
+    packed+=4*(min(m,((hi+1) div 2)*2)-(lo div 2)*2)
+    liveTiles+=4*((hi-1) div 64-lo div 64+1)
+  proc sample(i,rep:int;phase:string) =
+    let a=arms[i]
+    withContext(a.ctx):
+      let start=getMonoTime()
+      let grad=typedAttentionBackward(a.cache,dy)
+      let ms=elapsed(start);let st=lastTypedAttentionBackwardStats();let j=st.jointTuning
+      identical59(grad,expected)
+      doAssert st.scoreVectorKeys+st.scoreScalarKeys==visible
+      doAssert st.dpVectorKeys+st.dpScalarKeys==visible
+      doAssert st.scoreReplayKeys==0 and st.dpReplayKeys==0 and st.deltaReplayRows==0
+      doAssert st.stagingBytes<=TypedAttentionScratchLimit and st.deltaNativeRows==4*n
+      if st.schedule==tbsSplit:
+        let dense=a.label.endsWith("-dense")
+        doAssert st.stagingProbabilityWrites==(if dense:
+          (if st.layout==tblRows:4*n*m+visible else:4*n*m)
+          else:(if st.layout==tblRows:visible else:packed))
+        doAssert st.producerTiles==(if dense:4*n*((m+63) div 64) else:liveTiles)
+        doAssert st.producerEmptyTiles==st.producerTiles-liveTiles
+        doAssert 2*st.kvPairs+st.kvSingles+st.kvSkippedKeys==g*m
+        if st.compactStaging:
+          doAssert window>0 and a.label notin ["old","rows-rect","pairs-rect"]
+        if st.fullSpanStaging:doAssert not causal and not dense
+      else:
+        doAssert st.stagingBytes==0 and st.stagingProbabilityWrites==0 and st.producerTiles==0
+      echo (when F is float64:"f64" else:"f32"),",",t,",",n,",",m,",",width,",",g,",",window,",",ord(causal),",",
+        a.be,",",a.label,",",phase,",",rep,",",ms,",",st.schedule,",",st.layout,",",st.isa,",",
+        st.stagingBytes,",",st.waves,",",st.queryNs,",",st.kvNs,",",st.stagingProbabilityWrites,",",
+        st.producerTiles,",",st.producerEmptyTiles,",",st.deltaNativeRows,",",ord(st.compactStaging),",",ord(st.fullSpanStaging),",",
+        st.kvPairs,",",st.kvSingles,",",st.kvSkippedKeys,",",j.phase,",",j.arms,",",j.completed,",",j.chosenArm,",",j.executedArm,",",j.challenger,",",j.rechecks,",",j.failures
+  for rep in 0..<2:
+    for i in autoCount..<arms.len:sample(i,rep,"warm")
+  # 36 cold calls for all actual auto configurations (even bypass),
+  # but no expensive long calibration for obviously tiny cases.
+  for rep in 0..<(if longAuto:36 else:12):
+    for j in 0..<autoCount:sample((j+rep) mod autoCount,rep,"cold")
+  for rep in 0..<(if longAuto:34 else:9):
+    for j in 0..<arms.len:
+      let i=if rep mod 2==0:(j+rep div 2) mod arms.len else:(arms.len-1-j+rep div 2) mod arms.len
+      if i<autoCount or rep<9:sample(i,rep,(if i<autoCount:"stream" else:"fixed"))
+  for i in 0..<arms.len:
+    if i==0 or arms[i].ctx!=arms[i-1].ctx:arms[i].ctx.shutdown()
+
+proc lot62Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
+  for (n,m,width,g,t,window,causal) in [
+      (31,31,64,4,1,0,true),(65,65,128,1,4,0,true),(128,128,64,1,4,0,true),
+      (128,128,64,4,8,0,true),(257,257,128,1,4,0,true),(512,512,64,1,8,0,true),
+      (1024,1024,64,1,4,0,true),(129,513,64,1,4,17,true),(65,513,64,2,8,1,true),
+      (513,2049,64,1,8,17,true),(257,1025,128,2,4,65,true),
+      (65,129,64,2,4,0,false),(257,513,64,2,8,0,false),(17,19,64,2,4,1,true)]:
+    if quick and not (n in [31,129,17] or (n==65 and m in [129,513])):continue
+    lot62Case(n,m,width,g,t,window,causal,F)
+
+if paramCount()==1 and paramStr(1) in ["--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick"]:
+  echo "dtype,threads,context,keys,head_width,kv_heads,window,causal,backend,arm,phase,rep,ms,schedule,layout,isa,staging_bytes,waves,query_ns,kv_ns,pwrites,tiles,empty_tiles,delta_native,compact,full_span,kv_pairs,kv_singles,skipped_keys,joint_phase,arms,completed,chosen,executed,challenger,rechecks,failures"
+  if paramStr(1).startsWith("--lot62-f32"):lot62Bench(float32,paramStr(1).endsWith("-quick"))
+  else:lot62Bench(float64,paramStr(1).endsWith("-quick"))
+elif paramCount()==1 and paramStr(1) in ["--lot61","--lot61-quick"]:
   echo "dtype,threads,context,keys,head_width,kv_heads,window,causal,backend,arm,phase,rep,ms,schedule,layout,isa,staging_bytes,waves,query_ns,kv_ns,pwrites,tiles,empty_tiles,delta_native,joint_phase,arms,completed,chosen,executed,challenger,rechecks,probe_completed,failures,sample_ns"
   lot61Bench(float32,paramStr(1)=="--lot61-quick")
   lot61Bench(float64,paramStr(1)=="--lot61-quick")

@@ -325,3 +325,52 @@ staging, scalar delta and (where appropriate) cyclic joint policy.
 The full CSV and derived summary are depth-3 proofs. No speed gate:
 logical work reductions need not yield lower latency on every geometry,
 and the new defaults still require native host performance qualification.
+
+## Lot 62: bounded window panels and local FP64 attribution
+
+Sparse traversal alone did not reduce the rectangular payload. With
+`backwardStaging=tasAuto` (default), eligible native causal windowed split
+backward uses compact panels when `min(Tq, window+1) <= Tq/2`. Each
+key or adjacent-key pair reserves at most that many query slots per head;
+the actual interval determines the head stride inside the panel. Q/dY
+retain their original head stride. There is no prefix-table allocation.
+Entirely masked key owners and waves are skipped. The final partial
+wave is allocated without padding; an odd last key is a singleton.
+Native AVX2/FMA, AVX-512/FMA and AArch64 NEON compact consumers reuse the
+ordered row/pair arithmetic. Masked pair partners are initialized to
+zero, and the zero-probability derivative guard remains in effect.
+Start/end wave handling preserves dQ delta and compensation.
+The existing 4 MiB payload cap and context-memory admission still
+apply; allocation failure or unsupported/strided execution uses the
+established group path. Forced `tasCompact` selects compact panels for
+any positive causal window when feasible; `tasRectangular` preserves
+the previous sparse split storage and tuning key. Dense diagnostic
+staging takes precedence. Auto may admit underfilled group workloads
+with at least 262144 estimated operations for narrow compact windows;
+all candidates are measured with the existing paired tuner.
+
+Noncausal full-span split gets a separate unmasked producer loop
+with direct row writes or pair transpose; no arithmetic or precision
+policy changes. `compactStaging`, `fullSpanStaging` and
+`kvSkippedKeys` describe actual selected paths, not requested paths.
+`stagingBytes` measures allocated payload, not total memory or DRAM traffic.
+
+The two `lot62-f32` and `lot62-f64` benchmark modes each qualify
+14 geometries with native fixed ISA and old/new auto controls, including
+suffix windows of 1/17/65, Q/K up to 1024/2049, noncausal rows/pairs,
+odd lengths and 1/4/8 threads. They independently check exact staging
+bytes, waves, skipped key owners, visible writes, tile counts, arm
+coverage and VJP bit parity. Nine matched fixed samples and cold/stream
+auto traces include actual probes; Torch default/math SDPA is measured
+separately on the same saved-forward geometry, explicit boolean masks
+for suffix windows and non-square causal cases. No timing gate.
+The diagnostic `lot62-trace` compiles the Transformer qualification
+with `-d:nimmlOperatorTrace`. It snapshots actual FP64 upstream/cached
+inputs and outputs of norm, activation, two/three-term residual and
+attention VJPs for all six gradient product policies. Decimal85
+evaluates the implemented formulas on frozen binary64 inputs; attention
+also compares with freshly recomputed softmax using the same Q/K/V and
+scale to decompose local vs saved-forward-cache error. These are not
+end-to-end inherited errors from earlier layers. Full-chain affine bias
+stage and bias reduction diagnostics are retained separately. No snapshot
+code is executed in production builds; no gradient formula was changed.
