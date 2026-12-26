@@ -6,7 +6,7 @@ import std/[sequtils,monotimes,times,math,os,strutils]
 import nimml/core/[tensor,dtype,token_ids]
 import nimml/nn/typed_transformer
 import nimml/optim/typed_optimizer
-import nimml/ops/[typed_attention,typed_reduce]
+import nimml/ops/[typed_attention,typed_reduce,typed_normalization]
 import nimml/runtime/execution_context
 import nimml/backend/dispatch
 import nimml/backend/precision/[ordered_attention,ordered_contract]
@@ -223,13 +223,13 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
               st.tuning.phase,",",st.tuning.completed,",",st.tuning.avx2Ns,",",st.tuning.avx512Ns,tuningSamples(st.tuning)
     for ctx in contexts:ctx.shutdown()
 
-proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false) =
+proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false) =
   # Larger than the Decimal fixtures; performance only, no claim of
   # high-precision reference on this synthetic model.
   const d=256;const hidden=384;const vocab=128;const n=32
   const dtype=(when F is float64:"f64" else:"f32")
   const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
-  proc build(policy:TypedGradientProducts;accurateForward=false):TypedLanguageModel[F] =
+  proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false):TypedLanguageModel[F] =
     let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
     var salt=0
     proc param(key:string;shape:openArray[int];gamma=false):TypedParameter =
@@ -249,24 +249,28 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false) =
         q:aff(p&".q",d,d),k:aff(p&".k",d,d div 2),v:aff(p&".v",d,d div 2),
         outProj:aff(p&".o",d,d),ffIn:aff(p&".up",d,hidden),ffOut:aff(p&".down",hidden,d)))
     let emb=param("emb",[vocab,d])
-    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward),
+    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward,accurateForwardNorm=accurateNorm),
       n,emb,blocks,norm("final"),typedAffine(emb,param("head.b",[vocab])),F,tieEmbeddings=true)
   var input,target:seq[int]
   for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
   let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
-  if forwardPrototype:
-    let models=[build(tgpAccurateResidual),build(tgpAccurateResidual,true)]
-    let reference=[models[0].predict(ids),models[1].predict(ids)]
-    for j in 0..<reference[0].numel:
-      let a=reference[0].basePtr[j];let b=reference[1].basePtr[j]
-      doAssert abs(a-b)<=F((when F is float64:2e-10 else:8e-5))*max(F(1),abs(a))
+  if forwardPrototype or normPrototype:
+    var models = @[build(tgpAccurateResidual),build(tgpAccurateResidual,true)]
+    if normPrototype:
+      models.add(build(tgpAccurateResidual,accurateNorm=true))
+      models.add(build(tgpAccurateResidual,true,true))
+    let reference=models.mapIt(it.predict(ids))
+    for i in 1..<reference.len:
+      for j in 0..<reference[0].numel:
+        let a=reference[0].basePtr[j];let b=reference[i].basePtr[j]
+        doAssert abs(a-b)<=F((when F is float64:2e-10 else:8e-5))*max(F(1),abs(a))
     for threads in [1,4,8]:
       let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
       withContext(ctx):
         for mode in ["predict","train"]:
           for rep in -4..<12:
-            for j in 0..1:
-              let i=if rep mod 2==0:j else:1-j
+            for j in 0..<models.len:
+              let i=if rep mod 2==0:j else:models.high-j
               let m=models[i]
               for p in m.parameters:p.zeroGrad()
               var logits:TensorOf[F];var loss=F(0)
@@ -750,7 +754,76 @@ proc lot63Bench[F:SomeFloat](_:typedesc[F];quick:bool) =
     if quick and not (n==31 or n==127 or n==128 or n==65 and m==129):continue
     lot62Case(n,m,width,g,t,window,causal,F,lot63=true)
 
-if paramCount()==1 and paramStr(1)=="--lot63-forward":
+# Lot64: identical cache and actual VJP, two independent calibration
+# replicas of both policies and fixed groups A/A. Production recheck=64;
+# 116 rounds includes a complete recheck for even the six-arm legacy.
+proc lot64Tuner[F:SomeFloat](seed:int;_:typedesc[F]) =
+  for (n,m,width,groups,threads,window,causal) in [
+      (31,31,64,4,1,0,true),(512,512,64,1,8,0,true),
+      (257,513,64,2,8,0,false),(129,513,64,1,4,17,true),
+      (127,513,64,1,4,4,true),(128,513,64,1,4,4,true),
+      (65,129,64,1,4,31,true),(65,129,64,1,4,32,true)]:
+    let q=patterned([1,4,n,width],seed+3,F);let k=patterned([1,groups,m,width],seed+1,F)
+    let v=patterned([1,groups,m,width],seed+2,F);let dy=patterned([1,4,n,width],seed+4,F)
+    let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
+    withContext(ctx):
+      var caches:array[6,TypedAttentionCache[F]]
+      let fixed=typedAttentionForward(q,k,v,typedAttentionConfig(causal=causal,window=window,backwardSchedule=tbsGroups)).cache
+      for i in 0..<4:
+        let policy=if i<2:tbtAdaptive else:tbtAnchored
+        caches[i]=typedAttentionForward(q,k,v,typedAttentionConfig(causal=causal,window=window,
+          backwardTuning=policy,backwardTuneReplica=i mod 2+1)).cache
+      caches[4]=fixed;caches[5]=fixed
+      let expected=typedAttentionBackward(fixed,dy)
+      for rep in 0..<116:
+        for j in 0..<6:
+          let i=if rep mod 2==0:(j+rep div 2) mod 6 else:(5-j+rep div 2) mod 6
+          let start=getMonoTime()
+          let grad=typedAttentionBackward(caches[i],dy)
+          let ms=elapsed(start);let st=lastTypedAttentionBackwardStats();let a=st.jointTuning
+          identical59(grad,expected)
+          doAssert st.stagingBytes<=TypedAttentionScratchLimit
+          if i in 2..3 and a.arms>0:doAssert a.arms==2 and a.completed<=12
+          echo (when F is float64:"f64" else:"f32"),",",seed,",",n,",",m,",",width,",",groups,",",
+            threads,",",window,",",ord(causal),",",i,",",rep,",",ms,",",st.isa,",",st.schedule,",",st.layout,",",
+            st.stagingBytes,",",a.phase,",",a.arms,",",a.completed,",",a.chosenArm,",",a.executedArm,",",a.rechecks,",",a.failures
+    ctx.shutdown()
+
+proc lot64Norm[F:SomeFloat](_:typedesc[F]) =
+  for n in [1,64,512]:
+    for width in [65,257,1025]:
+      let x=patterned([n,width],7,F);let g=onesOf[F]([width]);let beta=patterned([width],13,F)
+      for threads in [1,4,8]:
+        let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
+        withContext(ctx):
+          for capture in [false,true]:
+            let refs=[typedLayerNormForward(x,g,beta,capture=capture).output,
+                      typedLayerNormForward(x,g,beta,capture=capture,accurateForward=true).output]
+            for rep in -2..<12:
+              for j in 0..1:
+                let i=if rep mod 2==0:j else:1-j
+                let start=getMonoTime()
+                let result=typedLayerNormForward(x,g,beta,capture=capture,accurateForward=i==1)
+                let ms=elapsed(start)
+                assertSame(result.output,refs[i])
+                if rep>=0:echo (when F is float64:"f64" else:"f32"),",",n,",",width,",",threads,",",
+                  ord(capture),",",i,",",rep,",",ms,",",ctx.memoryPeakUsed
+        ctx.shutdown()
+
+if paramCount()==1 and paramStr(1)=="--lot64-lm":
+  echo "dtype,threads,d,hidden,context,layers,heads,kv_heads,vocab,mode,accurate_forward,rep,ms,loss,peak_bytes"
+  benchLanguage(float32,normPrototype=true)
+  benchLanguage(float64,normPrototype=true)
+elif paramCount()==1 and paramStr(1)=="--lot64-norm":
+  echo "dtype,rows,width,threads,capture,policy,rep,ms,peak_bytes"
+  lot64Norm(float32)
+  lot64Norm(float64)
+elif paramCount()==2 and paramStr(1)=="--lot64-tuner":
+  echo "dtype,seed,queries,keys,width,groups,threads,window,causal,policy,rep,ms,isa,schedule,layout,staging_bytes,phase,arms,completed,chosen,executed,rechecks,failures"
+  let seed=parseInt(paramStr(2))
+  lot64Tuner(seed,float32)
+  lot64Tuner(seed,float64)
+elif paramCount()==1 and paramStr(1)=="--lot63-forward":
   echo "dtype,threads,d,hidden,context,layers,heads,kv_heads,vocab,mode,accurate_forward,rep,ms,loss,peak_bytes"
   benchLanguage(float32,forwardPrototype=true)
   benchLanguage(float64,forwardPrototype=true)

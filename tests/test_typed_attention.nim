@@ -803,6 +803,26 @@ proc jointAndTails[F:SomeFloat](_:typedesc[F]) =
       doAssert fresh.phase==jtpWarmup and fresh.completed==1 and fresh.executedArm==0
       identicalSchedule(typedAttentionBackward(adaptive,gy),expected)
       doAssert lastTypedAttentionBackwardStats().jointTuning.completed==6*arms
+    # Two-arm opt-in geometry policy: 12 real warm/sample calls, bounded
+    # challengers, identical arithmetic and resolved ISA, no extra VJP.
+    let anchor=typedAttentionForward(q,k,v,typedAttentionConfig(causal=true,
+      backwardTuning=tbtAnchored,backwardRecheckCalls=2)).cache
+    var initial:array[2,int]
+    for i in 0..<24:
+      identicalSchedule(typedAttentionBackward(anchor,gy),expected)
+      let st=lastTypedAttentionBackwardStats()
+      let j=st.jointTuning
+      if native:
+        doAssert j.arms==2 and j.executedArm in 0..1
+        doAssert st.schedule==(if j.executedArm==0:tbsGroups else:tbsSplit)
+        doAssert st.layout==(if j.executedArm==1:tblPairs else:tblRows)
+        doAssert j.completed==min(i+1,12)
+        doAssert st.stagingBytes<=TypedAttentionScratchLimit
+        if i<12:inc initial[j.executedArm]
+      else:doAssert j.phase==jtpBypass
+    if native:
+      doAssert initial==[6,6]
+      doAssert lastTypedAttentionBackwardStats().jointTuning.rechecks>=1
     # Compare every possible last-lane count, including AVX512 width-1.
     # Offset causal windows exercise nonzero starting key pointers.
     for width in [64,128]:

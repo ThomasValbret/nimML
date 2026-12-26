@@ -69,6 +69,11 @@ proc normCases[F:SomeFloat](_:typedesc[F]) =
       checkGrad(typedNormBackward(r.cache,strided(dy)),c,F)
       checkGrad(typedNormBackwardAccurate(r.cache,strided(dy)),c,F)
       checkGrad(typedNormBackwardAccurate(r.cache,strided(dy),residualProjection=true),c,F)
+      let precise=typedLayerNormForward(view,g,b,eps,accurateForward=true)
+      checkArray(ajson(precise.output),c["oracle"]["output"],c["name"].getStr() & " precise output",F)
+      checkGrad(typedNormBackwardAccurate(precise.cache,strided(dy),residualProjection=true),c,F)
+      let preciseNoCapture=typedLayerNormForward(view,g,b,eps,false,true)
+      doAssert preciseNoCapture.cache==nil and ajson(preciseNoCapture.output)==ajson(precise.output)
       let y=typedLayerNormForward(view,g,b,eps,false)
       doAssert y.cache==nil and ajson(y.output)==ajson(r.output)
     let xt=x.to(F); let gt=g.to(F); let bt=b.to(F)
@@ -323,6 +328,78 @@ block finiteDifference:
       xp.basePtr[i]+=h; xm.basePtr[i]-=h
       let fd=(objective(xp)-objective(xm))/(2*h)
       doAssert abs(fd-derivative.dx.basePtr[i])<1e-8,"norm finite difference"
+# Odd SIMD tails, strided views, near-constant data, and thread/ISA parity.
+# Accurate mode may replay extreme rows, but must never expose partial output.
+var norm64Obs=newJArray()
+proc preciseRows[F:SomeFloat](_:typedesc[F]) =
+  for width in [1,3,7,17,65,257,1025]:
+    let n=17
+    let x=emptyOf[F]([n,width]);let g=emptyOf[F]([width]);let b=emptyOf[F]([width])
+    for j in 0..<width:
+      g.basePtr[j]=F((j mod 13)-6)/F(7);b.basePtr[j]=F((j mod 11)-5)/F(13)
+    for i in 0..<n:
+      for j in 0..<width:
+        x.basePtr[i*width+j]=if i==0:F(3) elif i==1:F(32)+F((j mod 7)-3)*F(0.00000762939453125)
+          else:F(((i*19+j*17) mod 97)-48)/F(37)
+    let eps=F(1e-5)
+    let refCtx=newExecutionContext(threads=1,backend=backendScalar)
+    var baseline,precise:TensorOf[F]
+    withContext(refCtx):
+      baseline=typedLayerNormForward(x,g,b,eps,false).output
+      precise=typedLayerNormForward(x,g,b,eps,false,true).output
+    refCtx.shutdown()
+    # Fixed independent Decimal85 witness for row 2, feature 0 at width 3.
+    # The old separately rounded forward misses the nearest result on x86.
+    when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
+      if width==3:
+        when F is float64:doAssert cast[uint64](precise.basePtr[6])==0x3fe548bbdb3cef4d'u64
+        else:doAssert cast[uint32](precise.basePtr[6])==0x3f2a45df'u32
+    for threads in [1,4,8]:
+      let ctx=newExecutionContext(threads=threads,backend=backendAuto)
+      withContext(ctx):
+        let a=typedLayerNormForward(strided(x),g,b,eps,true,true)
+        doAssert ajson(a.output)==ajson(precise)
+        let dy=onesOf[F](x.shape)
+        let grad=typedNormBackwardAccurate(a.cache,dy,residualProjection=true)
+        doAssert grad.dx.shape==x.shape
+      ctx.shutdown()
+    norm64Obs.add(%*{"dtype":(when F is float64:"f64" else:"f32"),"width":width,
+      "rows":n,"epsilon":float64(eps),"x":ajson(x),"gamma":ajson(g),"beta":ajson(b),
+      "standard":ajson(baseline),"precise":ajson(precise)})
+  # Compare exact context budget against standard capture (no promoted
+  # activation tensor). Also exercise nonunit gamma/beta strides.
+  block:
+    let width=65
+    let x=onesOf[F]([129,width])
+    let ga=onesOf[F]([2*width]);let be=zerosOf[F]([2*width])
+    let g=unsafeTensorOf(ga.unsafeStorage,[width],[2],1)
+    let b=unsafeTensorOf(be.unsafeStorage,[width],[2],1)
+    let legacyCtx=newExecutionContext(threads=4)
+    var limit=0
+    withContext(legacyCtx):
+      block:
+        let r=typedLayerNormForward(x,g,b)
+        doAssert r.output.basePtr[0]==F(0)
+        limit=legacyCtx.memoryPeakUsed
+    legacyCtx.shutdown()
+    let ctx=newExecutionContext(threads=4,memoryLimit=limit)
+    withContext(ctx):
+      block:
+        let r=typedLayerNormForward(x,g,b,accurateForward=true)
+        doAssert r.output.basePtr[0]==F(0)
+        doAssert ctx.memoryPeakUsed<=limit
+    ctx.shutdown()
+  let x=onesOf[F]([2,3]);let g=onesOf[F]([3]);let b=zerosOf[F]([3])
+  let giant=(when F is float64:F(1.6e308) else:F(3e38))
+  x.basePtr[3]=giant;x.basePtr[4]= -giant
+  let r=typedLayerNormForward(x,g,b,accurateForward=true)
+  let legacy=typedLayerNormForward(x,g,b)
+  when F is float64:doAssert ajson(r.output)==ajson(legacy.output)
+  else:doAssert abs(r.output.basePtr[3]-legacy.output.basePtr[3])<=F(1e-6)
+  x.basePtr[5]=F(NaN)
+  reject:discard typedLayerNormForward(x,g,b,accurateForward=true)
+preciseRows(float32);preciseRows(float64)
+if paramCount()>0:writeFile(paramStr(1) & ".norm64.json",$norm64Obs & "\n")
 normCases(float32); normCases(float64)
 logitCases(float32); logitCases(float64)
 modelCases(float32); modelCases(float64)

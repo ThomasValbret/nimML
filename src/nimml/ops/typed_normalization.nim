@@ -1,7 +1,9 @@
 ## Explicit same-precision FP32/FP64 LayerNorm and BatchNorm1d.
 ## Raw forward/VJP plus opt-in native autograd; no legacy Layer changes.
 ## [batch,feature] views are read directly. Forward caches own their data.
-import std/math
+import std/[math, atomics]
+import ../backend/precision/ordered_contract
+import ../parallel/pool
 import ../core/[tensor, autograd]
 
 type
@@ -115,13 +117,32 @@ proc newCache[F](x,gamma: TensorOf[F]; byFeature,fixedStats: bool): TypedNormCac
     gamma:gamma.to(F),byFeature:byFeature,fixedStats:fixedStats)
 
 proc typedLayerNormForward*[F: SomeFloat](x,gamma,beta: TensorOf[F];
-    epsilon: F = F(1e-5); capture = true): TypedNormForward[F] =
+    epsilon: F = F(1e-5); capture = true; accurateForward=false): TypedNormForward[F] =
   checkInputs(x,gamma,beta,epsilon)
   let n=x.shape[0]; let c=x.shape[1]
   let px=x.basePtr; let sx=x.strides[0]; let sc=x.strides[1]
   let pg=gamma.basePtr; let pb=beta.basePtr
   result.output=emptyOf[F](x.shape)
   if capture: result.cache=newCache(x,gamma,false,false)
+  if accurateForward:
+    let kernel=accurateNormKernel(F is float64)
+    if kernel!=nil:
+      let dst=result.output.basePtr
+      let hat=if capture:result.cache.xhat.basePtr else:nil
+      let inv=if capture:result.cache.invStd.basePtr else:nil
+      let sg=gamma.strides[0];let sb=beta.strides[0]
+      var replay:Atomic[bool]
+      # Independent rows, disjoint outputs. On any exceptional row replay
+      # the entire operation in the established scaled path; never expose
+      # partial native output or raise an exception in a worker.
+      parallelForWork(n,float64(n)*float64(c)*8.0,proc(first,last:int) {.gcsafe.} =
+        for i in first..<last:
+          if kernel(addr px[i*sx],pg,pb,addr dst[i*c],
+              (if hat==nil:nil else:cast[pointer](addr hat[i*c])),
+              (if inv==nil:nil else:cast[pointer](addr inv[i])),
+              int64(c),int64(sc),int64(sg),int64(sb),float64(epsilon))==0:
+            replay.store(true,moRelaxed))
+      if not replay.load(moRelaxed):return
   for i in 0..<n:
     let s=stats(px,i*sx,sc,c,epsilon)
     if capture: result.cache.invStd.basePtr[i]=s.inv
@@ -352,10 +373,10 @@ proc attachNorm[F: SomeFloat](r: TypedNormForward[F]; x,gamma,beta: TensorOf[F])
     addGrad(x,d.dx); addGrad(gamma,d.dGamma); addGrad(beta,d.dBeta))
 
 proc typedLayerNorm*[F: SomeFloat](x,gamma,beta: TensorOf[F];
-    epsilon: F = F(1e-5)): TensorOf[F] =
+    epsilon: F = F(1e-5); accurateForward=false): TensorOf[F] =
   checkTensor(x); checkTensor(gamma); checkTensor(beta)
   let track=isGradEnabled() and (x.requiresGrad or gamma.requiresGrad or beta.requiresGrad)
-  let r=typedLayerNormForward(x.detach,gamma.detach,beta.detach,epsilon,track)
+  let r=typedLayerNormForward(x.detach,gamma.detach,beta.detach,epsilon,track,accurateForward)
   if track: attachNorm(r,x,gamma,beta)
   r.output
 

@@ -207,3 +207,116 @@ ACC_KERNEL(ACC_A5,nml_accurate_avx512_f64,double,d8,u8,d8,8,f64,FMA8)
 ACC_KERNEL(,nml_accurate_neon_f32,float,d2,u2,f2,2,f32,FMA2)
 ACC_KERNEL(,nml_accurate_neon_f64,double,d2,u2,d2,2,f64,FMA2)
 #endif
+
+/* Row-local LayerNorm: two-component binary64 arithmetic, no heap scratch.
+ * All intermediate values use a conservative range; reject the whole row
+ * otherwise, so the existing scaled normalization handles exceptional inputs.
+ * No implicit contraction or reassociation. The explicit residual FMA is
+ * available in software and through the architecture-specific entry point. */
+typedef struct { double hi, lo; } norm64_dd;
+#define NORM64_INLINE static inline __attribute__((always_inline))
+NORM64_INLINE norm64_dd norm64_sum2(double a,double b) {
+    double s=a+b, v=s-a;
+    return (norm64_dd){s,(a-(s-v))+(b-v)};
+}
+NORM64_INLINE norm64_dd norm64_add(norm64_dd a,norm64_dd b) {
+    norm64_dd s=norm64_sum2(a.hi,b.hi);
+    return norm64_sum2(s.hi,s.lo+a.lo+b.lo);
+}
+NORM64_INLINE norm64_dd norm64_neg(norm64_dd a) { return (norm64_dd){-a.hi,-a.lo}; }
+NORM64_INLINE norm64_dd norm64_d(double x) { return (norm64_dd){x,0}; }
+#define NORM64_FN(prefix,name) prefix##name
+#define NORM64_FAMILY(ATTR,P) \
+ATTR NORM64_INLINE norm64_dd NORM64_FN(P,mul)(norm64_dd a,norm64_dd b) { \
+    double p=a.hi*b.hi; \
+    return norm64_sum2(p,fma(a.hi,b.hi,-p)+a.hi*b.lo+a.lo*b.hi+a.lo*b.lo); \
+} \
+ATTR NORM64_INLINE norm64_dd NORM64_FN(P,divide)(norm64_dd a,norm64_dd b) { \
+    double q=a.hi/b.hi; \
+    norm64_dd r=norm64_add(a,norm64_neg(NORM64_FN(P,mul)(norm64_d(q),b))); \
+    return norm64_sum2(q,(r.hi+r.lo)/b.hi); \
+} \
+ATTR NORM64_INLINE norm64_dd NORM64_FN(P,root)(norm64_dd a) { \
+    double q=sqrt(a.hi); \
+    return norm64_sum2(q,(fma(-q,q,a.hi)+a.lo)/(2*q)); \
+}
+#define NORM64_KERNEL(ATTR,P,NAME,T) \
+ATTR int NAME(const T *x,const T *g,const T *b,T *out,T *hat,T *inv, \
+        int64_t n,int64_t xs,int64_t gs,int64_t bs,double eps) { \
+    const double limit=0x1p450, tiny=0x1p-450; \
+    if (!(eps>=tiny && eps<=limit)) return 0; \
+    double anchor=x[0]; \
+    if (!isfinite(anchor)) return 0; \
+    norm64_dd mean=norm64_d(0); \
+    for (int64_t j=0;j<n;j++) { \
+        double v=x[j*xs]; \
+        if (!isfinite(v)) return 0; \
+        norm64_dd a=norm64_sum2(v,-anchor); \
+        if (!isfinite(a.hi)||fabs(a.hi)>limit || \
+            (a.hi!=0 && fabs(a.hi)<tiny)) return 0; \
+        mean=norm64_add(mean,a); \
+    } \
+    mean=NORM64_FN(P,divide)(mean,norm64_d((double)n)); \
+    norm64_dd var=norm64_d(0); \
+    for (int64_t j=0;j<n;j++) { \
+        norm64_dd a=norm64_add(norm64_sum2(x[j*xs],-anchor),norm64_neg(mean)); \
+        var=norm64_add(var,NORM64_FN(P,mul)(a,a)); \
+    } \
+    var=norm64_add(NORM64_FN(P,divide)(var,norm64_d((double)n)),norm64_d(eps)); \
+    if (!(var.hi>0 && isfinite(var.hi))) return 0; \
+    norm64_dd inverse=NORM64_FN(P,divide)(norm64_d(1),NORM64_FN(P,root)(var)); \
+    T roundedInv=(T)(inverse.hi+inverse.lo); \
+    if (!isfinite(roundedInv)) return 0; \
+    for (int64_t j=0;j<n;j++) { \
+        norm64_dd a=norm64_add(norm64_sum2(x[j*xs],-anchor),norm64_neg(mean)); \
+        norm64_dd z=NORM64_FN(P,mul)(a,inverse); \
+        norm64_dd v=norm64_add(NORM64_FN(P,mul)(z,norm64_d(g[j*gs])),norm64_d(b[j*bs])); \
+        T zh=(T)(z.hi+z.lo), y=(T)(v.hi+v.lo); \
+        if (!isfinite(zh) || !isfinite(y)) return 0; \
+        if (hat) hat[j]=zh; \
+        out[j]=y; \
+    } \
+    if (inv) *inv=roundedInv; \
+    return 1; \
+}
+/* FP32 operands have 24 significand bits. Widen every load and
+ * the two passes to binary64; keep compensated reductions, and round
+ * only the three stored tensors. F64 has a separate residual kernel. */
+NORM64_INLINE void norm64_accumulate(double *s,double *c,double x) {
+    double t=*s+x;
+    *c += fabs(*s)>=fabs(x) ? (*s-t)+x : (x-t)+*s;
+    *s=t;
+}
+#define NORM64_WIDE_F32(ATTR,NAME) \
+ATTR int NAME(const float *x,const float *g,const float *b,float *out,float *hat,float *inv, \
+        int64_t n,int64_t xs,int64_t gs,int64_t bs,double eps) { \
+    double anchor=x[0], sum=0, correction=0; \
+    if (!isfinite(anchor)) return 0; \
+    for (int64_t j=0;j<n;j++) { \
+        double v=x[j*xs]; if (!isfinite(v)) return 0; \
+        norm64_accumulate(&sum,&correction,v-anchor); \
+    } \
+    double mean=(sum+correction)/(double)n; sum=0; correction=0; \
+    for (int64_t j=0;j<n;j++) { \
+        double a=((double)x[j*xs]-anchor)-mean; \
+        norm64_accumulate(&sum,&correction,a*a); \
+    } \
+    double inverse=1/sqrt((sum+correction)/(double)n+eps); \
+    float roundedInv=(float)inverse; if (!isfinite(roundedInv)) return 0; \
+    for (int64_t j=0;j<n;j++) { \
+        double z=(((double)x[j*xs]-anchor)-mean)*inverse; \
+        float zh=(float)z, y=(float)fma(z,(double)g[j*gs],(double)b[j*bs]); \
+        if (!isfinite(zh) || !isfinite(y)) return 0; \
+        if (hat) { hat[j]=zh; } out[j]=y; \
+    } \
+    if (inv) { *inv=roundedInv; } return 1; \
+}
+NORM64_FAMILY(,portable_)
+NORM64_WIDE_F32(,nml_norm_precise_f32)
+NORM64_KERNEL(,portable_,nml_norm_precise_f64,double)
+#if defined(__x86_64__)
+#define NORM64_FMA_TARGET __attribute__((target("avx2,fma")))
+NORM64_FAMILY(NORM64_FMA_TARGET,x86_)
+NORM64_WIDE_F32(NORM64_FMA_TARGET,nml_norm_fma_f32)
+NORM64_KERNEL(NORM64_FMA_TARGET,x86_,nml_norm_fma_f64,double)
+#endif

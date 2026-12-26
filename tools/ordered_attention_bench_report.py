@@ -1260,8 +1260,239 @@ def summarize_forward_bench(path):
             peak_bytes_cumulative=max(int(r["peak_bytes"]) for reps in g.values() for r in reps.values())))
     return dict(schema=1,scope="Synthetic two-block d256 GQA LM, n32, forward predict and SUM CE backward, matching tgpAccurateResidual. Four warmups and twelve paired alternating reps. Peak is context-accounted cumulative high-water, not per-policy memory or RSS. No accuracy reference on synthetic model; use fixture prototype report.",geometries=rows)
 
+def summarize_lot64(path,mode):
+    import csv
+    import json
+    import math
+    import statistics as stat
+    from collections import defaultdict
+    from decimal import Decimal as D, localcontext
+    from pathlib import Path
+
+    def read(path):
+        return json.loads(Path(path).read_text())
+
+    def dec(xs):
+        return [D.from_float(float(x)) for x in xs]
+
+    def metric(got, ref):
+        assert len(got) == len(ref) > 0
+        values = dec(got)
+        assert all(x.is_finite() for x in values) and all(x.is_finite() for x in ref)
+        err = [abs(a-b) for a,b in zip(values,ref)]
+        return dict(count=len(err),mae=str(sum(err)/len(err)),max_abs=str(max(err)),
+                    worst_index=max(range(len(err)),key=err.__getitem__))
+
+    def raw_norm(path):
+        rows = read(path)
+        seen=set()
+        out=[]
+        with localcontext() as ctx:
+            ctx.prec=85
+            for r in rows:
+                w,n=r["width"],r["rows"]
+                tag=(r["dtype"],w)
+                assert tag not in seen and n==17 and len(r["x"])==w*n
+                seen.add(tag)
+                x,g,b=map(dec,(r["x"],r["gamma"],r["beta"]))
+                assert len(g)==len(b)==w
+                eps=dec([r["epsilon"]])[0]
+                ref=[]
+                for i in range(n):
+                    vals=x[i*w:(i+1)*w]
+                    m=sum(vals)/w
+                    inv=1/(sum((v-m)**2 for v in vals)/w+eps).sqrt()
+                    ref.extend((v-m)*inv*ga+be for v,ga,be in zip(vals,g,b))
+                out.append(dict(dtype=tag[0],width=w,
+                                standard=metric(r["standard"],ref),precise=metric(r["precise"],ref)))
+            assert seen=={(dt,w) for dt in ("f32","f64") for w in (1,3,7,17,65,257,1025)}
+            aggregate={}
+            for dt in ("f32","f64"):
+                subset=[x for x in out if x["dtype"]==dt]
+                result={}
+                for arm in ("standard","precise"):
+                    n=sum(r[arm]["count"] for r in subset)
+                    result[arm]=dict(count=n,mae=str(sum(D(r[arm]["mae"])*r[arm]["count"] for r in subset)/n),
+                                     max_abs=str(max(D(r[arm]["max_abs"]) for r in subset)))
+                # The fixed synthetic suite must not regress in aggregate; no
+                # claim that each coefficient or complete network improves.
+                assert D(result["precise"]["mae"])<=D(result["standard"]["mae"])
+                assert D(result["precise"]["max_abs"])<=D(result["standard"]["max_abs"])
+                aggregate[dt]=result
+        return dict(schema=1,scope="Decimal85 direct population variance and affine on actual binary inputs; unrounded reference, 17 rows per width",geometries=out,aggregate=aggregate)
+
+    def lm(path):
+        fixtures={x["name"]:x for x in read("tests/fixtures/typed_transformer.json")}
+        base={(x["name"],x["dtype"]):x for x in read(path)}
+        affine={(x["name"],x["dtype"]):x for x in read(path+".forward.json")}
+        candidates={}
+        for x in read(path+".norm64.json"):
+            key=(x["name"],x["dtype"],x["affine"])
+            assert key not in candidates
+            candidates[key]=x
+        expected={(name,dt) for name in fixtures for dt in ("f32","f64")}
+        assert set(base)==set(affine)==expected
+        assert set(candidates)=={(*k,a) for k in expected for a in (False,True)}
+        try:
+            import torch
+            from typed_transformer_oracle import torch_reference
+        except ImportError as exc:
+            torch_info={"status":"unavailable","reason":str(exc)}
+            py={}
+        else:
+            torch.set_num_threads(1)
+            py={}
+            failures=[]
+            for name,dt in sorted(expected):
+                try:py[name,dt]=torch_reference(fixtures[name],torch.float32 if dt=="f32" else torch.float64)
+                except (RuntimeError,NotImplementedError,AttributeError,TypeError) as exc:failures.append(dict(case=name,dtype=dt,reason=str(exc)))
+            torch_info=dict(status="measured" if not failures else "partial" if py else "unavailable",version=torch.__version__,threads=1,failures=failures)
+        out=[]
+        with localcontext() as ctx:
+            ctx.prec=85
+            for key in sorted(expected):
+                name,dt=key
+                b=base[key]
+                arms={"standard":dict(logits=b["output"],loss=b["loss"],grads=b["accurateResidualGradients"]),
+                      "affine":affine[key],"norm":candidates[(*key,False)],"both":candidates[(*key,True)]}
+                if key in py:
+                    a=py[key]
+                    arms["torch"]=dict(logits=a["output"],loss=a["loss"],grads=a["grads"])
+                oracle=fixtures[name]["oracle"]
+                for a in arms.values():assert set(a["grads"])==set(oracle["grads"])
+                for field,values in [("logits",oracle["output"]),("loss",[oracle["loss"]])]+[("grad:"+k,v) for k,v in oracle["grads"].items()]:
+                    entry=dict(case=name,dtype=dt,key=field)
+                    for label,a in arms.items():
+                        got=a["grads"][field[5:]] if field.startswith("grad:") else [a["loss"]] if field=="loss" else a["logits"]
+                        entry[label]=metric(got,dec(values))
+                    out.append(entry)
+        site_rows=[]
+        seen=set()
+        with localcontext() as ctx:
+            ctx.prec=85
+            for obs in read(path+".sites64.json"):
+                name,dt,site=obs["name"],obs["dtype"],obs["site"]
+                assert (name,dt) in expected and 1<=site<=2*len(fixtures[name]["blocks"])+1
+                assert (name,dt,site) not in seen;seen.add((name,dt,site))
+                ref=fixtures[name]["oracle"]
+                assert set(obs["grads"])==set(ref["grads"])
+                fields=[("logits",obs["logits"],ref["output"]),("loss",[obs["loss"]],[ref["loss"]])]
+                fields += [("grad:"+k,obs["grads"][k],v) for k,v in ref["grads"].items()]
+                for key,got,values in fields:
+                    site_rows.append(dict(case=name,dtype=dt,site=site,key=key,metric=metric(got,dec(values))))
+            assert seen=={(name,dt,i) for name,dt in expected for i in range(1,2*len(fixtures[name]["blocks"])+2)}
+        return dict(schema=1,scope="Four forward policies and single normalization sites, all Nim arms tgpAccurateResidual, same frozen fixture. Oracle rounded binary64 as lot63. Torch single thread if installed.",torch=torch_info,outputs=out,sites=site_rows)
+
+    def stages(path):
+        conf={x["name"]:x["config"] for x in read("tests/fixtures/typed_transformer.json")}
+        rows=read(path)
+        out=[]
+        seen=set()
+        with localcontext() as ctx:
+            ctx.prec=85
+            for x in rows:
+                tag=(x["name"],x["policy"],x["key"])
+                assert tag not in seen
+                seen.add(tag)
+                q,k,v,y,stats,scale,dy=x["inputs"]
+                b,h,n,w=q["shape"]
+                _,g,m,vw=v["shape"]
+                _,_,_,kw=k["shape"]
+                assert kw==w and dy["shape"]==y["shape"] and h%g==0
+                qp,kp,vp,yp,sp,s,gy=[dec(z["values"]) for z in (q,k,v,y,stats,scale,dy)]
+                a=x["outputs"][0]
+                assert a["shape"][1]==7 and len(a["values"])==a["shape"][0]*7
+                actual=defaultdict(list);reference=defaultdict(list)
+                coords=set()
+                c=conf[x["name"]]
+                for i in range(0,len(a["values"]),7):
+                    row,j,score,prod,p,delta,ds=a["values"][i:i+7]
+                    assert row==int(row) and j==int(j)
+                    row,j=int(row),int(j)
+                    assert 0<=row<b*h*n and 0<=j<m and (row,j) not in coords
+                    coords.add((row,j))
+                    batch,head,pos=row//(h*n),(row//n)%h,row%n
+                    if c["causal"]:
+                        hi=m-n+pos+1
+                        lo=max(0,hi-c["window"]) if c["window"] else 0
+                        assert lo<=j<hi
+                    group=batch*g+head//(h//g)
+                    sd,dd,pp,pr,dsd=dec([score,delta,p,prod,ds])
+                    exact_score=sum(qp[row*w+z]*kp[(group*m+j)*w+z] for z in range(w))*s[0]
+                    exact_delta=sum(gy[row*vw+z]*yp[row*vw+z] for z in range(vw))
+                    exact_prod=sum(gy[row*vw+z]*vp[(group*m+j)*vw+z] for z in range(vw))
+                    exact_p=(sd-sp[row*2]).exp()/sp[row*2+1]
+                    for label,obs,ref in (("score",score,exact_score),("delta",delta,exact_delta),("probability",p,exact_p)):
+                        actual[label].append(obs);reference[label].append(ref)
+                    if p!=0:
+                        actual["dP"].append(prod);reference["dP"].append(exact_prod)
+                        actual["dS"].append(ds);reference["dS"].append(pp*(pr-dd)*s[0])
+                expected=sum((min(m,m-n+i+1) if not c["window"] else min(c["window"],m-n+i+1)) if c["causal"] else m for i in range(n))*b*h
+                assert len(coords)==expected
+                for label in actual:
+                    out.append(dict(case=tag[0],policy=tag[1],key=tag[2],stage=label,local=metric(actual[label],reference[label])))
+        assert len(rows)>0 and all(x["stage"] in ("score","delta","probability","dP","dS") for x in out)
+        return dict(schema=1,scope="Diagnostic replay of the actual shared backward helpers, not timing trace. Decimal85 local error on frozen inputs; delta repeated per visible key; dP/dS skipped if p=0.",outputs=out)
+
+    def timings(path,mode):
+        groups=defaultdict(dict)
+        for r in csv.DictReader(Path(path).open(newline="")):
+            if mode=="tuner":
+                keys=("dtype","seed","queries","keys","width","groups","threads","window","causal")
+                arm=int(r["policy"]);rep=int(r["rep"]);assert 0<=arm<6 and 0<=rep<116
+                assert int(r["failures"])==0 and 0<=int(r["staging_bytes"])<=4*1024*1024
+                if arm in (2,3) and int(r["arms"]):assert int(r["arms"])==2 and int(r["completed"])<=12
+            elif mode=="norm-bench":
+                keys=("dtype","rows","width","threads","capture")
+                arm=int(r["policy"]);rep=int(r["rep"]);assert arm in (0,1) and 0<=rep<12
+            else:
+                keys=("dtype","threads","d","hidden","context","layers","heads","kv_heads","vocab","mode")
+                arm=int(r["accurate_forward"]);rep=int(r["rep"]);assert 0<=arm<4 and 0<=rep<12
+            tag=tuple(r[k] for k in keys)
+            assert (arm,rep) not in groups[tag]
+            ms=float(r["ms"]);assert math.isfinite(ms) and ms>0
+            groups[tag][arm,rep]=r
+        result=[]
+        for tag,rs in groups.items():
+            na,nr=(6,116) if mode=="tuner" else (2,12) if mode=="norm-bench" else (4,12)
+            assert set(rs)=={(i,j) for i in range(na) for j in range(nr)}
+            ms=lambda i,j:float(rs[i,j]["ms"])
+            pairs=lambda a,b,js:stat.median(ms(a,i)/ms(b,i) for i in js) if js else None
+            row=dict(zip(keys,tag))
+            if mode=="tuner":
+                for a in range(4):
+                    arms=int(rs[a,0]["arms"])
+                    assert arms in ((0,3,6) if a<2 else (0,2))
+                    assert all(int(rs[a,i]["arms"])==arms for i in range(nr))
+                    if arms:
+                        for i in range(6*arms):
+                            r=rs[a,i]
+                            assert r["phase"]==("jtpWarmup" if i<arms else "jtpSample")
+                            assert int(r["completed"])==i+1 and 0<=int(r["executed"])<arms
+                        assert all(int(rs[a,i]["completed"])==6*arms for i in range(6*arms,nr))
+                        assert int(rs[a,nr-1]["rechecks"])>=1
+                    else:assert all(rs[a,i]["phase"]=="jtpBypass" for i in range(nr))
+                settled=[i for i in range(nr) if all(rs[a,i]["phase"] in ("jtpSettled","jtpBypass") for a in range(4))]
+                row.update(stream_speedup=pairs(0,2,list(range(nr))),cold_12_speedup=pairs(0,2,list(range(12))),
+                           settled_speedup=pairs(0,2,settled),settled_count=len(settled),
+                           fixed_aa_median_abs_log=stat.median(abs(math.log(ms(4,i)/ms(5,i))) for i in range(nr)),
+                           adaptive_aa_median_abs_log=stat.median(abs(math.log(ms(0,i)/ms(1,i))) for i in range(nr)),
+                           anchor_aa_median_abs_log=stat.median(abs(math.log(ms(2,i)/ms(3,i))) for i in range(nr)),
+                           final=[{k:int(rs[a,nr-1][k]) for k in ("arms","completed","chosen","rechecks","failures")} for a in range(4)])
+            else:
+                row.update(median_ms=[stat.median(ms(a,i) for i in range(nr)) for a in range(na)],
+                           paired_slowdown=[pairs(a,0,list(range(nr))) for a in range(na)],
+                           cumulative_peak_bytes=max(int(r["peak_bytes"]) for r in rs.values()))
+            result.append(row)
+        assert len(result)=={"tuner":16,"norm-bench":108,"lm-bench":12}[mode],len(result)
+        return dict(schema=1,mode=mode,scope="Paired alternating order; raw timing, no speed gate. Context peak is cumulative high-water, not RSS or marginal allocation.",geometries=result)
+
+    r={"raw":raw_norm,"lm":lm,"stages":stages}.get(mode)
+    return r(path) if r else timings(path,mode)
+
 if __name__=="__main__":
-    report=((lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"),lot63=True)) if len(sys.argv)==4 and sys.argv[3] in ("--lot63-f32","--lot63-f64","--lot63-f32-quick","--lot63-f64-quick") else
+    report=((lambda path:summarize_lot64(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot64-raw","--lot64-lm","--lot64-stages","--lot64-tuner","--lot64-norm-bench","--lot64-lm-bench") else
+            (lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"),lot63=True)) if len(sys.argv)==4 and sys.argv[3] in ("--lot63-f32","--lot63-f64","--lot63-f32-quick","--lot63-f64-quick") else
             (lambda path:summarize_lot62(path,sys.argv[3].split("-")[3],quick=sys.argv[3].endswith("-quick"))) if len(sys.argv)==4 and sys.argv[3] in ("--lot62-f32","--lot62-f64","--lot62-f32-quick","--lot62-f64-quick") else
             summarize_lot61 if sys.argv[3:]==["--lot61"] else
             (lambda path:summarize_lot61(path,quick=True)) if sys.argv[3:]==["--lot61-quick"] else
