@@ -5,6 +5,20 @@ import ../dispatch
 import std/[monotimes,times,hashes]
 import ../../runtime/[execution_context,thread_state]
 
+# Kernel-side verification cache, separate from the public uncached probe.
+# Bounded slots per requested ISA per calling thread. Override changes
+# select a verified slot; raw TLS values are never trusted as capabilities.
+# As for process dispatch, assume stable CPU/OS feature support across
+# the process's allowed execution domain. No allocation or locks.
+var kernelIsaKnown {.threadvar.}: array[CpuIsa,bool]
+var kernelIsaResolved {.threadvar.}: array[CpuIsa,CpuIsa]
+
+proc cachedKernelIsa*(requested: CpuIsa): CpuIsa =
+  if not kernelIsaKnown[requested]:
+    kernelIsaResolved[requested] = resolveForcedIsa(requested)
+    kernelIsaKnown[requested] = true
+  kernelIsaResolved[requested]
+
 type
   OrderedKernel* = proc(dst, broadcast, lanes: pointer;
       k, broadcastStep, kStep, laneStep, dstStep: int64;
@@ -38,7 +52,7 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
 
 proc orderedDispatch*(mode: OrderedMode): OrderedDispatch =
   # Contexts normally resolve hardware before installing their TLS override.
-  # Revalidate once per eligible operation, including raw TLS test overrides.
+  # Reuse a verified slot for each requested ISA, including raw TLS overrides.
   # Never probe or dispatch inside K. Unsupported compilers remain scalar.
   when not defined(nimmlForceScalar):
     let isa = cachedKernelIsa(activeIsa())

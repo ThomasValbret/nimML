@@ -1,6 +1,7 @@
 ## Runtime-dispatched ordered attention tiles. Strict scalar fallback remains
 ## in typed_attention. Dispatch is resolved outside parallel worker closures.
 import ../dispatch
+from ./ordered_contract import cachedKernelIsa
 
 type
   AttentionScoreKernel* = proc(outp,q,k:pointer;count,width,keyStep:int64;

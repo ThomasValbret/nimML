@@ -235,9 +235,7 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
   # high-precision reference on this synthetic model.
   let d=if decodeSmall:decodeWidth else:256
   let hidden=d*3 div 2;const vocab=128
-  let n=if decodeSmall:
-    (if compareNormIsa and d<=128:136 else:64)
-    else:32
+  let n=if not decodeSmall:32 elif compareNormIsa and d<=128:136 else:64
   const dtype=(when F is float64:"f64" else:"f32")
   const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
   proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false;legacyNorm=false;preferNarrow=false):TypedLanguageModel[F] =
@@ -848,8 +846,9 @@ proc lot64Norm[F:SomeFloat](_:typedesc[F]) =
 
 proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F];boundary=false) =
   const dt=(when F is float64:"f64" else:"f32")
-  let widths=if boundary: @[3,16,17,65,257,513,1023,1024,1025,1026]
-             else: @[1,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025]
+  let widths =
+    if boundary: @[3,16,17,65,257,513,1023,1024,1025,1026]
+    else: @[1,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025]
   let rows=if boundary: @[1,7,8,9,10,16,32,64] else: @[1,2,4,8,9]
   # End-to-end raw API: preallocation checks, dispatch, context and output
   #/cache allocations included. Four arms = two repeats of each policy;
@@ -925,8 +924,10 @@ proc lot66Isa[F:SomeFloat](seed:int;_:typedesc[F]) =
   withContext(ctx):
     for w in [16,17,31,32,33,63,64,65,127,128,129,257,513,1023,1024,1025,1026]:
       var wide,narrow:AccurateNormKernel
-      withContext(wideCtx):wide=accurateNormKernel(F is float64,w,true)
-      withContext(narrowCtx):narrow=accurateNormKernel(F is float64,w,true)
+      withContext(wideCtx):
+        wide=accurateNormKernel(F is float64,w,true)
+      withContext(narrowCtx):
+        narrow=accurateNormKernel(F is float64,w,true)
       doAssert wide!=nil and narrow!=nil and wide!=narrow
       let x=patterned([1,w],seed,F);let g=patterned([w],seed+3,F);let b=patterned([w],seed+13,F)
       let y=emptyOf[F]([1,w]);let hat=emptyOf[F]([1,w]);let inv=emptyOf[F]([1])
