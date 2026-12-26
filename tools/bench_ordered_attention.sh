@@ -57,6 +57,11 @@ case "${1:-forward}" in
     python3 tools/ordered_attention_bench_report.py "$out/lot59.csv" "$out/lot59-summary.json" --lot59
     nimml_proof_copy 3 "$out/lot59.csv" lot59-cpu.csv
     nimml_proof_copy 3 "$out/lot59-summary.json" lot59-cpu-summary.json ;;
+  lot61)
+    "$out/bench" --lot61 | tee "$out/lot61.csv"
+    nimml_proof_copy 3 "$out/lot61.csv" lot61-cpu.csv
+    python3 tools/ordered_attention_bench_report.py "$out/lot61.csv" "$out/lot61-summary.json" --lot61
+    nimml_proof_copy 3 "$out/lot61-summary.json" lot61-cpu-summary.json ;;
   lot60)
     "$out/bench" --lot60 | tee "$out/lot60.csv"
     nimml_proof_copy 3 "$out/lot60.csv" lot60-cpu.csv

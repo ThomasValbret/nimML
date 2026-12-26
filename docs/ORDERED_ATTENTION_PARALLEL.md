@@ -260,3 +260,68 @@ unrounded reference and separates cross-entropy local error from forward
 propagation using the observed binary64 logits. Other stage differences do
 not establish local operator causality. No throughput threshold is used as
 a correctness gate.
+
+## Lot 61: mask-aware staging, ordered delta, ranked challengers
+
+Campaign 1554 (Omnitest run `run-20261226T020812-47ada30a47eb189d`)
+validated all eight commands at the first attempt, with identical FP32/64
+attention and Transformer observation hashes to campaign 1553. The native
+tail control wins all 36 matched fixed comparisons (median 1.319x);
+the joint/native stream versus the historical scalar-tail stream wins all
+18 geometries (median 1.433x). At identical native tails the joint policy
+alone is nearly neutral (median 1.002x on 12 eligible geometries).
+PyTorch default/math SDPA, taking the faster median, is beaten on 17 of 18
+saved-forward VJPs (median 3.391x); the FP64 31-token single-thread MHA
+geometry is the exception. These are host-specific measurements, not
+whole-model training speed or claims about a particular PyTorch kernel.
+
+The split producer no longer clears unobservable masked probabilities.
+Row staging stores only the active key interval; pair staging stores its
+pair-aligned hull, zeroing only partner lanes outside that interval.
+Entirely masked tile visits are skipped. The consumer already visits
+exactly the corresponding single-key interval or two-key union. This
+preserves the original accumulation order, wave cap, ownership, barrier,
+stride handling and NaN/Inf checks. The `backwardDenseStaging=true`
+diagnostic retains the historical full initialization and traversal.
+`stagingProbabilityWrites` counts logical probability element stores
+(including old row initialization), not cache misses, writeback traffic or
+physical DRAM bytes; `producerTiles` and `producerEmptyTiles` count visits.
+The allocation cap itself is unchanged. For bounds qualification,
+`-d:nimmlAttentionPoisonStaging` fills both reused buffers with NaNs
+before every wave, to expose any accidental masked read; it is not included
+in performance builds.
+
+For contiguous upstream rows with Dv=64/128, reuse the existing strict
+native one-active-lane tail microkernel for delta = dot(dY,Y).
+No reassociation, FMA, precision change or new ISA requirement is allowed;
+nonfinite candidates replay the historical scaled dot. Noncontiguous
+upstream rows and the diagnostic `backwardScalarDelta=true` retain the
+scalar path; disabling native tails also disables this delta path.
+`deltaNativeRows` and `deltaReplayRows` are separate telemetry, and a
+replayed calibration trial is excluded. No forward arithmetic is modified.
+
+The default joint calibration now orders challengers by median of cold
+paired ratios, strongest initially observed alternatives first. A bounded
+visited set ensures every nonincumbent is eventually challenged, rather
+than permanently excluding an initially slow arm. Initial 18/36 calls,
+eight calls per probe, hysteresis, failure fallback and the production
+64-settled-call interval are unchanged. `tbtJointCyclic` retains lot-60
+challenger order and `tbtLegacy` the independent tuner. Diagnostic
+staging/delta/tuning configurations have separate calibration keys.
+
+`bash tools/bench_ordered_attention.sh lot61` validates 24 FP32/64
+geometries, including square causal 31 through 1024, rectangular and
+noncausal masks, offset windows of 1/17, odd sizes, MQA/GQA/MHA and
+1/4/8 threads. Nine rotating measurements after two warmups compare
+fixed dense/sparse row and pair layouts and scalar/native group delta on
+each admitted native ISA. Eight joint-eligible geometries compare three
+auto policies over 36 initial and 34 stream calls with diagnostic recheck
+interval 9, including at least two probes. The report independently checks
+expected writes, tile counts, arm/probe coverage, ranking of the first
+challenger, and bitwise VJP parity on every call. The same saved-forward
+PyTorch comparison uses nine samples for the settled square auto subset.
+The original lot-59/60 benchmark modes explicitly request their historical
+staging, scalar delta and (where appropriate) cyclic joint policy.
+The full CSV and derived summary are depth-3 proofs. No speed gate:
+logical work reductions need not yield lower latency on every geometry,
+and the new defaults still require native host performance qualification.

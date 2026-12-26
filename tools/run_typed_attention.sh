@@ -21,7 +21,7 @@ trap publish_proof EXIT
 flags=(--hints:off --path:src --threads:on --mm:atomicArc --passL:-lm)
 case "$profile" in
   release) flags+=(-d:release --passC:-O3) ;;
-  bounds) flags+=(--boundChecks:on --overflowChecks:on --rangeChecks:on) ;;
+  bounds) flags+=(-d:nimmlAttentionPoisonStaging --boundChecks:on --overflowChecks:on --rangeChecks:on) ;;
   scalar) flags+=(-d:release -d:nimmlForceScalar --passC:-O3) ;;
   sanitize)
     flags+=(-d:release --passC:-O1 --passC:-fsanitize=address,undefined
