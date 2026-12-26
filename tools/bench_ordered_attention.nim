@@ -230,14 +230,15 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
     for ctx in contexts:ctx.shutdown()
 
 proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false;
-    decodeSmall=false;decodeWidth=256;decodeSeed=17) =
+    decodeSmall=false;decodeWidth=256;decodeSeed=17;compareNormIsa=false) =
   # Larger than the Decimal fixtures; performance only, no claim of
   # high-precision reference on this synthetic model.
   let d=if decodeSmall:decodeWidth else:256
-  let hidden=d*3 div 2;const vocab=128;let n=if decodeSmall:64 else:32
+  let hidden=d*3 div 2;const vocab=128
+  let n=if not decodeSmall:32 elif compareNormIsa and d<=128:136 else:64
   const dtype=(when F is float64:"f64" else:"f32")
   const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
-  proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false;legacyNorm=false):TypedLanguageModel[F] =
+  proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false;legacyNorm=false;preferNarrow=false):TypedLanguageModel[F] =
     let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
     var salt=if decodeSmall:decodeSeed else:0
     proc param(key:string;shape:openArray[int];gamma=false):TypedParameter =
@@ -257,18 +258,19 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
         q:aff(p&".q",d,d),k:aff(p&".k",d,d div 2),v:aff(p&".v",d,d div 2),
         outProj:aff(p&".o",d,d),ffIn:aff(p&".up",d,hidden),ffOut:aff(p&".down",hidden,d)))
     let emb=param("emb",[vocab,d])
-    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward,accurateForwardNorm=accurateNorm,legacyPreciseNormKernel=legacyNorm),
+    newTypedLanguageModel(typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=policy,accurateForwardAffine=accurateForward,accurateForwardNorm=accurateNorm,legacyPreciseNormKernel=legacyNorm,preferAvx2Norm32=preferNarrow),
       n,emb,blocks,norm("final"),typedAffine(emb,param("head.b",[vocab])),F,tieEmbeddings=true)
   var input,target:seq[int]
   for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
   let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
   if decodeSmall:
-    let models=[build(tgpAccurateResidual,accurateNorm=true,legacyNorm=true),
-                build(tgpAccurateResidual,accurateNorm=true)]
+    let models=[build(tgpAccurateResidual,accurateNorm=true,legacyNorm=not compareNormIsa),
+                build(tgpAccurateResidual,accurateNorm=true,preferNarrow=compareNormIsa)]
     for threads in [1,4,8]:
       let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
       withContext(ctx):
-        for prefix in [8,32]:
+        let prefixes=if compareNormIsa and d<=128: @[8,32,128] else: @[8,32]
+        for prefix in prefixes:
           var reference:seq[TensorOf[F]]
           for rep in -2..<12:
             for j in 0..<4:
@@ -842,13 +844,16 @@ proc lot64Norm[F:SomeFloat](_:typedesc[F]) =
                   ord(capture),",",i,",",rep,",",ms,",",ctx.memoryPeakUsed
         ctx.shutdown()
 
-proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F]) =
+proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F];boundary=false) =
   const dt=(when F is float64:"f64" else:"f32")
-  const widths=[1,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025]
+  let widths =
+    if boundary: @[3,16,17,65,257,513,1023,1024,1025,1026]
+    else: @[1,3,4,7,8,15,16,17,31,32,33,63,64,65,127,128,129,257,513,1025]
+  let rows=if boundary: @[1,7,8,9,10,16,32,64] else: @[1,2,4,8,9]
   # End-to-end raw API: preallocation checks, dispatch, context and output
   #/cache allocations included. Four arms = two repeats of each policy;
   # balance every position in each four-repetition block.
-  for n in [1,2,4,8,9]:
+  for n in rows:
     for w in widths:
       let x=patterned([n,w],seed,F);let g=patterned([w],seed+3,F);let beta=patterned([w],seed+13,F)
       for threads in [1,4,8]:
@@ -869,6 +874,7 @@ proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F]) =
                 if rep>=0:echo "api,",dt,",",seed,",",n,",",w,",",threads,",",ord(capture),",",backendAuto,",",ctx.isa,",",
                   arm,",",rep,",",iters,",",ms,",",ctx.memoryPeakUsed
         ctx.shutdown()
+  if boundary:return
   # Low-level native kernel timings: no API, validation or allocation in
   # the timed interval. Include forced hardware-backed ISA controls.
   for backend in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
@@ -907,7 +913,77 @@ proc lot65Small[F:SomeFloat](seed:int;_:typedesc[F]) =
                 arm,",",rep,",",iters,",",ms,",",ctx.memoryPeakUsed
     ctx.shutdown()
 
-if paramCount()==2 and paramStr(1)=="--lot65-small":
+# Lot66 direct, paired ISA comparison. Both pointers are verified outside
+# the timing interval. No context switches or dispatch inside native calls.
+proc lot66Isa[F:SomeFloat](seed:int;_:typedesc[F]) =
+  const dt=(when F is float64:"f64" else:"f32")
+  if resolveBackend(backendAuto)!=isaAvx512Fma or resolveBackend(backendAvx2)!=isaAvx2Fma:return
+  let wideCtx=newExecutionContext(threads=1,backend=backendAvx512)
+  let narrowCtx=newExecutionContext(threads=1,backend=backendAvx2)
+  let ctx=newExecutionContext(threads=1,memoryLimit=128*1024*1024)
+  withContext(ctx):
+    for w in [16,17,31,32,33,63,64,65,127,128,129,257,513,1023,1024,1025,1026]:
+      var wide,narrow:AccurateNormKernel
+      withContext(wideCtx):
+        wide=accurateNormKernel(F is float64,w,true)
+      withContext(narrowCtx):
+        narrow=accurateNormKernel(F is float64,w,true)
+      doAssert wide!=nil and narrow!=nil and wide!=narrow
+      let x=patterned([1,w],seed,F);let g=patterned([w],seed+3,F);let b=patterned([w],seed+13,F)
+      let y=emptyOf[F]([1,w]);let hat=emptyOf[F]([1,w]);let inv=emptyOf[F]([1])
+      let reference=emptyOf[F]([1,w]);let refHat=emptyOf[F]([1,w]);let refInv=emptyOf[F]([1])
+      let iters=max(16,min(4096,32768 div w))
+      doAssert wide(x.basePtr,g.basePtr,b.basePtr,reference.basePtr,refHat.basePtr,refInv.basePtr,w.int64,1,1,1,1e-5)==1
+      for capture in [false,true]:
+        let hp=if capture:cast[pointer](hat.basePtr) else:nil
+        let ip=if capture:cast[pointer](inv.basePtr) else:nil
+        for rep in -4..<12:
+          for j in 0..<4:
+            let arm=(j+rep+4+seed) mod 4
+            let kernel=if arm>=2:narrow else:wide
+            let start=getMonoTime()
+            for k in 0..<iters:
+              doAssert kernel(x.basePtr,g.basePtr,b.basePtr,y.basePtr,hp,ip,w.int64,1,1,1,1e-5)==1
+            let ms=elapsed(start)/float64(iters)
+            exactNormBits(y,reference)
+            if capture:exactNormBits(hat,refHat);exactNormBits(inv,refInv)
+            if rep>=0:echo "isa,",dt,",",seed,",1,",w,",1,",ord(capture),",",backendAuto,",",ctx.isa,",",
+              arm,",",rep,",",iters,",",ms,",",ctx.memoryPeakUsed
+  wideCtx.shutdown();narrowCtx.shutdown();ctx.shutdown()
+
+# Direct repeated verification cost (warm verified cache vs actual probe).
+# The first call is not a claim about cold-start latency.
+proc lot66Dispatch(seed:int) =
+  let isa=resolveBackend(backendAuto)
+  let expected=resolveForcedIsa(isa)
+  doAssert cachedKernelIsa(isa)==expected
+  const iters=512
+  for rep in -4..<12:
+    for j in 0..<4:
+      let arm=(j+rep+4+seed) mod 4
+      let start=getMonoTime()
+      for k in 0..<iters:
+        if arm>=2:doAssert cachedKernelIsa(isa)==expected
+        else:doAssert resolveForcedIsa(isa)==expected
+      let ms=elapsed(start)/float64(iters)
+      if rep>=0:echo "dispatch,none,",seed,",1,0,1,0,",backendAuto,",",isa,",",
+        arm,",",rep,",",iters,",",ms,",0"
+
+if paramCount()==2 and paramStr(1)=="--lot66-norm":
+  let seed=parseInt(paramStr(2))
+  echo "phase,dtype,seed,rows,width,threads,capture,backend,isa,arm,rep,iters,ms,peak_bytes"
+  lot65Small(seed,float32,boundary=true)
+  lot65Small(seed,float64,boundary=true)
+  lot66Isa(seed,float32)
+  lot66Isa(seed,float64)
+  lot66Dispatch(seed)
+elif paramCount()==2 and paramStr(1)=="--lot66-decode":
+  let seed=parseInt(paramStr(2))
+  echo "dtype,seed,threads,width,prefix,arm,rep,ms,peak_bytes"
+  for width in [64,128,256,512]:
+    benchLanguage(float32,decodeSmall=true,decodeWidth=width,decodeSeed=seed,compareNormIsa=true)
+    benchLanguage(float64,decodeSmall=true,decodeWidth=width,decodeSeed=seed,compareNormIsa=true)
+elif paramCount()==2 and paramStr(1)=="--lot65-small":
   let seed=parseInt(paramStr(2))
   echo "phase,dtype,seed,rows,width,threads,capture,backend,isa,arm,rep,iters,ms,peak_bytes"
   lot65Small(seed,float32)

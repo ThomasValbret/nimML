@@ -1,6 +1,7 @@
 ## Runtime-dispatched ordered attention tiles. Strict scalar fallback remains
 ## in typed_attention. Dispatch is resolved outside parallel worker closures.
 import ../dispatch
+from ./ordered_contract import cachedKernelIsa
 
 type
   AttentionScoreKernel* = proc(outp,q,k:pointer;count,width,keyStep:int64;
@@ -119,7 +120,7 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
 
 proc orderedAttentionDispatch*(wide:bool; requested=activeIsa()):OrderedAttentionDispatch =
   when not defined(nimmlForceScalar):
-    let isa=resolveForcedIsa(requested)
+    let isa=cachedKernelIsa(requested)
     when defined(amd64) and (defined(gcc) or defined(clang)):
       if isa==isaAvx512Fma:
         return OrderedAttentionDispatch(isa:isa,lanes:(if wide:8 else:16),
