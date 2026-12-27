@@ -209,6 +209,61 @@ ACC_KERNEL(,nml_accurate_neon_f32,float,d2,u2,f2,2,f32,FMA2)
 ACC_KERNEL(,nml_accurate_neon_f64,double,d2,u2,d2,2,f64,FMA2)
 #endif
 
+/* One activation row, contiguous output lanes. Share a single broadcast
+ * across G adjacent vectors per K step. G=2 on 16-register AVX2, G=4 on
+ * AVX512 and AArch64. Unaligned loads are exact; the caller owns all G*L
+ * complete outputs. No padding or temporary weight panel. Bit 63 is valid.
+ * Keep the same STEP and explicit product residual as the matrix kernels. */
+#define ACC_PRODUCT_plain(V,va,vb,prod,corr) ACC_PRODUCT_f64(V,va,vb,prod,corr)
+#define RESIDUAL_plain(V,va,vb,prod,corr,FMA) (void)0
+#if defined(__clang__)
+#define GEMV_UNROLL _Pragma("clang loop unroll(full)")
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#define GEMV_UNROLL _Pragma("GCC unroll 4")
+#else
+#define GEMV_UNROLL
+#endif
+#define GEMV_KERNEL(ATTR,NAME,T,V,U,F,L,G,MODE,FMA) \
+ATTR uint64_t NAME(T *out,const T *x,const T *w,int64_t k,int64_t xs,int64_t ws,int add) { \
+    V sum[G]={{0}},corr[G]={{0}}; \
+    if(add) for(int g=0;g<G;g++){ \
+        V init; for(int l=0;l<L;l++) init[l]=out[g*L+l]; \
+        STEP(V,U,sum[g],corr[g],init); \
+    } \
+    for(int64_t p=0;p<k;p++){ \
+        F va; for(int l=0;l<L;l++) va[l]=x[p*xs]; \
+        const T *row=w+p*ws; \
+        GEMV_UNROLL \
+        for(int g=0;g<G;g++){ \
+            F vb; memcpy(&vb,row+g*L,sizeof(vb)); \
+            V prod; CAT2(ACC_PRODUCT_,MODE)(V,va,vb,prod,corr[g]); \
+            STEP(V,U,sum[g],corr[g],prod); \
+            CAT2(RESIDUAL_,MODE)(V,va,vb,prod,corr[g],FMA); \
+        } \
+    } \
+    uint64_t mask=0; \
+    for(int g=0;g<G;g++){ \
+        V value=sum[g]+corr[g]; \
+        for(int l=0;l<L;l++){ \
+            T rounded=(T)value[l]; \
+            if(isfinite(rounded)){out[g*L+l]=rounded; mask|=UINT64_C(1)<<(g*L+l);} \
+        } \
+    } \
+    return mask; \
+}
+#define GEMV_FAMILY(ATTR,P,SV,SU,V,U,F,L,G,FMA) \
+GEMV_KERNEL(ATTR,CAT2(P,_f32),float,SV,SU,SV,2*L,G,plain,FMA) \
+GEMV_KERNEL(ATTR,CAT2(P,_f64),double,V,U,V,L,G,plain,FMA) \
+GEMV_KERNEL(ATTR,CAT2(P,_wide),float,V,U,F,L,G,f32,FMA) \
+GEMV_KERNEL(ATTR,CAT2(P,_residual),double,V,U,V,L,G,f64,FMA)
+
+#if defined(__x86_64__)
+GEMV_FAMILY(ACC_A2,nml_gemv_avx2,sf8,su8,d4,u4,f4,4,2,FMA4)
+GEMV_FAMILY(ACC_A5,nml_gemv_avx512,sf16,su16,d8,u8,f8,8,4,FMA8)
+#elif defined(__aarch64__)
+GEMV_FAMILY(,nml_gemv_neon,sf4,su4,d2,u2,f2,2,4,FMA2)
+#endif
+
 /* Row-local LayerNorm: two-component binary64 arithmetic, no heap scratch.
  * All intermediate values use a conservative range; reject the whole row
  * otherwise, so the existing scaled normalization handles exceptional inputs.

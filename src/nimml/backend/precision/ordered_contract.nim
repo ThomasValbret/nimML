@@ -85,13 +85,29 @@ type
     kernel*: StrictTileKernel
     lanes*: int
     isa*: CpuIsa
+  StrictGemvKernel* = proc(dst,x,w:pointer; k,xs,ws:int64; add:cint):uint64
+    {.cdecl,gcsafe,raises:[].}
+  StrictGemvDispatch* = object
+    kernel*: StrictGemvKernel
+    vectors*: int
 
 when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     (defined(gcc) or defined(clang)):
   template tileDeclaration(name: untyped) =
     proc name(dst,broadcast,lanes: pointer;
       k,rs,bs,ks,ls,os,ol: int64; rows,add: cint): uint64 {.importc,cdecl,gcsafe,raises: [].}
+  template gemvDeclaration(name:untyped) =
+    proc name(dst,x,w:pointer; k,xs,ws:int64; add:cint):uint64
+      {.importc,cdecl,gcsafe,raises:[].}
   when defined(amd64):
+    gemvDeclaration(nml_gemv_avx2_f32)
+    gemvDeclaration(nml_gemv_avx2_f64)
+    gemvDeclaration(nml_gemv_avx2_wide)
+    gemvDeclaration(nml_gemv_avx2_residual)
+    gemvDeclaration(nml_gemv_avx512_f32)
+    gemvDeclaration(nml_gemv_avx512_f64)
+    gemvDeclaration(nml_gemv_avx512_wide)
+    gemvDeclaration(nml_gemv_avx512_residual)
     tileDeclaration(nml_strict_avx2_f32)
     tileDeclaration(nml_strict_avx2_f64)
     tileDeclaration(nml_accurate_avx2_f32)
@@ -101,6 +117,10 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     tileDeclaration(nml_accurate_avx512_f32)
     tileDeclaration(nml_accurate_avx512_f64)
   else:
+    gemvDeclaration(nml_gemv_neon_f32)
+    gemvDeclaration(nml_gemv_neon_f64)
+    gemvDeclaration(nml_gemv_neon_wide)
+    gemvDeclaration(nml_gemv_neon_residual)
     tileDeclaration(nml_strict_neon_f32)
     tileDeclaration(nml_strict_neon_f64)
     tileDeclaration(nml_accurate_neon_f32)
@@ -130,6 +150,28 @@ proc strictTileDispatch*(wide: bool; accurate=false; requested=activeIsa()): Str
                   else:
                      (if wide:nml_strict_neon_f64 else:nml_strict_neon_f32)))
   StrictTileDispatch(isa:isaScalar)
+
+proc strictGemvDispatch*(wide,accurate:bool; requested:CpuIsa):StrictGemvDispatch =
+  ## Match the selected tile ISA, including any verified tuner override.
+  when not defined(nimmlForceScalar) and (defined(gcc) or defined(clang)):
+    template choose(n:int; f32,f64,widen,residual:untyped):untyped =
+      StrictGemvDispatch(vectors:n,kernel:
+        (if accurate: (if wide:residual else:widen)
+         else: (if wide:f64 else:f32)))
+    when defined(amd64):
+      case cachedKernelIsa(requested)
+      of isaAvx512Fma:
+        return choose(4,nml_gemv_avx512_f32,nml_gemv_avx512_f64,
+          nml_gemv_avx512_wide,nml_gemv_avx512_residual)
+      of isaAvx2Fma:
+        return choose(2,nml_gemv_avx2_f32,nml_gemv_avx2_f64,
+          nml_gemv_avx2_wide,nml_gemv_avx2_residual)
+      else: discard
+    elif defined(arm64) or defined(aarch64):
+      if cachedKernelIsa(requested)==isaNeon:
+        return choose(4,nml_gemv_neon_f32,nml_gemv_neon_f64,
+          nml_gemv_neon_wide,nml_gemv_neon_residual)
+  StrictGemvDispatch(vectors:1)
 
 # Online tuning of real calls. Each initiating thread owns a bounded cache;
 # no allocation, locks, synthetic work, user-data inspection or extra VJP.

@@ -268,14 +268,14 @@ proc withTypedReads*[F: SomeFloat](parameters: openArray[TypedParameter];
       r.owner = nil
 
 proc readParameterMatmul*[F: SomeFloat](r: TypedRead[F]; x: TensorOf[F];
-    transposeWeight = false; accurateProducts=false): TensorOf[F] =
+    transposeWeight = false; accurateProducts=false; gemv:TypedGemvPolicy=tgvLegacy): TensorOf[F] =
   ## Existing ordered SIMD/strided contraction, no full weight copy.
   let p = checkedRead(r)
   if p.dims.len != 2: fail("typed matmul: parameter must be a matrix")
   let w = (when F is float64: p.value.f64 else: p.value.f32)
   let weights=if transposeWeight:unsafeTranspose(w) else:w
-  if accurateProducts:matmulProductAccurate(x,weights)
-  else:matmulAs(x,weights,F,F,F)
+  if accurateProducts:matmulProductAccurate(x,weights,gemv)
+  else:matmulAs(x,weights,F,F,F,gemv)
 
 proc readParameterRows*[F: SomeFloat](r: TypedRead[F];
     ids: openArray[TokenId]): TensorOf[F] =

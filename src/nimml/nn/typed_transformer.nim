@@ -5,6 +5,7 @@ import std/[math, tables, json, algorithm]
 import ../core/[tensor, dtype, token_ids, autograd]
 import ../ops/[typed_reduce, typed_normalization, typed_attention, typed_logits]
 import ../backend/precision/ordered_attention
+export TypedGemvPolicy
 import ../optim/typed_optimizer
 import ../data/rng
 
@@ -31,6 +32,7 @@ type
     extendPreciseNormRows*:bool ## opt-in row-local SIMD beyond eight rows
     accurateForwardNorm*:bool ## opt-in row-local precise forward LayerNorm
     accurateForwardNormSite*:int ## 0=all, 1..2*blocks in execution order; LM final=2*blocks+1
+    forwardGemv*:TypedGemvPolicy ## one-row affine execution only; no VJP policy change
     accurateForwardAffine*:bool ## opt-in product-residual contractions in forward; bias add unchanged
   TypedAffineSpec* = object
     weight*, bias*: TypedParameter ## bias optional
@@ -115,7 +117,7 @@ when defined(nimmlForwardProfile):
       pfMatmul, pfBias, pfFinite, pfModel, pfReadScope
     TypedForwardSample* = object
       calls*, nanoseconds*:int64
-      nativeCalls*, nativeCells*, scalarCells*, replayedCells*, tileTasks*:int64
+      nativeCalls*, nativeCells*, scalarCells*, replayedCells*, tileTasks*, blockedCells*:int64
       isaCalls*:array[CpuIsa,int64]
   const TypedForwardAffinePhases* = {pfQkv,pfOut,pfFfIn,pfFfOut,pfHead}
   var forwardProfile {.threadvar.}:array[TypedForwardPhase,TypedForwardSample]
@@ -137,6 +139,7 @@ when defined(nimmlForwardProfile):
       inc forwardProfile[phase].scalarCells,int64(receipt.scalarCells)
       inc forwardProfile[phase].replayedCells,int64(receipt.replayedCells)
       inc forwardProfile[phase].tileTasks,int64(receipt.tileTasks)
+      inc forwardProfile[phase].blockedCells,int64(receipt.blockedCells)
 
 template profileValue(phase,expression:untyped):untyped =
   when defined(nimmlForwardProfile):
@@ -165,11 +168,13 @@ func finite[F:SomeFloat](x:F):bool {.inline.} =
 proc typedTransformerConfig*(d,heads,hidden:int; kvHeads=0; causal=true;
     window=0; epsilon=1e-5; ropeBase=10000.0;
     activation=tfaGelu;gradientAccumulation=tgaCompensated;gradientProducts=tgpRounded;
-    accurateForwardAffine=false;accurateForwardNorm=false;accurateForwardNormSite=0;attentionBackwardTuning=tbtAdaptive;legacyPreciseNormKernel=false;preferAvx2Norm32=false;extendPreciseNormRows=false):TypedTransformerConfig =
+    accurateForwardAffine=false;accurateForwardNorm=false;accurateForwardNormSite=0;attentionBackwardTuning=tbtAdaptive;legacyPreciseNormKernel=false;preferAvx2Norm32=false;extendPreciseNormRows=false;
+    forwardGemv=tgvLegacy):TypedTransformerConfig =
   TypedTransformerConfig(d:d,heads:heads,kvHeads:(if kvHeads==0:heads else:kvHeads),
     hidden:hidden,causal:causal,window:window,epsilon:epsilon,ropeBase:ropeBase,
     activation:activation,gradientAccumulation:gradientAccumulation,gradientProducts:gradientProducts,
-    accurateForwardAffine:accurateForwardAffine,accurateForwardNorm:accurateForwardNorm,accurateForwardNormSite:accurateForwardNormSite,attentionBackwardTuning:attentionBackwardTuning,legacyPreciseNormKernel:legacyPreciseNormKernel,preferAvx2Norm32:preferAvx2Norm32,extendPreciseNormRows:extendPreciseNormRows)
+    accurateForwardAffine:accurateForwardAffine,accurateForwardNorm:accurateForwardNorm,accurateForwardNormSite:accurateForwardNormSite,attentionBackwardTuning:attentionBackwardTuning,legacyPreciseNormKernel:legacyPreciseNormKernel,preferAvx2Norm32:preferAvx2Norm32,extendPreciseNormRows:extendPreciseNormRows,
+    forwardGemv:forwardGemv)
 
 proc checkedConfig[F:SomeFloat](c:TypedTransformerConfig; _:typedesc[F]) =
   when not (F is float32 or F is float64):
@@ -285,7 +290,7 @@ proc residual[F:SomeFloat](a,b:TensorOf[F]):TensorOf[F] =
 
 proc affine[F:SomeFloat](m:TypedTransformer[F];r:seq[TypedRead[F]]; s:Affine;x:TensorOf[F];
     operatorTrace:ptr seq[TypedOperatorAdjoint[F]]=nil):TensorOf[F] =
-  result=profileValue(pfMatmul,readParameterMatmul(r[s.w],x,s.transpose,accurateProducts=m.cfg.accurateForwardAffine))
+  result=profileValue(pfMatmul,readParameterMatmul(r[s.w],x,s.transpose,accurateProducts=m.cfg.accurateForwardAffine,gemv=m.cfg.forwardGemv))
   if s.b>=0:
     profileVoid(pfBias):
       addParameterBias(r[s.b],result)
@@ -900,7 +905,7 @@ proc typedLanguageCheckpoint*[F:SomeFloat](m:TypedLanguageModel[F];o:TypedOptimi
   result= %*{"schema":"nimml-typed-language/v1","dtype":ord(dtypeOf(F)),
     "config":{"d":c.d,"heads":c.heads,"kvHeads":c.kvHeads,"hidden":c.hidden,
       "causal":c.causal,"window":c.window,"epsilon":c.epsilon,"ropeBase":c.ropeBase,
-      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts),"accurateForwardAffine":c.accurateForwardAffine,"accurateForwardNorm":c.accurateForwardNorm,"accurateForwardNormSite":c.accurateForwardNormSite,"legacyPreciseNormKernel":c.legacyPreciseNormKernel,"preferAvx2Norm32":c.preferAvx2Norm32,"extendPreciseNormRows":c.extendPreciseNormRows,"attentionBackwardTuning":ord(c.attentionBackwardTuning)},"maxTokens":m.maxTokens,
+      "activation":ord(c.activation),"gradientAccumulation":ord(c.gradientAccumulation),"gradientProducts":ord(c.gradientProducts),"forwardGemv":ord(c.forwardGemv),"accurateForwardAffine":c.accurateForwardAffine,"accurateForwardNorm":c.accurateForwardNorm,"accurateForwardNormSite":c.accurateForwardNormSite,"legacyPreciseNormKernel":c.legacyPreciseNormKernel,"preferAvx2Norm32":c.preferAvx2Norm32,"extendPreciseNormRows":c.extendPreciseNormRows,"attentionBackwardTuning":ord(c.attentionBackwardTuning)},"maxTokens":m.maxTokens,
     "embedding":key(m.embedding),"blocks":blocks,"finalNorm":nor(m.finalNorm),
     "head":aff(m.head),"tied":m.head.transpose,"optimizer":typedSnapshot(o)}
 
@@ -931,6 +936,9 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let gp=if c.hasKey("gradientProducts"):field(c,"gradientProducts",{JInt}).getInt(-1) else:ord(tgpRounded)
   if gp<ord(low(TypedGradientProducts)) or gp>ord(high(TypedGradientProducts)):
     invalid("typed LM checkpoint gradient products")
+  let gv=if c.hasKey("forwardGemv"):field(c,"forwardGemv",{JInt}).getBiggestInt() else:ord(tgvLegacy)
+  if gv<ord(low(TypedGemvPolicy)) or gv>ord(high(TypedGemvPolicy)):
+    invalid("invalid typed LM forward GEMV policy")
   let af=if c.hasKey("accurateForwardAffine"):field(c,"accurateForwardAffine",{JBool}).getBool() else:false
   let an=if c.hasKey("accurateForwardNorm"):field(c,"accurateForwardNorm",{JBool}).getBool() else:false
   let lk=if c.hasKey("legacyPreciseNormKernel"):field(c,"legacyPreciseNormKernel",{JBool}).getBool() else:false
@@ -943,7 +951,8 @@ proc restoreTypedLanguageCheckpoint*[F:SomeFloat](j:JsonNode;_:typedesc[F]):
   let cfg=TypedTransformerConfig(d:c["d"].getInt(),heads:c["heads"].getInt(),
     kvHeads:c["kvHeads"].getInt(),hidden:c["hidden"].getInt(),causal:c["causal"].getBool(),
     window:c["window"].getInt(),epsilon:c["epsilon"].getFloat(),ropeBase:c["ropeBase"].getFloat(),
-    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp),accurateForwardAffine:af,accurateForwardNorm:an,accurateForwardNormSite:ns,attentionBackwardTuning:TypedAttentionBackwardTuning(at),legacyPreciseNormKernel:lk,preferAvx2Norm32:narrow,extendPreciseNormRows:extended)
+    activation:TypedFfnActivation(act),gradientAccumulation:TypedGradientAccumulation(ga),gradientProducts:TypedGradientProducts(gp),accurateForwardAffine:af,accurateForwardNorm:an,accurateForwardNormSite:ns,attentionBackwardTuning:TypedAttentionBackwardTuning(at),legacyPreciseNormKernel:lk,preferAvx2Norm32:narrow,extendPreciseNormRows:extended,
+    forwardGemv:TypedGemvPolicy(gv))
   checkedConfig(cfg,F)
   let o=restoreTypedOptimizer(field(j,"optimizer",{JObject}))
   var byKey=initTable[string,TypedParameter]()
