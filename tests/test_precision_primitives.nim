@@ -679,3 +679,126 @@ proc strictInnerAndPartial[F:SomeFloat](_:typedesc[F]) =
 strictInnerAndPartial(float32)
 strictInnerAndPartial(float64)
 echo "PASS strict tile inner-axis partition and partial register tiles"
+
+# One row with offsets, a negative lhs feature stride, a group boundary,
+# exceptional lanes in distant tasks (including mask bit 63), a full single
+# vector and a scalar tail. Compare the actual result, not a checksum.
+import nimml/parallel/pool
+import nimml/backend/precision/ordered_contract
+
+proc qualifyGemv[F:SomeFloat](_:typedesc[F]) =
+  const k=257
+  const n=575
+  let buf=emptyOf[F]([1,2*k+1])
+  let x=unsafeTensorOf(buf.unsafeStorage,[1,k],[2*k+1,-2],2*k)
+  let storage=emptyOf[F]([k,n+1])
+  let w=unsafeSlice(storage,1,1,n+1)
+  let trans=emptyOf[F]([n,k])
+  let peak=when F is float32: F(3.0e38) else: F(1.0e308)
+  let eps=F(pow(2.0,(when F is float32: -13.0 else: -27.0)))
+  for p in 0..<k:
+    buf.basePtr[2*k-2*p]=case p
+      of 0: F(1)+eps
+      of 1: F(-1)
+      of 2..4: F(1)
+      else: F((p*17) mod 53-26)/F(23)
+    for j in 0..<n:
+      var v=F((p*41+j*13) mod 97-48)/F(19)
+      if j==0:v=if p==0: F(1)-eps elif p==1: F(1) else: F(0)
+      if j==2:v=if p in 2..3: peak elif p==4: -peak else: F(0)
+      if j==63 and p==k-1:v=F(Inf)
+      if j==511 and p==5:v=F(NaN)
+      if j==n-1 and p==k-1:v=F(-Inf)
+      w.basePtr[p*(n+1)+j]=v
+      trans.basePtr[j*k+p]=v
+  let reverseW=unsafeTensorOf(storage.unsafeStorage,[k,n],[n+1,-1],n)
+  let reverseK=unsafeTensorOf(storage.unsafeStorage,[k,n],[-(n+1),1],(k-1)*(n+1)+1)
+  let refCtx=newExecutionContext(threads=1,backend=backendScalar)
+  var checked=0
+  template same(a,b:untyped) =
+    when F is float32: identical32(a,b)
+    else: identical(a,b)
+  for weights in [w,trans.transpose,reverseW,reverseK]:
+    let contiguous=weights.strides[1]==1
+    for mode in 0..2:
+      let add=mode==1
+      let accurate=mode==2
+      let initial=emptyOf[F]([1,n])
+      for j in 0..<n:initial.basePtr[j]=F(j mod 13-6)/F(11)
+      var reference=initial.to(F)
+      withContext(refCtx):
+        if accurate: reference=matmulProductAccurate(x,weights)
+        else: matmulIntoAs(reference,x,weights,F,F,add)
+      if weights.strides==w.strides and not add:
+        same(reference.basePtr[0],(if accurate: -eps*eps else: F(0)))
+        same(reference.basePtr[2],peak) # finite sum after overflow replay
+      for be in [backendAuto,backendAvx2,backendAvx512,backendNeon]:
+        if be!=backendAuto and resolveBackend(be)==isaScalar:continue
+        let ctx=newExecutionContext(threads=4,backend=be)
+        withContext(ctx):
+          for policy in TypedGemvPolicy:
+            let guarded=emptyOf[F]([1,n+2])
+            guarded.basePtr[0]=F(-17);guarded.basePtr[n+1]=F(29)
+            var y=unsafeTensorOf(guarded.unsafeStorage,[1,n],[n,1],1)
+            for j in 0..<n:y.basePtr[j]=initial.basePtr[j]
+            resetTensorAllocationCount()
+            if accurate: y=matmulProductAccurate(x,weights,gemv=policy)
+            else: matmulIntoAs(y,x,weights,F,F,add,gemv=policy)
+            let stats=lastTypedContractionStats()
+            doAssert tensorAllocationCount()==ord(accurate)
+            doAssert guarded.basePtr[0]==F(-17) and guarded.basePtr[n+1]==F(29)
+            doAssert stats.nativeCells+stats.scalarCells==n
+            let dispatch=strictTileDispatch(F is float64,accurate,ctx.isa)
+            if dispatch.kernel!=nil:
+              let lanes=strictTileDispatch(F is float64,accurate,stats.isa).lanes
+              let width=lanes*strictGemvDispatch(F is float64,accurate,stats.isa).vectors
+              let blocked=contiguous and policy in {tgvBlocked,tgvAdaptive}
+              doAssert stats.blockedCells==(if blocked:n-n mod width else:0)
+              doAssert stats.nativeCells>0 and stats.replayedCells>=2
+              doAssert stats.scalarCells==n mod lanes+stats.replayedCells
+              doAssert stats.tileTasks in 1..4
+              let parallel=policy in {tgvParallel,tgvAdaptive} and (lanes<16 or not contiguous)
+              doAssert (stats.tileTasks>1)==parallel
+            else:
+              doAssert stats.nativeCells==0 and stats.blockedCells==0
+            for j in 0..<n:same(reference.basePtr[j],y.basePtr[j])
+            inc checked
+        ctx.shutdown()
+  refCtx.shutdown()
+  # Output alias validation still precedes every fast path.
+  rejectTensor:matmulIntoAs(unsafeTensorOf(storage.unsafeStorage,[1,n],[n,1],1),x,w,F,F,gemv=tgvAdaptive)
+  echo "PASS GEMV bits, tails, add, scaled replay, strides ",dtypeName(dtypeOf(F))," cases=",checked
+
+proc gemvBudget[F:SomeFloat](_:typedesc[F]) =
+  let ctx=newExecutionContext(threads=4)
+  withContext(ctx):
+    let a=onesOf[F]([1,512])
+    let b=onesOf[F]([512,512])
+    for budget in [1,2,4]:
+      withThreadBudget(budget):
+        let y=matmulAs(a,b,F,F,F,gemv=tgvAdaptive)
+        let st=lastTypedContractionStats()
+        if st.nativeCells>0:
+          let limit=if st.isa==isaAvx512Fma and F is float32:2 else:4
+          doAssert st.tileTasks==min(budget,limit) and st.blockedCells==512
+        for j in 0..<512:doAssert y.basePtr[j]==F(512)
+    # A worker's nested contraction must remain serial even on a large tile.
+    parallelForChunks(2,proc(lo,hi:int) {.gcsafe.} =
+      for task in lo..<hi:
+        let y=matmulProductAccurate(a,b,gemv=tgvAdaptive)
+        doAssert lastTypedContractionStats().tileTasks<=1
+        doAssert y.basePtr[task]==F(512))
+    for (m,k,n) in [(1,127,129),(1,128,128),(2,512,256),(1,0,256),(1,256,0)]:
+      let x=onesOf[F]([m,k]);let weights=onesOf[F]([k,n])
+      let y=matmulAs(x,weights,F,F,F,gemv=tgvAdaptive)
+      let st=lastTypedContractionStats()
+      if m!=1 or k*n<16384:doAssert st.blockedCells==0
+      doAssert st.tileTasks<=1
+      for i in 0..<y.numel:doAssert y.basePtr[i]==F(k)
+  ctx.shutdown()
+  echo "PASS GEMV budget, nested submission, admission controls ",dtypeName(dtypeOf(F))
+
+qualifyGemv(float32)
+qualifyGemv(float64)
+gemvBudget(float32)
+gemvBudget(float64)

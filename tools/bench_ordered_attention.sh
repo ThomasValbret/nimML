@@ -8,7 +8,7 @@ nimml_proof_init
 out=build/ordered-attention/bench
 mkdir -p "$out"
 case "${1:-}" in
-  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode|lot67-norm|lot67-lm|lot67-profile)
+  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode|lot67-norm|lot67-lm|lot67-profile|lot68-gemv|lot68-lm|lot68-profile)
     publish_lot64_proof() {
       local status=$?
       trap - EXIT
@@ -97,6 +97,49 @@ if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace || "${1:-}" == lot64-tr
   for kind in stage bias operator; do
     nimml_proof_copy 3 "$out/$lot-$kind-trace.json" "$lot-$kind-trace.json"
   done
+  exit 0
+fi
+if [[ "${1:-}" == lot68-gemv || "${1:-}" == lot68-lm || "${1:-}" == lot68-profile ]]; then
+  mode="$1"
+  seed="${2:-17}"
+  [[ "$seed" =~ ^[0-9]{1,6}$ ]]
+  label="$mode-$seed"
+  flags=()
+  prefix=
+  if [[ "$mode" == lot68-profile ]]; then
+    flags=(-d:nimmlForwardProfile)
+    prefix=profile-
+  fi
+  exe="$out/${prefix}bench"
+  "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release "${flags[@]}" --passC:-O3 --passL:-lm \
+    "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" "--nimcache:$out/${prefix}cache" "-o:$exe" tools/bench_ordered_attention.nim
+  report_gemv() {
+    local kind="$1" file="$out/$1-$seed"
+    nimml_proof_copy 3 "$file.csv" "$kind-$seed-cpu.csv"
+    python3 tools/ordered_attention_bench_report.py "$file.csv" "$file-summary.json" "--$kind"
+    nimml_proof_copy 3 "$file-summary.json" "$kind-$seed-cpu-summary.json"
+    echo "$kind seed=$seed rows=$(( $(wc -l < "$file.csv") - 1 ))"
+  }
+  if [[ "$mode" == lot68-gemv ]]; then
+    "$exe" --lot68-pool "$seed" > "$out/lot68-pool-$seed.csv"
+    report_gemv lot68-pool
+    "$exe" --lot68-gemv "$seed" > "$out/$label.csv"
+  else
+    # Fresh process per shape/product family bounds tuner occupancy. Compile
+    # once, and never append to a previous run's unvalidated CSV.
+    : > "$out/$label.csv"
+    for width in 128 256 512 768; do
+      for accurate in 0 1; do
+        echo "$mode seed=$seed d=$width accurate=$accurate"
+        "$exe" "--$mode" "$seed" "$width" "$accurate" > "$out/$label-part.csv"
+        if [[ ! -s "$out/$label.csv" ]]; then
+          head -1 "$out/$label-part.csv" >> "$out/$label.csv"
+        fi
+        tail -n +2 "$out/$label-part.csv" >> "$out/$label.csv"
+      done
+    done
+  fi
+  report_gemv "$mode"
   exit 0
 fi
 # Keep instrumentation out of the binary used for latency comparisons.

@@ -328,6 +328,18 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
       let opt=newTypedOptimizer(typedAdamWConfig(),extended.parameters)
       var ck=extended.typedLanguageCheckpoint(opt)
       doAssert restoreTypedLanguageCheckpoint(ck,F).model.config.extendPreciseNormRows
+      doAssert ck["config"]["forwardGemv"].getInt(-1)==ord(tgvLegacy)
+      for policy in TypedGemvPolicy:
+        ck["config"]["forwardGemv"] = %ord(policy)
+        let restored=restoreTypedLanguageCheckpoint(ck,F)
+        doAssert restored.model.config.forwardGemv==policy
+        let saved=typedLanguageCheckpoint(restored.model,restored.optimizer)
+        doAssert saved["config"]["forwardGemv"].getInt(-1)==ord(policy)
+      for bad in [%true, %(-1), %(ord(high(TypedGemvPolicy))+1)]:
+        ck["config"]["forwardGemv"]=bad
+        reject:discard restoreTypedLanguageCheckpoint(ck,F)
+      ck["config"].delete("forwardGemv")
+      doAssert restoreTypedLanguageCheckpoint(ck,F).model.config.forwardGemv==tgvLegacy
       ck["config"].delete("extendPreciseNormRows")
       doAssert not restoreTypedLanguageCheckpoint(ck,F).model.config.extendPreciseNormRows
       ck["config"]["extendPreciseNormRows"] = %1
@@ -559,6 +571,72 @@ for i in 0..1:
     " native max=",gradNativeMax[i]," compensated max=",gradMax[i]
 for i in 0..1:echo "FP",(if i==0:32 else:64)," values: ",counts[i],", max abs error: ",maxima[i]
 if paramCount()>0:writeFile(paramStr(1),$obs & "\n")
+
+# A real one-token graph large enough to hit both new paths. Odd FFN and
+# tied head exercise the scalar tail and the transposed-weight fallback.
+proc gemvLanguageParity[F:SomeFloat](_:typedesc[F]) =
+  const d=128
+  const hidden=2055
+  const vocab=131
+  let dt=dtypeOf(F)
+  let pp=parameterPrecision(dt,dt,dt,dt,dt)
+  proc model(policy:TypedGemvPolicy; accurate:bool):TypedLanguageModel[F] =
+    var salt=17
+    proc param(key:string; dims:openArray[int]; scale=false):TypedParameter =
+      inc salt
+      let x=emptyOf[F](dims)
+      for i in 0..<x.numel:
+        x.basePtr[i]=F((i*37+salt*13) mod 113-56)/F(719)+F(ord(scale))
+      newTypedParameter(key,x,pp)
+    proc norm(name:string):TypedNormSpec =
+      typedNorm(param(name&".gamma",[d],true),param(name&".beta",[d]))
+    proc proj(name:string; a,b:int):TypedAffineSpec =
+      typedAffine(param(name&".w",[a,b]),param(name&".b",[b]))
+    let blk=TypedTransformerBlockSpec(norm1:norm("n1"),norm2:norm("n2"),
+      q:proj("q",d,d),k:proj("k",d,d div 2),v:proj("v",d,d div 2),
+      outProj:proj("o",d,d),ffIn:proj("up",d,hidden),ffOut:proj("down",hidden,d))
+    let emb=param("emb",[vocab,d])
+    let cfg=typedTransformerConfig(d,4,hidden,kvHeads=2,gradientProducts=tgpAccurateResidual,
+      accurateForwardNorm=true,accurateForwardAffine=accurate,forwardGemv=policy)
+    newTypedLanguageModel(cfg,16,emb,[blk],norm("final"),typedAffine(emb),F,tieEmbeddings=true)
+  proc exact(a,b:TensorOf[F]) =
+    doAssert a.shape==b.shape and a.isContiguous and b.isContiguous
+    doAssert equalMem(a.basePtr,b.basePtr,a.numel*sizeof(F))
+  let ctx=newExecutionContext(threads=4,memoryLimit=128*1024*1024)
+  var cells=0
+  withContext(ctx):
+    for accurate in [false,true]:
+      let a=model(tgvLegacy,accurate)
+      let b=model(tgvAdaptive,accurate)
+      let x=newTypedGenerationSession(a,16,pageSize=2)
+      let y=newTypedGenerationSession(b,16,pageSize=2)
+      exact(x.appendTypedTokens([2,4,6]),y.appendTypedTokens([2,4,6]))
+      for tok in [7,11,0,130]:
+        let reference=x.appendTypedTokens([tok])
+        when defined(nimmlForwardProfile):resetTypedForwardProfile()
+        exact(reference,y.appendTypedTokens([tok]))
+        when defined(nimmlForwardProfile):
+          let phases=lastTypedForwardProfile()
+          if phases[pfFfIn].nativeCalls>0:
+            doAssert phases[pfFfIn].blockedCells>0 and phases[pfFfIn].tileTasks>1
+            doAssert phases[pfHead].blockedCells==0
+      doAssert x.sessionTokens==y.sessionTokens
+      let ids=tokenIds([1,1],[9])
+      let target=tokenIds([1,1],[3])
+      let l=a.accumulateLanguageLoss(ids,target)
+      let r=b.accumulateLanguageLoss(ids,target)
+      doAssert l.accepted and r.accepted and l.sumLoss==r.sumLoss
+      exact(l.logits,r.logits)
+      let ap=a.parameters;let bp=b.parameters
+      doAssert ap.len==bp.len
+      for i in 0..<ap.len:
+        let g=ap[i].gradientAs(F)
+        exact(g,bp[i].gradientAs(F))
+        inc cells,g.numel
+  ctx.shutdown()
+  echo "PASS GEMV tied LM, chunk/decode, one-token logits/loss/gradient bits ",dtypeName(dt)," cells=",cells
+gemvLanguageParity(float32)
+gemvLanguageParity(float64)
 
 proc productWitness[F:SomeFloat](_:typedesc[F]) =
   let m=33;let n=35;let k=17

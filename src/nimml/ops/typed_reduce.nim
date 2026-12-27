@@ -11,6 +11,10 @@ when defined(gcc) or defined(clang):
   {.localPassC: "-ffp-contract=off -fno-fast-math".}
 
 type
+  TypedGemvPolicy* = enum
+    ## Execution only, for homogeneous (1,K) x (K,N) contractions.
+    ## The middle two policies isolate each change for qualification.
+    tgvLegacy, tgvBlocked, tgvParallel, tgvAdaptive
   TypedMoments*[F] = object
     count*: int
     mean*, variance*: F # population variance (ddof=0)
@@ -19,6 +23,7 @@ type
     ## promise. Native cells = finite SIMD results; replayed cells = fallback.
     isa*: CpuIsa
     nativeCells*, scalarCells*, replayedCells*: int
+    blockedCells*: int ## cells attempted by multi-vector GEMV, including replay
     nativeF16Conversion*: bool
     tileTasks*: int ## logical independent tile ranges; 1 = serial
     tuning*:OrderedTuneStats
@@ -261,9 +266,19 @@ const strictTileWork = 16384.0 # avoid dispatch/closure overhead for tiny contra
 const strictParallelWork = 1048576.0 # complete-cell work, never split K
 const strictWorkPerTask = 262144.0
 
+proc gemvTaskCap(work:float64; lanes,n,elementBytes:int; strided:bool):int =
+  # Estimate cost in vector iterations (ISA and product mode determine lanes).
+  # A strided head gathers its lanes. Bound submission overhead even for
+  # narrow vectors. A pool needs two grains and a cache line per task.
+  let iterations = if strided: 4096 else: 8192
+  let grain = float64(max(65536,lanes*iterations))
+  let byWidth = n div max(lanes,64 div elementBytes)
+  if work < 2.0*grain or byWidth<2: return 1
+  min(min(parallelCapacity(),byWidth),int(min(float64(maxStrictTasks),work/grain)))
+
 proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
     ao,bo,m,k,n,ar,ac,br,bc: int; add: bool;
-    dispatch: StrictTileDispatch; accurate=false): TypedContractionStats =
+    dispatch: StrictTileDispatch; accurate:bool; gemv:TypedGemvPolicy): TypedContractionStats =
   ## Raw validated pointers only in the worker closure, no owner mutation
   ## or tensor allocation. One worker owns a complete output cell and all
   ## its K terms; exceptional cells replay against the unchanged initial C.
@@ -275,11 +290,20 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
   let outerBlocks = (outer-1) div rowTile+1
   let innerBlocks = (inner-1) div lanes+1
   let work = float64(m)*float64(n)*float64(k)
-  let cap = if work >= strictParallelWork:
+  let cap = if gemv in {tgvParallel,tgvAdaptive}:
+              gemvTaskCap(work,lanes,n,sizeof(F),bc!=1)
+            elif work >= strictParallelWork:
               min(parallelCapacity(),int(min(float64(maxStrictTasks),work/strictWorkPerTask)))
             else: 1
+  let multi = if gemv in {tgvBlocked,tgvAdaptive} and bc==1:
+                strictGemvDispatch(F is float64,accurate,dispatch.isa)
+              else: StrictGemvDispatch(vectors:1)
+  # Partition only full multi-vector groups. The last worker also owns
+  # any remaining complete vectors and the single scalar tail.
+  let groups = if multi.kernel!=nil: inner div (lanes*multi.vectors) else: 0
+  let units = if groups>0: groups else: innerBlocks
   let outerTasks = min(outerBlocks,cap)
-  let innerTasks = min(innerBlocks,max(1,cap div outerTasks))
+  let innerTasks = min(units,max(1,cap div outerTasks))
   let tasks = outerTasks*innerTasks
   let addFlag = cint(ord(add))
   let kernel = dispatch.kernel
@@ -293,8 +317,8 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
       let it = task mod innerTasks
       let o0 = boundary(ot,outerBlocks,outerTasks)
       let oEnd = boundary(ot+1,outerBlocks,outerTasks)
-      let i0 = boundary(it,innerBlocks,innerTasks)
-      let iEnd = boundary(it+1,innerBlocks,innerTasks)
+      let i0 = boundary(it,units,innerTasks)
+      let iEnd = boundary(it+1,units,innerTasks)
       var stat: TypedContractionStats
       template scalar(i,j: int) =
         block:
@@ -305,10 +329,33 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
             cp[ci] = contractCell[F,F,F,F](ap,bp,ao+i*ar,bo+j*bc,ac,br,k,
               (if add: cp[ci] else:F(0)),F)
           inc stat.scalarCells
+      var firstVector = i0
+      if groups>0:
+        # m=1, contiguous lanes, validated homogeneous storage. No K split.
+        let width = lanes*multi.vectors
+        let full = if width==64: high(uint64) else: (1'u64 shl width)-1
+        for g in i0..<iEnd:
+          let j = g*width
+          let mask = multi.kernel(offsetPtr(cp,j),offsetPtr(ap,ao),offsetPtr(bp,bo+j),
+            k.int64,ac.int64,br.int64,addFlag)
+          stat.blockedCells += width
+          if mask==full:
+            stat.nativeCells += width
+          else:
+            for l in 0..<width:
+              if (mask and (1'u64 shl l))!=0:
+                inc stat.nativeCells
+              else:
+                inc stat.replayedCells
+                scalar(0,j+l)
+        firstVector = iEnd*multi.vectors
+      let endVector = if groups==0: iEnd
+                      elif it+1==innerTasks: innerBlocks
+                      else: firstVector
       for ob in o0..<oEnd:
         let o = ob*rowTile
         let rows = min(rowTile,outer-o)
-        for ib in i0..<iEnd:
+        for ib in firstVector..<endVector:
           let j = ib*lanes
           let count = min(lanes,inner-j)
           if count < lanes:
@@ -346,20 +393,22 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
     result.nativeCells += counts[t].nativeCells
     result.scalarCells += counts[t].scalarCells
     result.replayedCells += counts[t].replayedCells
+    result.blockedCells += counts[t].blockedCells
 
 proc tunedStrictTiles[F:SomeFloat](ap,bp,cp:ptr UncheckedArray[F];
-    ao,bo,m,k,n,ar,ac,br,bc:int;add,accurate:bool):TypedContractionStats =
+    ao,bo,m,k,n,ar,ac,br,bc:int;add,accurate:bool;gemv:TypedGemvPolicy):TypedContractionStats =
   var dispatch=strictTileDispatch(F is float64,accurate)
   if dispatch.kernel==nil or (m<dispatch.lanes and n<dispatch.lanes):return
+  let policy=if m==1:gemv else:tgvLegacy
   var trial:OrderedTuneTicket
   if dispatch.isa==isaAvx512Fma and float64(m)*float64(k)*float64(n)>=65536.0:
     let key:OrderedTuneKey=[2,ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
-      ord(add),parallelCapacity(),0,0,0,0,0]
+      ord(add),parallelCapacity(),ord(policy),0,0,0,0]
     trial=beginOrderedTune(key,dispatch.isa,orderedTuningAllowed())
     if trial.isa==isaAvx2Fma:dispatch=strictTileDispatch(F is float64,accurate,isaAvx2Fma)
   defer:cancelOrderedTune(trial)
   startOrderedTune(trial)
-  result=strictTiles(ap,bp,cp,ao,bo,m,k,n,ar,ac,br,bc,add,dispatch,accurate)
+  result=strictTiles(ap,bp,cp,ao,bo,m,k,n,ar,ac,br,bc,add,dispatch,accurate,policy)
   result.tuning=finishOrderedTune(trial,successful=result.replayedCells==0)
 
 proc contractionShape[A,B](a: TensorOf[A]; b: TensorOf[B]; vector: static bool): seq[int] =
@@ -386,7 +435,8 @@ proc validateDestination[A,B,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B]
     if sameBuffer(dst,b): raise newException(TensorError,"destination aliases rhs")
 
 proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
-    compute: typedesc[C]; accumulate: typedesc[F]; add: bool; vector: static bool) =
+    compute: typedesc[C]; accumulate: typedesc[F]; add: bool; vector: static bool;
+    gemv:TypedGemvPolicy=tgvLegacy) =
   requireArithmetic(C)
   requireArithmetic(F)
   requireArithmetic(R)
@@ -417,7 +467,7 @@ proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
   # shapes retain the reference path and never create a pool submission.
   when A is F and B is F and C is F and R is F:
     if k >= 8 and float64(m)*float64(n)*float64(k)>=strictTileWork:
-      let stats=tunedStrictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,add,false)
+      let stats=tunedStrictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,add,false,gemv)
       if stats.nativeCells+stats.scalarCells>0:
         lastContraction=stats
         return
@@ -511,14 +561,15 @@ proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
       for j in 0..<n: countedScalar(i,j)
 
 proc matmulAs*[A,B,C,F,R](a: TensorOf[A]; b: TensorOf[B];
-    compute: typedesc[C]; accumulate: typedesc[F]; output: typedesc[R]): TensorOf[R] =
+    compute: typedesc[C]; accumulate: typedesc[F]; output: typedesc[R];
+    gemv:TypedGemvPolicy=tgvLegacy): TensorOf[R] =
   ## Ordered, separate rounded products and compensated accumulation.
   ## Output is allocated exactly once, with no scratch storage.
   let sh = contractionShape(a,b,false)
   result = emptyOf[R](sh)
-  contractInto(result,a,b,C,F,false,false)
+  contractInto(result,a,b,C,F,false,false,gemv)
 
-proc matmulProductAccurate*[F:SomeFloat](a,b:TensorOf[F]):TensorOf[F] =
+proc matmulProductAccurate*[F:SomeFloat](a,b:TensorOf[F];gemv:TypedGemvPolicy=tgvLegacy):TensorOf[F] =
   ## Same storage/output dtype, explicit higher precision of each product:
   ## FP32 widens operands to FP64, FP64 recovers rounded product residual.
   ## No widened tensor or extra output allocation. Existing matmulAs is
@@ -535,7 +586,7 @@ proc matmulProductAccurate*[F:SomeFloat](a,b:TensorOf[F]):TensorOf[F] =
   let ap=a.unsafeStorage.data;let bp=b.unsafeStorage.data;let cp=result.basePtr
   let ar=a.strides[0];let ac=a.strides[1];let br=b.strides[0];let bc=b.strides[1]
   if k>=8 and float64(m)*float64(n)*float64(k)>=strictTileWork:
-    let stats=tunedStrictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,false,true)
+    let stats=tunedStrictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,false,true,gemv)
     if stats.nativeCells+stats.scalarCells>0:
       lastContraction=stats
       return
@@ -551,12 +602,13 @@ proc matvecAs*[A,B,C,F,R](a: TensorOf[A]; b: TensorOf[B];
   contractInto(result,a,b,C,F,false,true)
 
 proc matmulIntoAs*[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
-    compute: typedesc[C]; accumulate: typedesc[F]; add = false) =
+    compute: typedesc[C]; accumulate: typedesc[F]; add = false;
+    gemv:TypedGemvPolicy=tgvLegacy) =
   ## add=true includes the old destination, converted to accumulator type,
   ## as the first compensated term; K=0 is a no-op in add mode.
   let sh = contractionShape(a,b,false)
   validateDestination(dst,a,b,sh)
-  contractInto(dst,a,b,C,F,add,false)
+  contractInto(dst,a,b,C,F,add,false,gemv)
 
 proc matvecIntoAs*[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
     compute: typedesc[C]; accumulate: typedesc[F]; add = false) =
