@@ -757,8 +757,7 @@ proc qualifyGemv[F:SomeFloat](_:typedesc[F]) =
               doAssert stats.nativeCells>0 and stats.replayedCells>=2
               doAssert stats.scalarCells==n mod lanes+stats.replayedCells
               doAssert stats.tileTasks in 1..4
-              let parallel=policy in {tgvParallel,tgvAdaptive} and (lanes<16 or not contiguous)
-              doAssert (stats.tileTasks>1)==parallel
+              doAssert stats.tileTasks==1 # below two minimum grains
             else:
               doAssert stats.nativeCells==0 and stats.blockedCells==0
             for j in 0..<n:same(reference.basePtr[j],y.basePtr[j])
@@ -779,8 +778,7 @@ proc gemvBudget[F:SomeFloat](_:typedesc[F]) =
         let y=matmulAs(a,b,F,F,F,gemv=tgvAdaptive)
         let st=lastTypedContractionStats()
         if st.nativeCells>0:
-          let limit=if st.isa==isaAvx512Fma and F is float32:2 else:4
-          doAssert st.tileTasks==min(budget,limit) and st.blockedCells==512
+          doAssert st.tileTasks in 1..min(budget,2) and st.blockedCells==512
         for j in 0..<512:doAssert y.basePtr[j]==F(512)
     # A worker's nested contraction must remain serial even on a large tile.
     parallelForChunks(2,proc(lo,hi:int) {.gcsafe.} =
@@ -792,7 +790,7 @@ proc gemvBudget[F:SomeFloat](_:typedesc[F]) =
       let x=onesOf[F]([m,k]);let weights=onesOf[F]([k,n])
       let y=matmulAs(x,weights,F,F,F,gemv=tgvAdaptive)
       let st=lastTypedContractionStats()
-      if m!=1 or k*n<16384:doAssert st.blockedCells==0
+      if m!=1 or k*n<8192:doAssert st.blockedCells==0
       doAssert st.tileTasks<=1
       for i in 0..<y.numel:doAssert y.basePtr[i]==F(k)
   ctx.shutdown()
@@ -802,3 +800,114 @@ qualifyGemv(float32)
 qualifyGemv(float64)
 gemvBudget(float32)
 gemvBudget(float64)
+
+proc smallGemvParity[F:SomeFloat](_:typedesc[F]) =
+  let scalar=newExecutionContext(threads=1,backend=backendScalar)
+  let huge=when F is float32:F(3e38) else:F(1e308)
+  let eps=F(pow(2.0,(when F is float32: -13.0 else: -27.0)))
+  for be in [backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    if be!=backendAuto and resolveBackend(be)==isaScalar:continue
+    let ctx=newExecutionContext(threads=8,backend=be)
+    for (k,n) in [(127,64),(128,63),(128,64),(128,65),(129,64),(64,128),(89,93)]:
+      let xb=emptyOf[F]([k+1])
+      let x=unsafeTensorOf(xb.unsafeStorage,[1,k],[k,1],1)
+      let wb=emptyOf[F]([k*n+1])
+      let w=unsafeTensorOf(wb.unsafeStorage,[k,n],[n,1],1)
+      for p in 0..<k:
+        x.basePtr[p]=case p
+          of 0:F(1)+eps
+          of 1:F(-1)
+          of 2..4:F(1)
+          else:F(p mod 13-6)/F(7)
+        for j in 0..<n:
+          w.basePtr[p*n+j]=case j
+            of 0:(if p==0:F(1)-eps elif p==1:F(1) else:F(0))
+            of 2:(if p in 2..3:huge elif p==4: -huge else:F(0))
+            else:F((p*43+j*13) mod 73-36)/F(11)
+      for special in [false,true]:
+        if special:
+          w.basePtr[(k-1)*n+1]=F(NaN)
+          w.basePtr[(k-1)*n+n-1]=F(Inf)
+          # A finite FP64 sum can overflow during the final FP32 cast.
+          w.basePtr[2*n+3]=huge
+          w.basePtr[3*n+3]=huge
+        for accurate in [false,true]:
+          var reference:TensorOf[F]
+          withContext(scalar):
+            reference=if accurate:matmulProductAccurate(x,w) else:matmulAs(x,w,F,F,F)
+          withContext(ctx):
+            for policy in [tgvLegacy,tgvBlocked,tgvParallel,tgvAdaptive]:
+              resetTensorAllocationCount()
+              let y=if accurate:matmulProductAccurate(x,w,policy)
+                    else:matmulAs(x,w,F,F,F,policy)
+              let st=lastTypedContractionStats()
+              doAssert tensorAllocationCount()==1 and st.nativeCells+st.scalarCells==n
+              doAssert st.tileTasks<=1 and st.scheduling.phase==otpBypass
+              let admitted=policy in {tgvBlocked,tgvAdaptive} and k*n>=8192 and
+                strictTileDispatch(F is float64,accurate,ctx.isa).kernel!=nil
+              doAssert (st.kv64Cells==64)==(admitted and accurate and k==128 and n==64)
+              if admitted:
+                doAssert st.nativeCells>0 and st.tileTasks==1
+                if k==128 and n==64:
+                  doAssert st.blockedCells==64
+                  if special:doAssert st.replayedCells>=3
+              else:doAssert st.blockedCells==0
+              for j in 0..<n:
+                when F is float32:identical32(reference.basePtr[j],y.basePtr[j])
+                else:identical(reference.basePtr[j],y.basePtr[j])
+    ctx.shutdown()
+  scalar.shutdown()
+  echo "PASS small GEMV admission, dense KV64, offsets, narrowing, bit 63 ",dtypeName(dtypeOf(F))
+
+proc adaptiveTasks[F:SomeFloat](_:typedesc[F]) =
+  for be in [backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    if be!=backendAuto and resolveBackend(be)==isaScalar:continue
+    let ctx=newExecutionContext(threads=8,backend=be)
+    withContext(ctx):
+      let x=onesOf[F]([1,512])
+      # Automatic and forced backends resolving to the same ISA share
+      # schedules. Give each trial a distinct (odd) output width.
+      for width in [255,256,257,513,769]:
+        let n=if width<=257:width else:width+2*ord(be)
+        let w=onesOf[F]([512,n])
+        let parallel=n>257 and strictTileDispatch(F is float64,true,ctx.isa).kernel!=nil
+        for budget in [1,2,3,8]:
+          withThreadBudget(budget):
+            var settled=0
+            var seen:set[1..8]
+            for i in 0..(if parallel and budget>1:26 else:0):
+              let y=matmulProductAccurate(x,w,tgvAdaptive)
+              let st=lastTypedContractionStats()
+              doAssert st.tileTasks<=budget
+              if not parallel or budget==1:doAssert st.tileTasks<=1
+              if st.tuning.phase in {otpWarmup,otpSample}:
+                doAssert st.scheduling.phase==otpBypass
+              if st.scheduling.phase in {otpWarmup,otpSample}:
+                doAssert settled==0
+                seen.incl(st.tileTasks)
+              if st.scheduling.phase==otpSettled:
+                doAssert st.tileTasks==st.scheduling.chosen
+                if settled!=0:doAssert settled==st.tileTasks
+                settled=st.tileTasks
+              for j in 0..<n:doAssert y.basePtr[j]==F(512)
+            if parallel and budget>1:
+              doAssert settled>0 and 1 in seen and 2 in seen, $be & " n=" & $n & " budget=" & $budget & " " & $seen
+              if budget==3 and width==769:doAssert 3 in seen
+      # Two rejected samples abandon only this layout; they cannot teach
+      # the selector to prefer time spent replaying a nonfinite result.
+      if be!=backendAuto and strictTileDispatch(F is float64,true,ctx.isa).kernel!=nil:
+        let bad=onesOf[F]([512,535])
+        bad.basePtr[0]=F(Inf)
+        for i in 0..2:
+          let y=matmulProductAccurate(x,bad,tgvAdaptive)
+          let st=lastTypedContractionStats()
+          doAssert y.basePtr[0]==F(Inf) and st.replayedCells==1
+          doAssert st.scheduling.completed==0
+          if i==2:doAssert st.scheduling.phase==otpAbandoned
+    ctx.shutdown()
+  echo "PASS GEMV solo guards, ISA isolation, scoped budgets, bounded tuning ",dtypeName(dtypeOf(F))
+
+smallGemvParity(float32)
+smallGemvParity(float64)
+adaptiveTasks(float32)
+adaptiveTasks(float64)

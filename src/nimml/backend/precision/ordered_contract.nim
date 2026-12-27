@@ -173,6 +173,33 @@ proc strictGemvDispatch*(wide,accurate:bool; requested:CpuIsa):StrictGemvDispatc
           nml_gemv_neon_wide,nml_gemv_neon_residual)
   StrictGemvDispatch(vectors:1)
 
+type Kv64Kernel* = proc(dst,x,w:pointer):uint64 {.cdecl,gcsafe,raises:[].}
+
+when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
+  template kvDeclaration(name:untyped) =
+    proc name(dst,x,w:pointer):uint64 {.importc,cdecl,gcsafe,raises:[].}
+  when defined(amd64):
+    kvDeclaration(nml_kv_avx2_wide)
+    kvDeclaration(nml_kv_avx2_residual)
+    kvDeclaration(nml_kv_avx512_wide)
+    kvDeclaration(nml_kv_avx512_residual)
+  else:
+    kvDeclaration(nml_kv_neon_wide)
+    kvDeclaration(nml_kv_neon_residual)
+
+proc kv64Dispatch*(wide:bool; requested:CpuIsa):Kv64Kernel =
+  ## Precise dense [1,128] x [128,64]. Caller guarantees contiguous storage.
+  when not defined(nimmlForceScalar) and (defined(gcc) or defined(clang)):
+    when defined(amd64):
+      case cachedKernelIsa(requested)
+      of isaAvx512Fma: return (if wide:nml_kv_avx512_residual else:nml_kv_avx512_wide)
+      of isaAvx2Fma: return (if wide:nml_kv_avx2_residual else:nml_kv_avx2_wide)
+      else: discard
+    elif defined(arm64) or defined(aarch64):
+      if cachedKernelIsa(requested)==isaNeon:
+        return (if wide:nml_kv_neon_residual else:nml_kv_neon_wide)
+  nil
+
 # Online tuning of real calls. Each initiating thread owns a bounded cache;
 # no allocation, locks, synthetic work, user-data inspection or extra VJP.
 # Exact keys avoid conflating different tails, masks or scheduling policies.
@@ -291,6 +318,106 @@ proc finishOrderedTune*(t:var OrderedTuneTicket;successful=true):OrderedTuneStat
         if float64(e.narrow[i])*1.05<float64(e.wide[i]):inc votes
       if votes>=2 and float64(result.avx2Ns)*1.05<float64(result.avx512Ns):
         e.chosen=isaAvx2Fma
+
+# Tune only the partition of complete outputs, after ISA selection. One
+# real call per step. No candidate can exceed the geometric or pool budget.
+# Each calling thread owns bounded state and never retains tensor pointers.
+type
+  GemvTaskStats* = object
+    phase*: OrderedTunePhase
+    limit*, completed*, chosen*: int
+    elapsedNs*:int64 ## warmup/sample round trip only
+  TaskEntry = object
+    used,busy:bool
+    key:OrderedTuneKey
+    step,failures,chosen:int
+    samples:array[4,array[3,int64]]
+  GemvTaskTrial* = object
+    tasks*:int
+    stats*:GemvTaskStats
+    slot,index,count:int
+    started:MonoTime
+
+const taskSlots=256
+var taskCache {.threadvar.}:array[taskSlots,TaskEntry]
+
+func candidate(index,limit:int):int {.inline.} =
+  # Always try the actual cap, including non-power-of-two budgets.
+  if index==3:limit else:min(1 shl index,limit)
+
+proc beginGemvTasks*(key:OrderedTuneKey; limit,initial:int):GemvTaskTrial =
+  result.tasks=initial
+  result.stats.limit=limit
+  if limit<=1:return
+  let h=cast[uint](hash(key))
+  let start=int(h mod uint(taskSlots))
+  # A key-specific odd stride visits distinct slots in the power-of-two
+  # table. Limit misses to 16 probes, even under sustained shape churn.
+  let stride=int((h shr 8) mod uint(taskSlots)) or 1
+  for offset in 0..<16:
+    let i=(start+offset*stride) mod taskSlots
+    let e=addr taskCache[i]
+    if not e.used:
+      e.used=true
+      e.key=key
+    elif e.key!=key:continue
+    if e.busy:return
+    result.stats.completed=e.step
+    if e.failures>=2:
+      result.stats.phase=otpAbandoned
+      return
+    if e.chosen!=0:
+      result.tasks=e.chosen
+      result.stats.chosen=e.chosen
+      result.stats.phase=otpSettled
+      return
+    let count=if limit<=2:2 elif limit<=4:3 else:4
+    # Warm each candidate once. Alternate direction for the measured
+    # rounds, so the larger budget does not always run after the smaller.
+    let turn=e.step div count
+    let pos=e.step mod count
+    result.index=if turn mod 2==0:pos else:count-1-pos
+    result.tasks=candidate(result.index,limit)
+    result.count=count
+    result.stats.phase=if turn==0:otpWarmup else:otpSample
+    result.slot=i+1
+    e.busy=true
+    result.started=getMonoTime()
+    return
+  result.stats.phase=otpFull
+
+proc cancelGemvTasks*(t:var GemvTaskTrial) {.inline.} =
+  if t.slot!=0:
+    let e=addr taskCache[t.slot-1]
+    e.busy=false
+    inc e.failures
+    t.slot=0
+
+proc finishGemvTasks*(t:var GemvTaskTrial; successful:bool):GemvTaskStats =
+  result=t.stats
+  if t.slot==0:return
+  let ns=(getMonoTime()-t.started).inNanoseconds
+  result.elapsedNs=ns
+  if not successful or ns<=0:
+    cancelGemvTasks(t)
+    return
+  let e=addr taskCache[t.slot-1]
+  e.busy=false
+  t.slot=0
+  let turn=e.step div t.count
+  if turn>0:e.samples[t.index][turn-1]=ns
+  inc e.step
+  result.completed=e.step
+  if e.step==4*t.count:
+    var best=0
+    for i in 1..<t.count:
+      var votes=0
+      for j in 0..2:
+        if float64(e.samples[i][j])*1.07<float64(e.samples[best][j]):inc votes
+      if votes>=2 and float64(median3(e.samples[i]))*1.07<float64(median3(e.samples[best])):
+        best=i
+    e.chosen=candidate(best,t.stats.limit)
+    result.chosen=e.chosen
 
 ## Runtime-dispatched row-local precise LayerNorm (no activation scratch).
 type AccurateNormKernel* = proc(x,g,b,y,hat,inv:pointer;

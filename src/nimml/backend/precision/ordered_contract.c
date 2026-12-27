@@ -264,6 +264,66 @@ GEMV_FAMILY(ACC_A5,nml_gemv_avx512,sf16,su16,d8,u8,f8,8,4,FMA8)
 GEMV_FAMILY(,nml_gemv_neon,sf4,su4,d2,u2,f2,2,4,FMA2)
 #endif
 
+/* Dense 128 x 64 K/V projection. Keep constant column pitch, share the
+ * activation across independent register pairs/quads and write 64 lanes
+ * in one call. No masked tail load. Test the narrowed result before the
+ * store (finite binary64 may overflow binary32). */
+#define KV_SPLAT_2(x) vdupq_n_f64((double)(x))
+#define KV_SPLAT_4(x) _mm256_set1_pd((double)(x))
+#define KV_SPLAT_8(x) _mm512_set1_pd((double)(x))
+#define KV_WIDEN_2(v) vcvt_f64_f32(v)
+#define KV_WIDEN_4(v) _mm256_cvtps_pd(v)
+#define KV_WIDEN_8(v) _mm512_cvtps_pd(v)
+#define KV_WEIGHT_f32(L,v) CAT2(KV_WIDEN_,L)(v)
+#define KV_WEIGHT_f64(L,v) (v)
+#define KV_FINITE_2(y) (vminvq_u32(vreinterpretq_u32_u64(vcltq_f64(vabsq_f64(y),vdupq_n_f64(INFINITY)))) != 0)
+#define KV_FINITE_4(y) (_mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd( \
+    _mm256_set1_pd(-0.0),y),_mm256_set1_pd(INFINITY),_CMP_LT_OQ)) == 15)
+#define KV_FINITE_8(y) (_mm512_cmp_pd_mask(_mm512_abs_pd(y), \
+    _mm512_set1_pd(INFINITY),_CMP_LT_OQ) == 255)
+#define KV_ROUND_f32(F,v) __builtin_convertvector(v,F)
+#define KV_ROUND_f64(F,v) (v)
+#define KV_TEST_f32(V,v) __builtin_convertvector(v,V)
+#define KV_TEST_f64(V,v) (v)
+#define KV_KERNEL(ATTR,NAME,T,V,U,F,L,G,MODE,FMA) \
+ATTR uint64_t NAME(T *out,const T *x,const T *w) { \
+    uint64_t mask=0; \
+    for(int col=0;col<64;col+=L*G){ \
+        V sum[G]={{0}},corr[G]={{0}}; \
+        for(int p=0;p<128;p++){ \
+            V va=CAT2(KV_SPLAT_,L)(x[p]); \
+            GEMV_UNROLL \
+            for(int g=0;g<G;g++){ \
+                F vb; memcpy(&vb,w+64*p+col+g*L,sizeof(vb)); \
+                V prod=va*CAT2(KV_WEIGHT_,MODE)(L,vb); \
+                STEP(V,U,sum[g],corr[g],prod); \
+                CAT2(RESIDUAL_,MODE)(V,va,vb,prod,corr[g],FMA); \
+            } \
+        } \
+        GEMV_UNROLL \
+        for(int g=0;g<G;g++){ \
+            int base=col+g*L; \
+            F value=CAT2(KV_ROUND_,MODE)(F,sum[g]+corr[g]); \
+            if(CAT2(KV_FINITE_,L)(CAT2(KV_TEST_,MODE)(V,value))){ \
+                memcpy(out+base,&value,sizeof(value)); \
+                mask|=((UINT64_C(1)<<L)-1)<<base; \
+            }else for(int l=0;l<L;l++) if(isfinite(value[l])){ \
+                out[base+l]=value[l]; mask|=UINT64_C(1)<<(base+l); \
+            } \
+        } \
+    } \
+    return mask; \
+}
+#if defined(__x86_64__)
+KV_KERNEL(ACC_A2,nml_kv_avx2_wide,float,d4,u4,f4,4,2,f32,FMA4)
+KV_KERNEL(ACC_A2,nml_kv_avx2_residual,double,d4,u4,d4,4,2,f64,FMA4)
+KV_KERNEL(ACC_A5,nml_kv_avx512_wide,float,d8,u8,f8,8,4,f32,FMA8)
+KV_KERNEL(ACC_A5,nml_kv_avx512_residual,double,d8,u8,d8,8,4,f64,FMA8)
+#elif defined(__aarch64__)
+KV_KERNEL(,nml_kv_neon_wide,float,d2,u2,f2,2,4,f32,FMA2)
+KV_KERNEL(,nml_kv_neon_residual,double,d2,u2,d2,2,4,f64,FMA2)
+#endif
+
 /* Row-local LayerNorm: two-component binary64 arithmetic, no heap scratch.
  * All intermediate values use a conservative range; reject the whole row
  * otherwise, so the existing scaled normalization handles exceptional inputs.

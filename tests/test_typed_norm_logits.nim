@@ -163,6 +163,15 @@ proc logitCases[F:SomeFloat](_:typedesc[F]) =
     for v in [x,strided(x)]:
       let r=crossEntropyLogitsRaw(v,labs)
       doAssert r.samples==n
+      resetTensorAllocationCount()
+      let wide=crossEntropyLogitsRaw(v,labs,accurateLoss=true)
+      doAssert tensorAllocationCount()==1
+      doAssert equalMem(wide.gradient.basePtr,r.gradient.basePtr,r.gradient.numel*sizeof(F))
+      checkArray(%*[float64(wide.sumLoss)],oracle["loss"],name & " wide loss",F)
+      when F is float64:doAssert wide.sumLoss==r.sumLoss
+      else:
+        let ref64=crossEntropyLogitsRaw(v.to(float64),labs)
+        doAssert wide.sumLoss==F(ref64.sumLoss)
       checkArray(%*[float64(r.sumLoss)],oracle["loss"],name & " loss",F)
       checkArray(ajson(r.gradient),oracle["dx"],name & " dx",F)
       checkArray(ajson(softmaxLogitsRaw(v)),oracle["probabilities"],name & " probabilities",F)
@@ -175,6 +184,12 @@ proc logitCases[F:SomeFloat](_:typedesc[F]) =
     let y=typedCrossEntropy(t,labs)
     backward(y,onesOf[F]([1]))
     checkArray(ajson(t.grad,1.0/float64(n)),oracle["dx"],name & " CE tracked",F)
+    let tracked=x.to(F);tracked.requiresGrad=true
+    let extended=typedCrossEntropy(tracked,labs,mean=false,accurateLoss=true)
+    backward(extended,onesOf[F]([1]))
+    let direct=crossEntropyLogitsRaw(x,labs,accurateLoss=true)
+    doAssert extended.basePtr[0]==direct.sumLoss
+    doAssert equalMem(tracked.grad.basePtr,direct.gradient.basePtr,x.numel*sizeof(F))
     let u=x.to(F); u.requiresGrad=true
     let z=typedSoftmax(u)
     z.basePtr[0]=F(-3) # cached probabilities independent of returned tensor
@@ -189,6 +204,8 @@ proc logitCases[F:SomeFloat](_:typedesc[F]) =
   let ex=emptyOf[F]([1,2]); ex.basePtr[0]=huge; ex.basePtr[1]= -huge
   doAssert crossEntropyLogitsRaw(ex,[0]).sumLoss==F(0)
   reject: discard crossEntropyLogitsRaw(ex,[1])
+  reject: discard crossEntropyLogitsRaw(ex,[1],accurateLoss=true)
+  reject: discard crossEntropyLogitsRaw(x,[0,1],accurateLoss=true)
 
 proc strict[F:SomeFloat](_:typedesc[F]):ParameterPrecision =
   let d=dtypeOf(F)

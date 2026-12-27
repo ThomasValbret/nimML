@@ -62,7 +62,7 @@ proc strided[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
       for z in 0..<d:backing.basePtr[(i*d+z)*(t+1)+j+1]=x.basePtr[(i*t+j)*d+z]
   unsafeTensorOf(backing.unsafeStorage,x.shape,[d*(t+1),1,t+1],1)
 
-proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded;forwardAccurate=false;normAccurate=false;normSite=0;tuning=tbtAdaptive;legacyNorm=false;preferAvx2Norm32=false;extendPreciseNormRows=false):
+proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;products=tgpRounded;forwardAccurate=false;normAccurate=false;normSite=0;tuning=tbtAdaptive;legacyNorm=false;preferAvx2Norm32=false;extendPreciseNormRows=false;accurateLoss=false):
     tuple[model:TypedLanguageModel[F],stack:TypedTransformer[F]] =
   var owners=initTable[string,TypedParameter]()
   let dt=dtypeOf(F);let pp=parameterPrecision(dt,dt,dt,dt,dt)
@@ -81,7 +81,7 @@ proc build[F:SomeFloat](c:JsonNode;_:typedesc[F]; accumulation=tgaCompensated;pr
   let cfg=typedTransformerConfig(p["d"].getInt(),p["heads"].getInt(),p["hidden"].getInt(),
     kvHeads=p["kvHeads"].getInt(),causal=p["causal"].getBool(),window=p["window"].getInt(),
     epsilon=p["epsilon"].getFloat(),ropeBase=p["ropeBase"].getFloat(),
-    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products,accurateForwardAffine=forwardAccurate,accurateForwardNorm=normAccurate,accurateForwardNormSite=normSite,attentionBackwardTuning=tuning,legacyPreciseNormKernel=legacyNorm,preferAvx2Norm32=preferAvx2Norm32,extendPreciseNormRows=extendPreciseNormRows)
+    activation=(if p["activation"].getStr()=="gelu":tfaGelu else:tfaRelu),gradientAccumulation=accumulation,gradientProducts=products,accurateForwardAffine=forwardAccurate,accurateForwardNorm=normAccurate,accurateForwardNormSite=normSite,attentionBackwardTuning=tuning,legacyPreciseNormKernel=legacyNorm,preferAvx2Norm32=preferAvx2Norm32,extendPreciseNormRows=extendPreciseNormRows,accurateLoss=accurateLoss)
   result.model=newTypedLanguageModel(cfg,16,owner(c["embedding"]),blocks,nor(c["finalNorm"]),
     aff(c["head"]),F,tieEmbeddings=c["tied"].getBool())
   if normSite<=2*blocks.len:result.stack=newTypedTransformer(cfg,blocks,F)
@@ -240,6 +240,24 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
         if p.isTrainable:
           check(p.gradientAs(F),r["grads"][p.stableKey],name & " precise norm gradient")
           when defined(nimmlOperatorTrace63):ng[p.stableKey]=asJson(p.gradientAs(F))
+      let widened=build(c,F,products=tgpAccurateResidual,forwardAccurate=affinePrecise,
+        normAccurate=true,accurateLoss=true).model
+      let wide=widened.accumulateLanguageLoss(ids,labels)
+      doAssert wide.accepted and asJson(wide.logits)==asJson(nr.logits)
+      when F is float64:doAssert wide.sumLoss==nr.sumLoss
+      let origParams=nm.parameters
+      for index,p in widened.parameters:
+        if p.isTrainable:
+          let g=p.gradientAs(F)
+          let refG=origParams[index].gradientAs(F)
+          doAssert equalMem(g.basePtr,refG.basePtr,g.numel*sizeof(F))
+      let wo=newTypedOptimizer(typedAdamWConfig(),widened.parameters)
+      var wc=widened.typedLanguageCheckpoint(wo)
+      doAssert restoreTypedLanguageCheckpoint(wc,F).model.config.accurateLoss
+      wc["config"]["accurateLoss"] = %1
+      reject:discard restoreTypedLanguageCheckpoint(wc,F)
+      wc["config"].delete("accurateLoss")
+      doAssert not restoreTypedLanguageCheckpoint(wc,F).model.config.accurateLoss
       let opt=newTypedOptimizer(typedAdamWConfig(),nm.parameters)
       let snapshot=nm.typedLanguageCheckpoint(opt)
       let restored=restoreTypedLanguageCheckpoint(snapshot,F)
@@ -260,7 +278,7 @@ proc qualify[F:SomeFloat](_:typedesc[F]) =
       reject:discard restoreTypedLanguageCheckpoint(bad,F)
       when defined(nimmlOperatorTrace63):
         norm64Obs.add(%*{"name":name,"dtype":(when F is float64:"f64" else:"f32"),
-          "affine":affinePrecise,"logits":asJson(nr.logits),"loss":float64(nr.sumLoss),"grads":ng})
+          "wideLoss":float64(wide.sumLoss),"affine":affinePrecise,"logits":asJson(nr.logits),"loss":float64(nr.sumLoss),"grads":ng})
     # Lot65: identical full model, gradient and KV decoder results with the
     # historical precise kernel and the new specialized execution path.
     block:
@@ -618,7 +636,9 @@ proc gemvLanguageParity[F:SomeFloat](_:typedesc[F]) =
         when defined(nimmlForwardProfile):
           let phases=lastTypedForwardProfile()
           if phases[pfFfIn].nativeCalls>0:
-            doAssert phases[pfFfIn].blockedCells>0 and phases[pfFfIn].tileTasks>1
+            doAssert phases[pfFfIn].blockedCells>0 and phases[pfFfIn].tileTasks in 1..4
+            doAssert phases[pfQkv].blockedCells==2*d
+            doAssert phases[pfQkv].kv64Cells==(if accurate:d else:0)
             doAssert phases[pfHead].blockedCells==0
       doAssert x.sessionTokens==y.sessionTokens
       let ids=tokenIds([1,1],[9])

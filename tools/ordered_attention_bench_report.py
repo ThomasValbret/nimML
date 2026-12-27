@@ -1366,6 +1366,33 @@ def summarize_lot64(path,mode):
                         got=a["grads"][field[5:]] if field.startswith("grad:") else [a["loss"]] if field=="loss" else a["logits"]
                         entry[label]=metric(got,dec(values))
                     out.append(entry)
+        # Independently evaluate SUM CE from the actual frozen logits,
+        # separating output-rounding error from upstream model error.
+        loss_rows=[]
+        if mode=="loss69" or any("wideLoss" in x for x in candidates.values()):
+            import struct
+            with localcontext() as ctx:
+                ctx.prec=85
+                for (name,dt,aff),x in sorted(candidates.items()):
+                    f=fixtures[name]
+                    labs=f["labels"]
+                    n=f["vocab"]
+                    logits=dec(x["logits"])
+                    assert len(logits)==len(labs)*n
+                    total=D(0)
+                    for i,label in enumerate(labs):
+                        row=logits[i*n:(i+1)*n]
+                        top=max(row)
+                        total+=top-row[label]+sum((v-top).exp() for v in row).ln()
+                    got=x["wideLoss"]
+                    if dt=="f32":
+                        assert got==struct.unpack("!f",struct.pack("!f",float(total)))[0]
+                    else:
+                        assert got==x["loss"]
+                    ref=dec([f["oracle"]["loss"]])
+                    loss_rows.append(dict(case=name,dtype=dt,affine=aff,actual_logits_ce=str(total),
+                        native=x["loss"],wide=got,native_error=metric([x["loss"]],ref),
+                        wide_error=metric([got],ref)))
         site_rows=[]
         seen=set()
         with localcontext() as ctx:
@@ -1381,7 +1408,7 @@ def summarize_lot64(path,mode):
                 for key,got,values in fields:
                     site_rows.append(dict(case=name,dtype=dt,site=site,key=key,metric=metric(got,dec(values))))
             assert seen=={(name,dt,i) for name,dt in expected for i in range(1,2*len(fixtures[name]["blocks"])+2)}
-        return dict(schema=1,scope="Four forward policies and single normalization sites, all Nim arms tgpAccurateResidual, same frozen fixture. Oracle rounded binary64 as lot63. Torch single thread if installed.",torch=torch_info,outputs=out,sites=site_rows)
+        return dict(schema=1,scope="Four forward policies and single normalization sites, all Nim arms tgpAccurateResidual, same frozen fixture. Oracle rounded binary64 as lot63. Torch single thread if installed.",torch=torch_info,outputs=out,sites=site_rows,loss_precision=loss_rows)
 
     def stages(path):
         conf={x["name"]:x["config"] for x in read("tests/fixtures/typed_transformer.json")}
@@ -1487,7 +1514,7 @@ def summarize_lot64(path,mode):
         assert len(result)=={"tuner":16,"norm-bench":108,"lm-bench":12}[mode],len(result)
         return dict(schema=1,mode=mode,scope="Paired alternating order; raw timing, no speed gate. Context peak is cumulative high-water, not RSS or marginal allocation.",geometries=result)
 
-    r={"raw":raw_norm,"lm":lm,"stages":stages}.get(mode)
+    r={"raw":raw_norm,"lm":lm,"loss69":lm,"stages":stages}.get(mode)
     return r(path) if r else timings(path,mode)
 
 def summarize_lot65(path, mode):
@@ -1597,7 +1624,30 @@ def summarize_pool(path):
     return dict(schema=1,mode="pool",seed=int(seed),samples=96,median_ns=medians,
                 scope="Warm synchronous submission including join and one counter per task. Direct call at one thread.")
 
-def summarize_gemv(path):
+ARMS69=("tgvLegacy","adaptive68","tgvBlocked","tgvParallel","tgvAdaptive","tgvAdaptive")
+
+def validate_task_trials(row):
+    """Replay the bounded vote from actual, unsmoothed warm and sample times."""
+    raw=row["trials"]
+    if row["schedule"]!="otpSettled":
+        assert not raw
+        return []
+    limit=int(row["limit"])
+    budget=list(dict.fromkeys([1,2,min(4,limit),limit]))
+    observed=[tuple(map(int,item.split("/"))) for item in raw.split("|")]
+    assert len(observed)==int(row["completed"])==4*len(budget)
+    expected=budget+budget[::-1]+budget+budget[::-1]
+    assert [t for t,_ in observed]==expected and all(ns>0 for _,ns in observed)
+    samples={t:[ns for tasks,ns in observed[len(budget):] if tasks==t] for t in budget}
+    best=1
+    for t in budget[1:]:
+        votes=sum(a*1.07<b for a,b in zip(samples[t],samples[best]))
+        if votes>=2 and statistics.median(samples[t])*1.07<statistics.median(samples[best]):
+            best=t
+    assert best==int(row["tile_tasks"])
+    return [dict(tasks=t,warmup_ns=observed[i][1],samples_ns=samples[t]) for i,t in enumerate(budget)]
+
+def summarize_gemv(path,lot69=False):
     """Fixed-ISA component ablation. Validate actual receipts including tails."""
     grid=((1,127,129,0),(1,128,128,0),(1,256,256,0),(1,512,256,0),
           (1,512,512,0),(1,512,768,0),(1,768,512,0),(1,513,575,0),
@@ -1606,6 +1656,14 @@ def summarize_gemv(path):
     families={"backendAvx2":("isaAvx2Fma",4,2),"backendAvx512":("isaAvx512Fma",8,4),
               "backendNeon":("isaNeon",2,4),"backendAuto":("isaScalar",0,0)}
     policies=("tgvLegacy","tgvLegacy","tgvBlocked","tgvParallel","tgvAdaptive","tgvAdaptive")
+    if lot69:
+        policies=ARMS69
+        grid=((1,127,64,0),(1,128,63,0),(1,128,64,0),(1,128,65,0),(1,129,64,0),
+              (1,64,128,0),(1,127,129,0),(1,128,128,0),(1,256,256,0),
+              (1,512,255,0),(1,512,256,0),(1,512,257,0),(1,512,512,0),
+              (1,512,768,0),(1,768,512,0),(1,513,575,0),(1,768,768,0),
+              (1,1024,1024,0),(1,2048,2048,0),(2,256,256,0),(4,256,256,0),
+              (1,128,64,1),(1,512,1025,1))
     keys=("dtype","seed","threads","backend","m","k","n","transposed","accurate")
     groups=defaultdict(dict)
     available=set()
@@ -1622,15 +1680,30 @@ def summarize_gemv(path):
             cells,scalar,tasks,blocked=map(int,(r["native_cells"],r["scalar_cells"],r["tile_tasks"],r["blocked_cells"]))
             assert cells+scalar==m*n and min(cells,scalar,tasks,blocked)>=0
             assert int(r["replayed_cells"])==0 and tasks<=t
-            if doubles and m*k*n>=16384:
+            small=lot69 and m==1 and not tr and k*n>=8192 and arm in (2,4,5)
+            if lot69:
+                limit,steps,kv=map(int,(r["limit"],r["completed"],r["kv64_cells"]))
+                assert kv==(64 if doubles and small and acc and (k,n)==(128,64) else 0)
+                assert r["schedule"] in ("otpBypass","otpSettled")
+                if arm not in (3,4) or rep!=0:assert r["trials"]==""
+                if r["schedule"]=="otpSettled":
+                    assert m==1 and arm in (3,4,5) and 1<limit<=t and k*n>131072
+                    assert steps==(8 if limit==2 else 12 if limit<=4 else 16)
+                    assert tasks in {1,2,min(4,limit),limit}
+                else:
+                    assert steps==0
+                if m==1 and arm in (3,4,5) and k*n<=131072:assert tasks<=1
+                if doubles and k==n==512 and t>1 and arm in (3,4,5):
+                    assert r["schedule"]=="otpSettled"
+            if doubles and (m*k*n>=16384 or small):
                 lanes=doubles*(2 if dt=="f32" and not acc else 1)
                 width=lanes*vectors
                 assert r["isa"]==isa and scalar==m*(n%lanes) and tasks>=1
-                eligible=m==1 and not tr and arm in (2,4,5)
+                eligible=m==1 and not tr and (arm in (2,4,5) or (lot69 and arm==1))
                 assert blocked==(n-n%width if eligible else 0)
-                if m==1 and arm in (3,4,5) and k==n==512 and t>1:
+                if m==1 and (arm==1 if lot69 else arm in (3,4,5)) and k==n==512 and t>1:
                     assert tasks>1
-                if m*k*n<1048576 and (arm<3 or m!=1):
+                if m*k*n<1048576 and (arm in (0,2) or (not lot69 and arm==1) or m!=1):
                     assert tasks==1
             else:
                 assert blocked==tasks==0
@@ -1660,22 +1733,33 @@ def summarize_gemv(path):
         receipts=[]
         for a in range(6):
             fields=("native_cells","scalar_cells","tile_tasks","blocked_cells")
+            if lot69:fields+=("kv64_cells","completed","limit")
             observed={tuple(int(data[a,r][name]) for name in fields) for r in range(6)}
             assert len(observed)==1
             receipts.append(dict(zip(fields,observed.pop())))
-        assert receipts[0]==receipts[1] and receipts[4]==receipts[5]
+            if lot69:
+                schedules={data[a,r]["schedule"] for r in range(6)}
+                assert len(schedules)==1
+                receipts[-1]["schedule"]=schedules.pop()
+        assert (lot69 or receipts[0]==receipts[1]) and receipts[4]==receipts[5]
+        if lot69:
+            row["task_trials"]={policies[a]:validate_task_trials(data[a,0]) for a in (3,4)}
+        baseline=[0] if lot69 else [0,1]
         logical=row["k"]*row["n"]*(4 if row["dtype"]=="f32" else 8)
         row.update(isa=data[0,0]["isa"],median_ns=times,receipts=receipts,
                    logical_weight_GB_s=[logical/x for x in times],
-                   speedup=paired([0,1],[4,5]),blocked_speedup=paired([0,1],[2]),
-                   parallel_speedup=paired([0,1],[3]),pool_over_blocked=paired([2],[4,5]),
+                   speedup=paired(baseline,[4,5]),blocked_speedup=paired(baseline,[2]),
+                   parallel_speedup=paired(baseline,[3]),pool_over_blocked=paired([2],[4,5]),
                    legacy_aa_abs_log=noise(0,1),adaptive_bb_abs_log=noise(4,5),
                    peak_bytes=max(int(s["peak_bytes"]) for s in data.values()))
+        if lot69:
+            del row["legacy_aa_abs_log"]
+            row["over_lot68"]=paired([1],[4,5])
         rows.append(row)
-    return dict(schema=1,mode="gemv",seed=seed,arms=policies,samples=len(rows)*36,geometries=rows,
+    return dict(schema=2 if lot69 else 1,mode="gemv",seed=seed,arms=policies,samples=len(rows)*36,geometries=rows,
                 scope="Fixed supported backends. Allocating API, group medians and paired ratios. Logical weight bytes per ns, not DRAM traffic. Peak covers context tensor buffers only.")
 
-def summarize_lot67(path, mode, gemv=False):
+def summarize_lot67(path, mode, gemv=False, lot69=False):
     """Lot66 vs extended row admission, or lot67 vs adaptive GEMV.
     Profiling and latency runs are separate. Check every group, arm, rep,
     and profile call count. Nested counters are never added to leaf sums."""
@@ -1693,8 +1777,14 @@ def summarize_lot67(path, mode, gemv=False):
     isa_fields = ("isaScalar","isaAvx2Fma","isaAvx512Fma","isaNeon","isaSve")
     receipt_fields = ("native_calls","native_cells","scalar_cells","replayed_cells","tile_tasks")+isa_fields
     if gemv:receipt_fields+=("blocked_cells",)
+    if lot69:receipt_fields+=("kv64_cells","tuning_calls","settled_calls")
     calls = dict(zip(phases,(1,5,6,2,2,2,2,2,4,2,2,2,1,13,13,13,1,1)))
     reps = 4 if mode=="profile" else (8 if gemv else 12)
+    arms=6 if lot69 else 4
+    def rounds(tag):
+        if not lot69:return reps
+        _,dtype,_,threads,width,prefix,accurate=tag
+        return 24 if mode=="lm" and (dtype,threads,width,prefix,accurate)==("f32","2","512","8","1") else 6
     assert mode in ("norm","lm","profile")
     groups=defaultdict(dict)
     with Path(path).open(newline="") as src:
@@ -1702,7 +1792,11 @@ def summarize_lot67(path, mode, gemv=False):
         for r in reader:
             tag=tuple(r[k] for k in keys)
             arm,rep=int(r["arm"]),int(r["rep"])
-            assert 0<=arm<4 and 0<=rep<reps and (arm,rep) not in groups[tag]
+            assert 0<=arm<arms and 0<=rep<rounds(tag) and (arm,rep) not in groups[tag]
+            if lot69:
+                pos=int(r["position"])
+                assert 0<=pos<6 and r["policy"]==ARMS69[arm]
+                assert arm==((0,1,5,2,4,3)[pos]+rep+int(r["seed"]))%6
             assert int(r["peak_bytes"])>=0
             if gemv:assert int(r["allocations"])>0 and int(r["peak_bytes"])>0
             if mode=="profile":
@@ -1730,13 +1824,24 @@ def summarize_lot67(path, mode, gemv=False):
                         assert receipt["replayed_cells"]==0
                         assert receipt["tile_tasks"]<=int(r["threads"])*calls[phase]*count
                         expected=0
-                        if arm>=2 and r["phase"]=="decode" and phase!="pfHead" and receipt["native_calls"]:
+                        blocked=arm in (1,2,4,5) if lot69 else arm>=2
+                        if blocked and r["phase"]=="decode" and phase!="pfHead" and receipt["native_calls"]:
                             expected=outputs[phase]
                             # At d128 each KV projection is below strictTileWork.
-                            if phase=="pfQkv" and width==128:expected//=2
+                            if phase=="pfQkv" and width==128 and (not lot69 or arm==1):expected//=2
                         assert receipt["blocked_cells"]==expected
-                        if phase=="pfOut" and r["phase"]=="decode" and width==512 and receipt["native_calls"]:
-                            parallel=arm>=2 and int(r["threads"])>1
+                        if lot69:
+                            kv=expected//2 if (phase=="pfQkv" and width==128 and
+                                arm!=1 and r["accurate"]=="1") else 0
+                            assert receipt["kv64_cells"]==kv
+                            assert receipt["tuning_calls"]==0 and receipt["settled_calls"]<=calls[phase]*count
+                            if arm not in (3,4,5) or r["phase"]=="prefill":
+                                assert receipt["settled_calls"]==0
+                            if phase=="pfQkv" and width==512 and r["phase"]=="decode" and arm in (3,4,5):
+                                # Four K/V calls per token must be local.
+                                assert receipt["tile_tasks"]<=(4+2*int(r["threads"]))*count
+                        if phase=="pfOut" and r["phase"]=="decode" and width==512 and receipt["native_calls"] and (not lot69 or arm in (0,1,2)):
+                            parallel=(arm==1 if lot69 else arm>=2) and int(r["threads"])>1
                             assert (receipt["tile_tasks"]>calls[phase]*count)==parallel
             else:
                 ms=float(r["ms"])
@@ -1768,7 +1873,8 @@ def summarize_lot67(path, mode, gemv=False):
     assert set(groups)==want
     rows=[]
     for tag,rs in groups.items():
-        assert set(rs)=={(a,r) for a in range(4) for r in range(reps)}
+        count=rounds(tag)
+        assert set(rs)=={(a,r) for a in range(arms) for r in range(count)}
         row=dict(zip(keys,tag))
         if gemv:
             allocations={int(r["allocations"]) for r in rs.values()}
@@ -1776,8 +1882,9 @@ def summarize_lot67(path, mode, gemv=False):
             row["caller_tensor_allocations"]=allocations.pop()
         if mode=="profile":
             policies=[]
-            for a0 in (0,2):
-                samples=[rs[a,r] for a in (a0,a0+1) for r in range(reps)]
+            for a0 in ((0,1,2,3,4) if lot69 else (0,2)):
+                indices=(a0,) if lot69 and a0<4 else (a0,a0+1)
+                samples=[rs[a,r] for a in indices for r in range(count)]
                 vals=lambda name:[int(s[name]) for s in samples]
                 totals=vals("elapsed_ns")
                 def derived(s):
@@ -1787,7 +1894,7 @@ def summarize_lot67(path, mode, gemv=False):
                             int(s["elapsed_ns"])-ns("pfReadScope"))
                 remainder=[derived(s) for s in samples]
                 names=("lot67","adaptive") if gemv else ("lot66","extended")
-                policies.append(dict(policy=names[a0//2],
+                policies.append(dict(policy=ARMS69[a0] if lot69 else names[a0//2],
                     median_elapsed_ns=stat.median(totals),
                     stages={phase:dict(calls=int(samples[0][phase+"_calls"]),
                         median_ns=stat.median(vals(phase+"_ns")),
@@ -1799,6 +1906,15 @@ def summarize_lot67(path, mode, gemv=False):
                     median_scope_outside_model_ns=stat.median(x[1] for x in remainder),
                     median_session_outside_scope_ns=stat.median(x[2] for x in remainder)))
             row["policies"]=policies
+        elif lot69:
+            ms=lambda a,r:float(rs[a,r]["ms"])
+            def paired(a):
+                return [2*ms(a,r)/(ms(4,r)+ms(5,r)) for r in range(count)]
+            row.update(repetitions=count,median_ms=[stat.median(ms(a,r) for r in range(count)) for a in range(6)],
+                speedup=stat.median(paired(0)),over_lot68=stat.median(paired(1)),
+                pool_over_blocked=stat.median(paired(2)),blocking_over_parallel=stat.median(paired(3)),
+                wins=sum(v>1 for v in paired(0)),wins_over_lot68=sum(v>1 for v in paired(1)),
+                adaptive_bb_abs_log=stat.median(abs(math.log(ms(4,r)/ms(5,r))) for r in range(count)))
         else:
             if mode=="norm":assert len({r["iters"] for r in rs.values()})==1
             ms=lambda a,r:float(rs[a,r]["ms"])
@@ -1820,12 +1936,20 @@ def summarize_lot67(path, mode, gemv=False):
             scope="Uninstrumented same-binary lot67 vs adaptive GEMV. Auto ISA, prefill per chunk and decode per token."
         scope+=" Allocation counts are caller tensor buffers per timed group. Context peak is cumulative, excluding model construction."
         mode="gemv-"+mode
+    if lot69:
+        if mode=="gemv-lm":
+            scope="Uninstrumented paired latencies, ms per prefill chunk or decode token. Ratios divide reference by mean adaptive time per repetition. Context peak excludes model weights."
+        return dict(schema=2,mode=mode,seed=int(seed),arms=ARMS69,
+                    samples=sum(map(len,groups.values())),scope=scope,geometries=rows)
     return dict(schema=1,mode=mode,seed=int(seed),samples=len(rows)*4*reps,scope=scope,geometries=rows)
 
 if __name__=="__main__":
-    if not __debug__ and any(arg.startswith("--lot68-") for arg in sys.argv):
+    if not __debug__ and any(arg.startswith(("--lot68-","--lot69-","--lot64-lm")) for arg in sys.argv):
         raise RuntimeError("Enable Python assertions for receipt validation")
-    report=(summarize_pool if sys.argv[3:]==["--lot68-pool"] else
+    report=((lambda path:summarize_lot64(path,"loss69")) if sys.argv[3:]==["--lot69-loss"] else
+            summarize_pool if sys.argv[3:] in (["--lot68-pool"],["--lot69-pool"]) else
+            (lambda path:summarize_gemv(path,lot69=True)) if sys.argv[3:]==["--lot69-gemv"] else
+            (lambda path:summarize_lot67(path,sys.argv[3][8:],gemv=True,lot69=True)) if len(sys.argv)==4 and sys.argv[3] in ("--lot69-lm","--lot69-profile") else
             summarize_gemv if sys.argv[3:]==["--lot68-gemv"] else
             (lambda path:summarize_lot67(path,sys.argv[3][8:],gemv=True)) if len(sys.argv)==4 and sys.argv[3] in ("--lot68-lm","--lot68-profile") else
             (lambda path:summarize_lot67(path,sys.argv[3][8:])) if len(sys.argv)==4 and sys.argv[3] in ("--lot67-norm","--lot67-lm","--lot67-profile") else
