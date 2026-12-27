@@ -1,4 +1,8 @@
+<img src="https://raw.githubusercontent.com/ThomasValbret/ThomasValbret/4230ac3aebfb220a2c186a7b709fa870a9024b19/nimml.webp" width="100%" alt="Matrix engine">
+
 # NimML
+
+[Quick start](#quick-start) · [CPU profiling](#cpu-profiling) · [Scope](#scope)
 
 General-purpose, native CPU-first machine learning in Nim (2.4+): tensor operations, classical learning, neural-network training and inference, including (but not limited to) language models. Standalone extraction from nimblue; no mandatory external runtime or Python dependency. MIT license.
 
