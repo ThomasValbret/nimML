@@ -1,0 +1,75 @@
+{
+  "number": 1563,
+  "version": "d66c138201049520d695bdbfae8b8220815657a3",
+  "commands": [
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot64-trace"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "fma"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "bounds"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "scalar"
+    ],
+    [
+      "bash",
+      "tools/run_typed_transformer.sh",
+      "sanitize"
+    ],
+    [
+      "bash",
+      "tools/run_typed_mlp.sh",
+      "release"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot68-gemv",
+      "17"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot68-lm",
+      "17"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot68-lm",
+      "43"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot68-gemv",
+      "43"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot68-profile",
+      "17"
+    ],
+    [
+      "bash",
+      "tools/bench_ordered_attention.sh",
+      "lot68-profile",
+      "43"
+    ]
+  ],
+  "timeout_seconds": 3600,
+  "stop_on_error": false,
+  "redo": false
+}
