@@ -8,7 +8,7 @@ nimml_proof_init
 out=build/ordered-attention/bench
 mkdir -p "$out"
 case "${1:-}" in
-  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode|lot67-norm|lot67-lm|lot67-profile|lot68-gemv|lot68-lm|lot68-profile)
+  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode|lot67-norm|lot67-lm|lot67-profile|lot68-gemv|lot68-lm|lot68-profile|lot69-gemv|lot69-lm|lot69-profile)
     publish_lot64_proof() {
       local status=$?
       trap - EXIT
@@ -41,8 +41,10 @@ if [[ "${1:-}" == lot60-trace ]]; then
   nimml_proof_copy 3 "$out/lot60-bias-trace.json" lot60-bias-trace.json
   exit 0
 fi
-if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace || "${1:-}" == lot64-trace ]]; then
+if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace || "${1:-}" == lot64-trace || "${1:-}" == lot69-trace ]]; then
   lot="${1%-trace}"
+  precision=lot64-lm
+  if [[ "$lot" == lot69 ]]; then lot=lot64; precision=lot69-loss; fi
   trace_flags=(-d:nimmlOperatorTrace)
   operator_mode=--operator-trace
   if [[ "$lot" == lot63 || "$lot" == lot64 ]]; then
@@ -86,12 +88,12 @@ if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace || "${1:-}" == lot64-tr
     nimml_proof_copy 3 "$out/lot63-forward-prototype.json" lot63-forward-prototype.json
   fi
   if [[ "$lot" == lot64 ]]; then
-    python3 tools/ordered_attention_bench_report.py "$obs" "$out/lot64-lm-precision.json" --lot64-lm
+    python3 tools/ordered_attention_bench_report.py "$obs" "$out/$precision-precision.json" "--$precision"
     python3 tools/ordered_attention_bench_report.py "$obs.stages64.json" "$out/lot64-attention-stages.json" --lot64-stages
     for side in norm64 sites64 stages64; do
       nimml_proof_copy 3 "$obs.$side.json" "lot64-$side-observations.json"
     done
-    nimml_proof_copy 3 "$out/lot64-lm-precision.json" lot64-lm-precision.json
+    nimml_proof_copy 3 "$out/$precision-precision.json" "$precision-precision.json"
     nimml_proof_copy 3 "$out/lot64-attention-stages.json" lot64-attention-stages.json
   fi
   for kind in stage bias operator; do
@@ -99,14 +101,14 @@ if [[ "${1:-}" == lot62-trace || "${1:-}" == lot63-trace || "${1:-}" == lot64-tr
   done
   exit 0
 fi
-if [[ "${1:-}" == lot68-gemv || "${1:-}" == lot68-lm || "${1:-}" == lot68-profile ]]; then
+if [[ "${1:-}" =~ ^lot6[89]-(gemv|lm|profile)$ ]]; then
   mode="$1"
   seed="${2:-17}"
   [[ "$seed" =~ ^[0-9]{1,6}$ ]]
   label="$mode-$seed"
   flags=()
   prefix=
-  if [[ "$mode" == lot68-profile ]]; then
+  if [[ "$mode" == *-profile ]]; then
     flags=(-d:nimmlForwardProfile)
     prefix=profile-
   fi
@@ -120,7 +122,21 @@ if [[ "${1:-}" == lot68-gemv || "${1:-}" == lot68-lm || "${1:-}" == lot68-profil
     nimml_proof_copy 3 "$file-summary.json" "$kind-$seed-cpu-summary.json"
     echo "$kind seed=$seed rows=$(( $(wc -l < "$file.csv") - 1 ))"
   }
-  if [[ "$mode" == lot68-gemv ]]; then
+  if [[ "$mode" == lot69-gemv ]]; then
+    "$exe" --lot68-pool "$seed" > "$out/lot69-pool-$seed.csv"
+    report_gemv lot69-pool
+    : > "$out/$label.csv"
+    budgets=(1 2 4 8)
+    if (( 10#$seed % 4 >= 2 )); then budgets=(8 4 2 1); fi
+    # Fresh process per budget to keep the workload within the tuning cache.
+    for budget in "${budgets[@]}"; do
+      "$exe" --lot69-gemv "$seed" "$budget" > "$out/$label-part.csv"
+      if [[ ! -s "$out/$label.csv" ]]; then
+        head -1 "$out/$label-part.csv" >> "$out/$label.csv"
+      fi
+      tail -n +2 "$out/$label-part.csv" >> "$out/$label.csv"
+    done
+  elif [[ "$mode" == lot68-gemv ]]; then
     "$exe" --lot68-pool "$seed" > "$out/lot68-pool-$seed.csv"
     report_gemv lot68-pool
     "$exe" --lot68-gemv "$seed" > "$out/$label.csv"

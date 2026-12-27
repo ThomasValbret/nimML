@@ -2,6 +2,7 @@
 ## Warmed modes alternate per repetition. Full geometry grid plus isolated
 ## score/value phase ablations and explicit hardware-backed ISA comparisons.
 ## Timed regions exclude compilation, setup and validation.
+{.define: nimmlGemvComparison.}
 import std/[sequtils,monotimes,times,math,os,strutils]
 import nimml/core/[tensor,dtype,token_ids,alloc]
 import nimml/parallel/pool
@@ -230,9 +231,18 @@ proc lot56Bench[F:SomeFloat](_:typedesc[F]) =
               st.tuning.phase,",",st.tuning.completed,",",st.tuning.avx2Ns,",",st.tuning.avx512Ns,tuningSamples(st.tuning)
     for ctx in contexts:ctx.shutdown()
 
+const arms69=[tgvLegacy,tgvAdaptive,tgvBlocked,tgvParallel,tgvAdaptive,tgvAdaptive]
+const order69=[0,1,5,2,4,3]
+
+proc budgets69(seed:int):seq[int] =
+  if seed mod 4<2: @[1,2,4,8] else: @[8,4,2,1]
+
+proc label69(arm:int):string =
+  if arm==1:"adaptive68" else: $arms69[arm]
+
 proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false;
     decodeSmall=false;decodeWidth=256;decodeSeed=17;compareNormIsa=false;compareNormRows=false;
-    compareGemv=false;gemvAccurate=false) =
+    compareGemv=false;gemvAccurate=false;lot69=false) =
   # Larger than the Decimal fixtures; performance only, no claim of
   # high-precision reference on this synthetic model.
   let d=if decodeSmall:decodeWidth else:256
@@ -271,11 +281,17 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
     # separate binaries. The prefill and decode arms share the same session.
     # Lot68 varies only the one-row policy. Reuse sessions, timing and
     # bit checks; isolate each width/product pair in a fresh tuner process.
-    let models=[build(tgpAccurateResidual,accurateForward=gemvAccurate,accurateNorm=true),
+    var models= @[build(tgpAccurateResidual,accurateForward=gemvAccurate,accurateNorm=true),
                 build(tgpAccurateResidual,accurateForward=gemvAccurate,accurateNorm=true,
                   extendRows=compareNormRows,gemv=(if compareGemv:tgvAdaptive else:tgvLegacy))]
-    let repetitions=(when defined(nimmlForwardProfile):4 else:(if compareGemv:8 else:12))
-    let budgets=if compareGemv: @[1,2,4,8] else: @[1,4,8]
+    if lot69:
+      # Four distinct sets of model weights. Both adaptive implementations
+      # and the duplicate arm share the same immutable model.
+      for policy in [tgvBlocked,tgvParallel]:
+        models.add(build(tgpAccurateResidual,accurateForward=gemvAccurate,
+          accurateNorm=true,gemv=policy))
+    let repetitions=if lot69:6 elif defined(nimmlForwardProfile):4 elif compareGemv:8 else:12
+    let budgets=if lot69:budgets69(decodeSeed) elif compareGemv: @[1,2,4,8] else: @[1,4,8]
     let prefixes=if compareGemv: @[8,32] else: @[8,9,32,128]
     for threads in budgets:
       let ctx=newExecutionContext(threads=threads,memoryLimit=128*1024*1024)
@@ -283,10 +299,17 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
         for prefix in prefixes:
           var referencePrefill:TensorOf[F]
           var reference:seq[TensorOf[F]]
-          for rep in -2..<repetitions:
-            for j in 0..<4:
-              let arm=(j+rep+2+decodeSeed) mod 4
-              let sess=newTypedGenerationSession(models[arm div 2],n,pageSize=8)
+          let revisit=lot69 and not defined(nimmlForwardProfile) and
+            F is float32 and d==512 and threads==2 and prefix==8 and gemvAccurate
+          let rounds=if revisit:24 else:repetitions
+          let warm=if lot69:3 else:2
+          for rep in -warm..<rounds:
+            for j in 0..<(if lot69:6 else:4):
+              let arm=if lot69:(order69[j]+rep+6+decodeSeed) mod 6
+                      else:(j+rep+2+decodeSeed) mod 4
+              benchmarkLot68=compareGemv and (not lot69 or arm==1)
+              let model=if lot69:[0,1,2,3,1,1][arm] else:arm div 2
+              let sess=newTypedGenerationSession(models[model],n,pageSize=8)
               when defined(nimmlForwardProfile):
                 resetTypedForwardProfile()
               if compareGemv:resetTensorAllocationCount()
@@ -313,8 +336,9 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
                 for i in 0..<4:exactNormBits(logits[i],reference[i])
               doAssert sess.sessionStats.tokens==prefix+4
               if rep>=0:
-                let common=dtype & "," & $decodeSeed & "," & $threads & "," & $d & "," &
+                var common=dtype & "," & $decodeSeed & "," & $threads & "," & $d & "," &
                   $prefix & "," & $arm & "," & $rep & ","
+                if lot69:common.add(label69(arm) & "," & $j & ",")
                 let preCommon=if compareGemv: common & $ord(gemvAccurate) & "," & $preAllocs & "," else:common
                 let decCommon=if compareGemv: common & $ord(gemvAccurate) & "," & $decAllocs & "," else:common
                 when defined(nimmlForwardProfile):
@@ -330,6 +354,7 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
                         line.add("," & $item.nativeCalls & "," & $item.nativeCells & "," &
                           $item.scalarCells & "," & $item.replayedCells & "," & $item.tileTasks)
                         if compareGemv:line.add("," & $item.blockedCells)
+                        if lot69:line.add("," & $item.kv64Cells & "," & $item.tuningCalls & "," & $item.settledCalls)
                         for isa in CpuIsa:line.add("," & $item.isaCalls[isa])
                     echo line
                 else:
@@ -1056,16 +1081,24 @@ const gemvGrid = [
   (1,1024,1024,false), (1,1536,1536,false), (1,2048,2048,false),
   (2,256,256,false), (4,256,256,false),
   (1,512,128,true), (1,512,1025,true), (1,1024,2048,true)]
+const grid69 = [
+  (1,127,64,false),(1,128,63,false),(1,128,64,false),(1,128,65,false),
+  (1,129,64,false),(1,64,128,false),(1,127,129,false),(1,128,128,false),
+  (1,256,256,false),(1,512,255,false),(1,512,256,false),(1,512,257,false),
+  (1,512,512,false),(1,512,768,false),(1,768,512,false),(1,513,575,false),
+  (1,768,768,false),(1,1024,1024,false),(1,2048,2048,false),
+  (2,256,256,false),(4,256,256,false),(1,128,64,true),(1,512,1025,true)]
 const gemvArms = [tgvLegacy,tgvLegacy,tgvBlocked,tgvParallel,tgvAdaptive,tgvAdaptive]
 
-proc benchGemv[F:SomeFloat](seed:int; _:typedesc[F]) =
+proc benchGemv[F:SomeFloat](seed:int; _:typedesc[F]; budget=0) =
+  let lot69=budget>0
   const dtype=(when F is float64:"f64" else:"f32")
   var backends=pairedBackends()
   if backends.len>1:backends.delete(0)
   let available=backends.mapIt($it).join("|")
   for be in backends:
-    for threads in [1,2,4,8]:
-      for (m,k,n,transposed) in gemvGrid:
+    for threads in (if lot69: @[budget] else: @[1,2,4,8]):
+      for (m,k,n,transposed) in (if lot69: @grid69 else: @gemvGrid):
         let a=patterned([m,k],seed,F)
         let b=if transposed:unsafeTranspose(patterned([n,k],seed+3,F))
               else:patterned([k,n],seed+3,F)
@@ -1074,11 +1107,26 @@ proc benchGemv[F:SomeFloat](seed:int; _:typedesc[F]) =
           for accurate in [false,true]:
             let iters=max(1,131072 div (m*k*n))
             let reference=if accurate:matmulProductAccurate(a,b) else:matmulAs(a,b,F,F,F)
+            var traces:array[TypedGemvPolicy,string]
+            if lot69 and m==1 and k*n>131072 and threads>1:
+              benchmarkLot68=false
+              # Exclude online trials from steady-state samples, yet retain
+              # the selected count, phase and trial count in every receipt.
+              for mode in [tgvParallel,tgvAdaptive]:
+                for z in 0..<16:
+                  let warm=if accurate:matmulProductAccurate(a,b,gemv=mode)
+                           else:matmulAs(a,b,F,F,F,gemv=mode)
+                  exactNormBits(warm,reference)
+                  let sample=lastTypedContractionStats()
+                  if sample.scheduling.phase notin {otpWarmup,otpSample}:break
+                  if z>0:traces[mode].add("|")
+                  traces[mode].add($sample.tileTasks & "/" & $sample.scheduling.elapsedNs)
             # Williams order balances execution position and predecessor.
             for rep in -2..<6:
               for pos in [0,1,5,2,4,3]:
                 let arm=(pos+rep+seed+6) mod gemvArms.len
-                let policy=gemvArms[arm]
+                let policy=if lot69:arms69[arm] else:gemvArms[arm]
+                benchmarkLot68=not lot69 or arm==1
                 var y:TensorOf[F]
                 resetTensorAllocationCount()
                 let start=getMonoTime()
@@ -1092,10 +1140,14 @@ proc benchGemv[F:SomeFloat](seed:int; _:typedesc[F]) =
                 doAssert allocations==iters and st.nativeCells+st.scalarCells==m*n
                 doAssert st.tuning.phase==otpBypass and st.replayedCells==0
                 if rep>=0:
+                  let extra=if lot69: "," & $st.kv64Cells & "," & $st.scheduling.phase &
+                    "," & $st.scheduling.completed & "," & $st.scheduling.limit & "," &
+                    (if rep==0 and arm in [3,4]:traces[policy] else:"") else:""
+                  let label=if lot69:label69(arm) else: $policy
                   echo dtype,",",seed,",",threads,",",be,",",available,",",ctx.isa,",",m,",",k,",",n,",",
-                    ord(transposed),",",ord(accurate),",",arm,",",policy,",",rep,",",iters,",",ns,",",
+                    ord(transposed),",",ord(accurate),",",arm,",",label,",",rep,",",iters,",",ns,",",
                     allocations,",",ctx.memoryPeakUsed,",",st.isa,",",st.nativeCells,",",
-                    st.scalarCells,",",st.replayedCells,",",st.tileTasks,",",st.blockedCells
+                    st.scalarCells,",",st.replayedCells,",",st.tileTasks,",",st.blockedCells,extra
         ctx.shutdown()
 
 proc benchPool(seed:int) =
@@ -1119,21 +1171,28 @@ proc benchPool(seed:int) =
         if rep>=0:echo seed,",",threads,",",rep,",",iters,",",ns
     ctx.shutdown()
 
-if paramCount()==2 and paramStr(1)=="--lot68-gemv":
+if (paramCount()==2 and paramStr(1)=="--lot68-gemv") or
+    (paramCount()==3 and paramStr(1)=="--lot69-gemv"):
+  let budget=if paramCount()==3:parseInt(paramStr(3)) else:0
+  doAssert paramCount()==2 or budget in [1,2,4,8]
   let seed=parseInt(paramStr(2))
-  echo "dtype,seed,threads,backend,available,requested_isa,m,k,n,transposed,accurate,arm,policy,rep,iters,elapsed_ns,allocations,peak_bytes,isa,native_cells,scalar_cells,replayed_cells,tile_tasks,blocked_cells"
-  benchGemv(seed,float32)
-  benchGemv(seed,float64)
+  echo "dtype,seed,threads,backend,available,requested_isa,m,k,n,transposed,accurate,arm,policy,rep,iters,elapsed_ns,allocations,peak_bytes,isa,native_cells,scalar_cells,replayed_cells,tile_tasks,blocked_cells",
+    (if budget>0:",kv64_cells,schedule,completed,limit,trials" else:"")
+  benchGemv(seed,float32,budget)
+  benchGemv(seed,float64,budget)
 elif paramCount()==2 and paramStr(1)=="--lot68-pool":
   echo "seed,threads,rep,iters,elapsed_ns"
   benchPool(parseInt(paramStr(2)))
-elif paramCount()==4 and paramStr(1) in ["--lot68-lm","--lot68-profile"]:
-  doAssert (paramStr(1)=="--lot68-profile")==defined(nimmlForwardProfile)
+elif paramCount()==4 and paramStr(1) in ["--lot68-lm","--lot68-profile","--lot69-lm","--lot69-profile"]:
+  let lot69=paramStr(1).startsWith("--lot69-")
+  doAssert paramStr(1).endsWith("-profile")==defined(nimmlForwardProfile)
   let seed=parseInt(paramStr(2))
   let width=parseInt(paramStr(3))
   let accurate=parseInt(paramStr(4))==1
   doAssert width in [128,256,512,768] and paramStr(4) in ["0","1"]
-  var header="phase,dtype,seed,threads,width,prefix,arm,rep,accurate,allocations,"
+  var header="phase,dtype,seed,threads,width,prefix,arm,rep,"
+  if lot69:header.add("policy,position,")
+  header.add("accurate,allocations,")
   when defined(nimmlForwardProfile):
     header.add("elapsed_ns,peak_bytes")
     for phase in TypedForwardPhase:
@@ -1142,13 +1201,15 @@ elif paramCount()==4 and paramStr(1) in ["--lot68-lm","--lot68-profile"]:
       if phase in TypedForwardAffinePhases:
         for field in ["native_calls","native_cells","scalar_cells","replayed_cells","tile_tasks","blocked_cells"]:
           header.add("," & $phase & "_" & field)
+        if lot69:
+          for field in ["kv64_cells","tuning_calls","settled_calls"]:header.add("," & $phase & "_" & field)
         for isa in CpuIsa:header.add("," & $phase & "_" & $isa)
   else:header.add("ms,peak_bytes")
   echo header
   benchLanguage(float32,decodeSmall=true,decodeWidth=width,decodeSeed=seed,
-    compareGemv=true,gemvAccurate=accurate)
+    compareGemv=true,gemvAccurate=accurate,lot69=lot69)
   benchLanguage(float64,decodeSmall=true,decodeWidth=width,decodeSeed=seed,
-    compareGemv=true,gemvAccurate=accurate)
+    compareGemv=true,gemvAccurate=accurate,lot69=lot69)
 elif paramCount()==2 and paramStr(1)=="--lot67-norm":
   let seed=parseInt(paramStr(2))
   echo "phase,dtype,seed,rows,width,threads,capture,backend,isa,arm,rep,iters,ms,peak_bytes"

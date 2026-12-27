@@ -54,7 +54,10 @@ proc softmaxLogitsRaw*[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
     let denom=s.value
     for j in 0..<c: q[i*c+j]/=denom
 
-proc crossEntropyLogitsRaw*[F:SomeFloat](x:TensorOf[F]; labels:openArray[int]):TypedLogitsLoss[F] =
+proc crossEntropyLogitsRaw*[F:SomeFloat](x:TensorOf[F]; labels:openArray[int];
+    accurateLoss=false):TypedLogitsLoss[F] =
+  ## Optionally widen the FP32 row shift, exponentials, log1p and sum.
+  ## Gradient arithmetic stays native. No FP64 tensor or second row pass.
   validate(x)
   let n=x.shape[0]; let c=x.shape[1]
   if labels.len!=n: raise newException(ValueError,"typed logits label count mismatch")
@@ -64,27 +67,38 @@ proc crossEntropyLogitsRaw*[F:SomeFloat](x:TensorOf[F]; labels:openArray[int]):T
   result.gradient=emptyOf[F](x.shape)
   let p=x.basePtr; let q=result.gradient.basePtr
   var total:LossSum[F]
+  var wideTotal:LossSum[float64]
   for i in 0..<n:
     let start=i*x.strides[0]; let step=x.strides[1]
     let m=rowPeak(p,start,step,c); let target=labels[i]
     var rest,other:LossSum[F]
+    var wideRest:LossSum[float64]
     for j in 0..<c:
       let e=exp(p[start+j*step]-m.peak)
       q[i*c+j]=e
-      if j!=m.index: rest.add(e)
+      if j!=m.index:
+        rest.add(e)
+        when F is float32:
+          if accurateLoss:
+            wideRest.add(exp(float64(p[start+j*step])-float64(m.peak)))
       if j!=target: other.add(e)
     let r=rest.value
     let denom=F(1)+r
     # Subtract the max BEFORE adding log(denominator); retain very small loss
     # for correctly classified rows (log1p) and very small target gradients.
-    total.add(checked((m.peak-p[start+target*step])+log1p(r)))
+    if F is float32 and accurateLoss:
+      let gap=float64(m.peak)-float64(p[start+target*step])
+      wideTotal.add(checked(gap+log1p(wideRest.value)))
+    else:
+      total.add(checked((m.peak-p[start+target*step])+log1p(r)))
     for j in 0..<c:
       q[i*c+j]=if j==target: -other.value/denom else: q[i*c+j]/denom
-  result.sumLoss=checked(total.value)
+  result.sumLoss=if F is float32 and accurateLoss:checked(F(wideTotal.value))
+                 else:checked(total.value)
 
 proc typedCrossEntropy*[F:SomeFloat](x:TensorOf[F]; labels:openArray[int];
-    mean = true):TensorOf[F] =
-  let r=crossEntropyLogitsRaw(x.detach,labels)
+    mean = true; accurateLoss=false):TensorOf[F] =
+  let r=crossEntropyLogitsRaw(x.detach,labels,accurateLoss)
   let divisor=if mean: F(r.samples) else: F(1)
   result=fullOf[F]([1],r.sumLoss/divisor)
   if isGradEnabled() and x.requiresGrad:

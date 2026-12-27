@@ -27,6 +27,8 @@ type
     nativeF16Conversion*: bool
     tileTasks*: int ## logical independent tile ranges; 1 = serial
     tuning*:OrderedTuneStats
+    scheduling*:GemvTaskStats
+    kv64Cells*:int ## precise dense 128x64, including replay
   Compensated[F] = object
     total, correction: F
 
@@ -266,7 +268,20 @@ const strictTileWork = 16384.0 # avoid dispatch/closure overhead for tiny contra
 const strictParallelWork = 1048576.0 # complete-cell work, never split K
 const strictWorkPerTask = 262144.0
 
-proc gemvTaskCap(work:float64; lanes,n,elementBytes:int; strided:bool):int =
+# The benchmark build can reproduce lot 68 alongside the current policy.
+# Neither the switch nor its branch is present in library builds.
+when defined(nimmlGemvComparison):
+  var benchmarkLot68* {.threadvar.}:bool
+else:
+  const benchmarkLot68=false
+
+proc smallGemv(m,k,n,bc:int; gemv:TypedGemvPolicy):bool {.inline.} =
+  # Full groups only. For neighbouring widths reuse the multi-vector loop
+  # and its single-vector and scalar tails. Do not admit transposed heads.
+  not benchmarkLot68 and gemv in {tgvBlocked,tgvAdaptive} and
+    m==1 and bc==1 and n>=32 and float64(k)*float64(n)>=8192.0
+
+proc gemvTaskCap68(work:float64; lanes,n,elementBytes:int; strided:bool):int =
   # Estimate cost in vector iterations (ISA and product mode determine lanes).
   # A strided head gathers its lanes. Bound submission overhead even for
   # narrow vectors. A pool needs two grains and a cache line per task.
@@ -276,9 +291,23 @@ proc gemvTaskCap(work:float64; lanes,n,elementBytes:int; strided:bool):int =
   if work < 2.0*grain or byWidth<2: return 1
   min(min(parallelCapacity(),byWidth),int(min(float64(maxStrictTasks),work/grain)))
 
+proc gemvTaskLimit(work:float64; lanes,n,elementBytes,units,budget:int;
+    strided,accurate:bool):int =
+  # 512x256 lost all paired parallel comparisons on EPYC. Keep contiguous
+  # work through that size local. Cheaper, wider lanes need more work to
+  # cover a submission. A gather has a higher per-product cost.
+  if budget<=1:return 1
+  let grain=if strided:81920
+            elif elementBytes==4 and not accurate:max(114688,8192*lanes)
+            elif accurate and elementBytes==8:81920
+            else:98304
+  let byWidth=n div max(lanes,64 div elementBytes)
+  let byWork=int(min(float64(maxStrictTasks),work/float64(grain)))
+  max(1,min(min(units,byWidth),min(budget,byWork)))
+
 proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
     ao,bo,m,k,n,ar,ac,br,bc: int; add: bool;
-    dispatch: StrictTileDispatch; accurate:bool; gemv:TypedGemvPolicy): TypedContractionStats =
+    dispatch: StrictTileDispatch; accurate:bool; gemv:TypedGemvPolicy; isaSampling:bool): TypedContractionStats =
   ## Raw validated pointers only in the worker closure, no owner mutation
   ## or tensor allocation. One worker owns a complete output cell and all
   ## its K terms; exceptional cells replay against the unchanged initial C.
@@ -290,11 +319,6 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
   let outerBlocks = (outer-1) div rowTile+1
   let innerBlocks = (inner-1) div lanes+1
   let work = float64(m)*float64(n)*float64(k)
-  let cap = if gemv in {tgvParallel,tgvAdaptive}:
-              gemvTaskCap(work,lanes,n,sizeof(F),bc!=1)
-            elif work >= strictParallelWork:
-              min(parallelCapacity(),int(min(float64(maxStrictTasks),work/strictWorkPerTask)))
-            else: 1
   let multi = if gemv in {tgvBlocked,tgvAdaptive} and bc==1:
                 strictGemvDispatch(F is float64,accurate,dispatch.isa)
               else: StrictGemvDispatch(vectors:1)
@@ -302,13 +326,37 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
   # any remaining complete vectors and the single scalar tail.
   let groups = if multi.kernel!=nil: inner div (lanes*multi.vectors) else: 0
   let units = if groups>0: groups else: innerBlocks
+  var cap=1
+  var trial:GemvTaskTrial
+  if gemv in {tgvParallel,tgvAdaptive}:
+    if benchmarkLot68:
+      cap=gemvTaskCap68(work,lanes,n,sizeof(F),bc!=1)
+    elif work>131072.0:
+      let budget=parallelCapacity()
+      let limit=gemvTaskLimit(work,lanes,n,sizeof(F),units,budget,bc!=1,accurate)
+      if limit>1:
+        # Keep the scheduling policy constant during ISA trials. Sample
+        # only the selected ISA afterwards, with the full pool round trip.
+        cap=min(limit,if work<393216.0:1 elif work<786432.0:2 else:4)
+        if not isaSampling:
+          let key:OrderedTuneKey=[3,ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
+            ord(add),budget,ord(gemv),ord(dispatch.isa),limit,units,lanes]
+          trial=beginGemvTasks(key,limit,cap)
+          cap=trial.tasks
+  elif work>=strictParallelWork:
+    cap=min(parallelCapacity(),int(min(float64(maxStrictTasks),work/strictWorkPerTask)))
+  defer:cancelGemvTasks(trial)
   let outerTasks = min(outerBlocks,cap)
   let innerTasks = min(units,max(1,cap div outerTasks))
   let tasks = outerTasks*innerTasks
   let addFlag = cint(ord(add))
   let kernel = dispatch.kernel
-  var counts: array[maxStrictTasks,TypedContractionStats]
-  let results = cast[ptr UncheckedArray[TypedContractionStats]](addr counts[0])
+  # Per-task storage contains only the counters written once by the worker.
+  # ISA and scheduler observations belong to the submitting thread.
+  type TileCounts = object
+    nativeCells, scalarCells, replayedCells, blockedCells:int
+  var counts: array[maxStrictTasks,TileCounts]
+  let results = cast[ptr UncheckedArray[TileCounts]](addr counts[0])
   proc boundary(i,n,t: int): int {.inline.} =
     i*(n div t)+min(i,n mod t)
   proc run(lo,hi: int) {.gcsafe.} =
@@ -319,7 +367,7 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
       let oEnd = boundary(ot+1,outerBlocks,outerTasks)
       let i0 = boundary(it,units,innerTasks)
       let iEnd = boundary(it+1,units,innerTasks)
-      var stat: TypedContractionStats
+      var stat: TileCounts
       template scalar(i,j: int) =
         block:
           let ci = i*n+j
@@ -394,21 +442,39 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
     result.scalarCells += counts[t].scalarCells
     result.replayedCells += counts[t].replayedCells
     result.blockedCells += counts[t].blockedCells
+  result.scheduling=finishGemvTasks(trial,result.replayedCells==0)
 
 proc tunedStrictTiles[F:SomeFloat](ap,bp,cp:ptr UncheckedArray[F];
     ao,bo,m,k,n,ar,ac,br,bc:int;add,accurate:bool;gemv:TypedGemvPolicy):TypedContractionStats =
   var dispatch=strictTileDispatch(F is float64,accurate)
   if dispatch.kernel==nil or (m<dispatch.lanes and n<dispatch.lanes):return
   let policy=if m==1:gemv else:tgvLegacy
+  if accurate and not benchmarkLot68 and policy in {tgvBlocked,tgvAdaptive} and
+      k==128 and n==64 and ac==1 and br==64 and bc==1 and not add:
+    let kernel=kv64Dispatch(F is float64,dispatch.isa)
+    if kernel!=nil:
+      # No closure, task array, panel or tail for the dense K/V case.
+      let mask=kernel(cp,offsetPtr(ap,ao),offsetPtr(bp,bo))
+      result=TypedContractionStats(isa:dispatch.isa,tileTasks:1,
+        blockedCells:64,kv64Cells:64,nativeCells:64)
+      if mask!=high(uint64):
+        for j in 0..<64:
+          if (mask and (1'u64 shl j))==0:
+            cp[j]=accurateCell(ap,bp,ao,bo+j,1,64,128)
+            dec result.nativeCells
+            inc result.scalarCells
+            inc result.replayedCells
+      return
   var trial:OrderedTuneTicket
   if dispatch.isa==isaAvx512Fma and float64(m)*float64(k)*float64(n)>=65536.0:
     let key:OrderedTuneKey=[2,ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
-      ord(add),parallelCapacity(),ord(policy),0,0,0,0]
+      ord(add),parallelCapacity(),ord(policy),ord(benchmarkLot68 and policy!=tgvLegacy),0,0,0]
     trial=beginOrderedTune(key,dispatch.isa,orderedTuningAllowed())
     if trial.isa==isaAvx2Fma:dispatch=strictTileDispatch(F is float64,accurate,isaAvx2Fma)
   defer:cancelOrderedTune(trial)
   startOrderedTune(trial)
-  result=strictTiles(ap,bp,cp,ao,bo,m,k,n,ar,ac,br,bc,add,dispatch,accurate,policy)
+  result=strictTiles(ap,bp,cp,ao,bo,m,k,n,ar,ac,br,bc,add,dispatch,accurate,policy,
+    trial.stats.phase in {otpWarmup,otpSample})
   result.tuning=finishOrderedTune(trial,successful=result.replayedCells==0)
 
 proc contractionShape[A,B](a: TensorOf[A]; b: TensorOf[B]; vector: static bool): seq[int] =
@@ -466,7 +532,8 @@ proc contractInto[A,B,C,F,R](dst: TensorOf[R]; a: TensorOf[A]; b: TensorOf[B];
   # widened products on their already-qualified kernels. Scalar and small
   # shapes retain the reference path and never create a pool submission.
   when A is F and B is F and C is F and R is F:
-    if k >= 8 and float64(m)*float64(n)*float64(k)>=strictTileWork:
+    if k >= 8 and (float64(m)*float64(n)*float64(k)>=strictTileWork or
+        smallGemv(m,k,n,bc,gemv)):
       let stats=tunedStrictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,add,false,gemv)
       if stats.nativeCells+stats.scalarCells>0:
         lastContraction=stats
@@ -585,7 +652,8 @@ proc matmulProductAccurate*[F:SomeFloat](a,b:TensorOf[F];gemv:TypedGemvPolicy=tg
     return
   let ap=a.unsafeStorage.data;let bp=b.unsafeStorage.data;let cp=result.basePtr
   let ar=a.strides[0];let ac=a.strides[1];let br=b.strides[0];let bc=b.strides[1]
-  if k>=8 and float64(m)*float64(n)*float64(k)>=strictTileWork:
+  if k>=8 and (float64(m)*float64(n)*float64(k)>=strictTileWork or
+      smallGemv(m,k,n,bc,gemv)):
     let stats=tunedStrictTiles(ap,bp,cp,a.offset,b.offset,m,k,n,ar,ac,br,bc,false,true,gemv)
     if stats.nativeCells+stats.scalarCells>0:
       lastContraction=stats
