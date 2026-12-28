@@ -1,12 +1,16 @@
 /* Noyaux INT8 x86 pour QuantLinear (cvt epi8→f32 + FMA ; VNNI dispo). TU isolée. */
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC target("avx512f,avx512bw,avx512vl,fma")
 #endif
 
 #include <immintrin.h>
 #include <stdint.h>
+
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx512f,avx512bw,avx512vl,fma"))), apply_to=function)
+#endif
 
 /* y[outF] = (x_f32 · W_i8_rowmajor[out][in]) * scales + bias */
 void nml_int8_gemv_f32(float* y, const float* x, const int8_t* w,
@@ -104,7 +108,10 @@ void nml_int8_quad_f32(float* y0, float* y1, float* y2, float* y3,
   }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__clang__)
+#pragma clang attribute pop
+__attribute__((target("avx512f,avx512bw,avx512vl,fma,avx512vnni")))
+#elif defined(__GNUC__)
 __attribute__((target("avx512vnni")))
 #endif
 void nml_vnni_gemv_u8i8(float* y, const uint8_t* x_u8, const int8_t* w,

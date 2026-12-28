@@ -2,13 +2,17 @@
  * #pragma GCC target confine l'ISA à cette TU — le reste du binaire reste portable. */
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC target("avx2,fma")
 #endif
 
 #include <immintrin.h>
 #include <math.h>
 #include <stdint.h>
+
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx2,fma"))), apply_to=function)
+#endif
 
 static inline __m256 exp256_ps(__m256 x) {
   const __m256 hi = _mm256_set1_ps(88.3762626647949f);
@@ -314,4 +318,7 @@ void nml_avx2_micro8x8(float* c, long ldc, const float* ap, const float* b,
   for (int r = 0; r < 8; ++r) _mm256_storeu_ps(c + r * ldc, acc[r]);
 }
 
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif
 #endif /* x86 */

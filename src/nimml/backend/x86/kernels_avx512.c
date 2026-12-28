@@ -3,13 +3,17 @@
  * Commentaires en français (contrat backends). */
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC target("avx512f,avx512dq,avx512bw,avx512vl,fma")
 #endif
 
 #include <immintrin.h>
 #include <math.h>
 #include <stdint.h>
+
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma"))), apply_to=function)
+#endif
 
 static inline __m512 exp512_ps(__m512 x) {
   const __m512 hi = _mm512_set1_ps(88.3762626647949f);
@@ -332,4 +336,7 @@ void nml_avx512_micro8x8(float* c, long ldc, const float* ap, const float* b,
   for (int r = 0; r < 8; ++r) _mm256_storeu_ps(c + r * ldc, acc[r]);
 }
 
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif
 #endif /* x86 */
