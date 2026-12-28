@@ -2,7 +2,7 @@
 
 # NimML
 
-[Quick start](#quick-start) · [CPU profiling](#cpu-profiling) · [Scope](#scope)
+[Quick start](#quick-start) · [CPU profiling](#cpu-profiling) · [Scope](#scope) · [Capability inventory](docs/CAPABILITIES.md)
 
 General-purpose, native CPU-first machine learning in Nim (2.4+): tensor operations, classical learning, neural-network training and inference, including (but not limited to) language models. Standalone extraction from nimblue; no mandatory external runtime or Python dependency. MIT license.
 
@@ -13,8 +13,8 @@ General-purpose, native CPU-first machine learning in Nim (2.4+): tensor operati
 ```sh
 nimble test
 # Only on an x86 CPU supporting AVX2 and FMA:
-# Compiles the whole test binary with -mavx2/-mfma for CI qualification
-# until per-kernel ISA dispatch lands (see roadmap).
+# Separate whole-binary ISA qualification with -mavx2/-mfma;
+# normal builds use runtime dispatch.
 nimble testSimd
 nimble demos
 nimble install
