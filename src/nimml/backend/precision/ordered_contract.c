@@ -100,6 +100,48 @@
     (sum) = t; \
 } while (0)
 
+/* Test the actual storage vector, AFTER narrowing a widened FP32 dot.
+ * The full-store path requires a contiguous, complete, all-finite group.
+ * A strided view or even one failed lane keeps the original lane stores. */
+#if defined(__x86_64__)
+/* FPCLASS 0x99 = quiet/signalling NaN or either infinity. */
+#define FINITE_sf16(y) (_mm512_fpclass_ps_mask(y,0x99)==0)
+#define FINITE_d8(y) (_mm512_fpclass_pd_mask(y,0x99)==0)
+#define FINITE_f8(y) (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps( \
+    _mm256_set1_ps(-0.0f),y),_mm256_set1_ps(INFINITY),_CMP_LT_OQ))==255)
+#define FINITE_sf8 FINITE_f8
+#define FINITE_f4(y) (_mm_movemask_ps(_mm_cmp_ps(_mm_andnot_ps( \
+    _mm_set1_ps(-0.0f),y),_mm_set1_ps(INFINITY),_CMP_LT_OQ))==15)
+#define FINITE_d4(y) (_mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd( \
+    _mm256_set1_pd(-0.0),y),_mm256_set1_pd(INFINITY),_CMP_LT_OQ))==15)
+#elif defined(__aarch64__)
+#define FINITE_d2(y) (vminvq_u32(vreinterpretq_u32_u64(vcltq_f64( \
+    vabsq_f64(y),vdupq_n_f64(INFINITY))))!=0)
+#define FINITE_sf4(y) (vminvq_u32(vcltq_f32(vabsq_f32(y),vdupq_n_f32(INFINITY)))!=0)
+#define FINITE_f2(y) (vminv_u32(vclt_f32(vabs_f32(y),vdup_n_f32(INFINITY)))!=0)
+#endif
+#define ROUND_plain(F,v) (v)
+#define ROUND_f32(F,v) __builtin_convertvector(v,F)
+#define ROUND_f64(F,v) (v)
+#if defined(NML_FREEZE_72) || defined(NML_OLD_STORE)
+#define STORE_GROUP(T,F,L,ptr,stride,base,v,mode) do { \
+    for(int l=0;l<L;l++){ \
+        T rounded=(T)(v)[l]; \
+        if(isfinite(rounded)){(ptr)[l*(stride)]=rounded; mask|=UINT64_C(1)<<((base)+l);} \
+    } \
+} while(0)
+#else
+#define STORE_GROUP(T,F,L,ptr,stride,base,v,mode) do { \
+    F rounded=CAT2(ROUND_,mode)(F,v); \
+    if((stride)==1 && CAT2(FINITE_,F)(rounded)){ \
+        memcpy((ptr),&rounded,sizeof(rounded)); \
+        mask|=((UINT64_C(1)<<(L))-1)<<(base); \
+    }else for(int l=0;l<L;l++) if(isfinite(rounded[l])){ \
+        (ptr)[l*(stride)]=rounded[l]; mask|=UINT64_C(1)<<((base)+l); \
+    } \
+} while(0)
+#endif
+
 /* Convert from F32 only after the F32 multiply for round32. For round64,
  * widen both operands before multiplication. Neither path uses FMA. */
 #define PRODUCT_f64(V,F,va,vb) ((va)*(vb))
@@ -125,9 +167,7 @@ ATTR uint32_t NAME(double *out, const T *broadcast, const T *lanes, \
     } \
     V result = sum+corr; \
     uint32_t mask = 0; \
-    for (int l=0;l<L;l++) if (isfinite(result[l])) { \
-        out[l*os] = result[l]; mask |= UINT32_C(1)<<l; \
-    } \
+    STORE_GROUP(double,V,L,out,os,0,result,plain); \
     return mask; \
 }
 
@@ -177,9 +217,7 @@ FAMILY(,nml_ordered_neon,d2,u2,f2,2)
     uint64_t mask=0; \
     for(int r=0;r<ROWS;r++){ \
         V value=sum[r]+corr[r]; \
-        for(int l=0;l<L;l++) if(isfinite(value[l])) { \
-            out[r*os+l*ol]=value[l]; mask|=UINT64_C(1)<<(r*L+l); \
-        } \
+        STORE_GROUP(T,V,L,out+r*os,ol,r*L,value,plain); \
     } \
     return mask; \
 } while(0)
@@ -242,9 +280,7 @@ STRICT_KERNEL(,nml_strict_neon_f64,double,d2,u2,2)
     uint64_t mask=0; \
     for(int r=0;r<R;r++){ \
         V value=sum[r]+corr[r]; \
-        for(int l=0;l<L;l++){ T rounded=(T)value[l]; \
-            if(isfinite(rounded)){out[r*os+l*ol]=rounded;mask|=UINT64_C(1)<<(r*L+l);} \
-        } \
+        STORE_GROUP(T,F,L,out+r*os,ol,r*L,value,MODE); \
     } return mask; \
 } while(0)
 #define ACC_KERNEL(ATTR,NAME,T,V,U,F,L,MODE,FMA) \
@@ -307,10 +343,7 @@ ATTR uint64_t NAME(T *out,const T *x,const T *w,int64_t k,int64_t xs,int64_t ws,
     uint64_t mask=0; \
     for(int g=0;g<G;g++){ \
         V value=sum[g]+corr[g]; \
-        for(int l=0;l<L;l++){ \
-            T rounded=(T)value[l]; \
-            if(isfinite(rounded)){out[g*L+l]=rounded; mask|=UINT64_C(1)<<(g*L+l);} \
-        } \
+        STORE_GROUP(T,F,L,out+g*L,1,g*L,value,MODE); \
     } \
     return mask; \
 }
@@ -339,9 +372,8 @@ GEMV_FAMILY(,nml_gemv_neon,sf4,su4,d2,u2,f2,2,4,FMA2)
 #define KV_WIDEN_8(v) _mm512_cvtps_pd(v)
 #define KV_WEIGHT_f32(L,v) CAT2(KV_WIDEN_,L)(v)
 #define KV_WEIGHT_f64(L,v) (v)
-#define KV_FINITE_2(y) (vminvq_u32(vreinterpretq_u32_u64(vcltq_f64(vabsq_f64(y),vdupq_n_f64(INFINITY)))) != 0)
-#define KV_FINITE_4(y) (_mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd( \
-    _mm256_set1_pd(-0.0),y),_mm256_set1_pd(INFINITY),_CMP_LT_OQ)) == 15)
+#define KV_FINITE_2 FINITE_d2
+#define KV_FINITE_4 FINITE_d4
 #define KV_FINITE_8(y) (_mm512_cmp_pd_mask(_mm512_abs_pd(y), \
     _mm512_set1_pd(INFINITY),_CMP_LT_OQ) == 255)
 #define KV_ROUND_f32(F,v) __builtin_convertvector(v,F)

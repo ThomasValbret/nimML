@@ -815,14 +815,14 @@ proc checkOrderedLanes[F:SomeFloat](_:typedesc[F]) =
       if gemv.kernel==nil:continue
       let width=gemv.vectors*strictTileDispatch(F is float64,accurate,isa).lanes
       doAssert width in 8..64
-      for shift in 0..<8:
+      for shift in -1..<8:
         var w:array[3*65,F]
         var y:array[66,F]
         for i in 0..y.high:y[i]=F(-17)
         var expected:uint64
         for j in 0..<width:
           let s=if j mod 2==0:F(1) else:F(-1)
-          let kind=(shift+j) mod 8
+          let kind=if shift<0:j mod 5 else:(shift+j) mod 8
           let terms=case kind
             of 0:[s,-s,tiny]
             of 1:[tiny,s,-s]
@@ -837,7 +837,8 @@ proc checkOrderedLanes[F:SomeFloat](_:typedesc[F]) =
         let mask=gemv.kernel(addr y[1],unsafeAddr x[0],addr w[0],3,1,65,0)
         doAssert mask==expected and y[0]==F(-17) and y[width+1]==F(-17)
         for j in 0..<width:
-          let value=case (shift+j) mod 8
+          let kind=if shift<0:j mod 5 else:(shift+j) mod 8
+          let value=case kind
             of 0,1:tiny
             of 2,3: -tiny
             of 4:F(0)
