@@ -88,25 +88,28 @@ static inline __m256 relu256_ps(__m256 x) {
   return _mm256_max_ps(x, _mm256_setzero_ps());
 }
 
+#define NML_POINTWISE_WIDTH 8
+#include "pointwise_tail.h"
+
 void nml_avx2_add_ps(float* d, const float* a, const float* b, long long n) {
   long long i = 0;
   for (; i + 8 <= n; i += 8)
     _mm256_storeu_ps(d + i, _mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
-  for (; i < n; ++i) d[i] = a[i] + b[i];
+  NML_BINARY_TAIL(add,+,d,a,b,i,n);
 }
 
 void nml_avx2_sub_ps(float* d, const float* a, const float* b, long long n) {
   long long i = 0;
   for (; i + 8 <= n; i += 8)
     _mm256_storeu_ps(d + i, _mm256_sub_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
-  for (; i < n; ++i) d[i] = a[i] - b[i];
+  NML_BINARY_TAIL(sub,-,d,a,b,i,n);
 }
 
 void nml_avx2_mul_ps(float* d, const float* a, const float* b, long long n) {
   long long i = 0;
   for (; i + 8 <= n; i += 8)
     _mm256_storeu_ps(d + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
-  for (; i < n; ++i) d[i] = a[i] * b[i];
+  NML_BINARY_TAIL(mul,*,d,a,b,i,n);
 }
 
 void nml_avx2_scale_ps(float* d, const float* a, float s, long long n) {
@@ -114,7 +117,7 @@ void nml_avx2_scale_ps(float* d, const float* a, float s, long long n) {
   __m256 vs = _mm256_set1_ps(s);
   for (; i + 8 <= n; i += 8)
     _mm256_storeu_ps(d + i, _mm256_mul_ps(_mm256_loadu_ps(a + i), vs));
-  for (; i < n; ++i) d[i] = s * a[i];
+  NML_SCALE_TAIL(d,a,vs,s,i,n);
 }
 
 void nml_avx2_axpy_ps(float* y, const float* x, float a, long long n) {
