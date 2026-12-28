@@ -809,6 +809,7 @@ proc smallGemvParity[F:SomeFloat](_:typedesc[F]) =
     if be!=backendAuto and resolveBackend(be)==isaScalar:continue
     let ctx=newExecutionContext(threads=8,backend=be)
     for (k,n) in [(7,64),(8,7),(8,8),(9,9),(16,15),(31,17),(63,31),(64,32),
+                  (112,56),(120,60),(136,68),(47,48),(47,49),(47,54),(47,55),
                   (127,64),(128,63),(128,64),(128,65),(129,64),(64,128),(89,93),
                   (63,129),(15,131),(15,257),(8,2047)]:
       let xb=emptyOf[F]([k+1])
