@@ -5,18 +5,21 @@ cd "$(dirname "$0")/../.."
 mode=${1:-}
 seed=${2:-}
 case "$mode" in
-  splat|order|store|all|up|down|decode2|decode8|controls) ;;
-  *) echo "expected splat, order, store, all, up, down, decode2, decode8 or controls" >&2; exit 2 ;;
+  splat|order|store|all|up|down|decode2|decode8|controls|vote2|vote8) ;;
+  *) echo "expected splat, order, store, all, up, down, decode2, decode8, controls, vote2 or vote8" >&2; exit 2 ;;
 esac
 [[ "$seed" =~ ^[0-9]{1,6}$ && $# -le 3 ]] || exit 2
-name="lot73-$mode-$seed"
+lot=lot73
+extra=()
+if [[ "$mode" == vote[28] ]]; then lot=lot74; extra=(-d:nimmlLot74Bench); fi
+name="$lot-$mode-$seed"
 opt=()
 case "${3:-}" in
   "") ;;
   --smoke) name="$name-smoke"; opt+=(--smoke) ;;
   *) exit 2 ;;
 esac
-out=build/ordered-attention/lot73
+out=build/ordered-attention/$lot
 mkdir -p "$out"
 source tools/compiler_cache.sh
 nimml_cache_enable release
@@ -57,7 +60,7 @@ case "$mode" in
   *)
     exe="$out/bench"
     "${NIM:-nim}" c "${flags[@]}" -d:nimmlLot71Bench -d:nimmlLot72Bench -d:nimmlLot73Bench \
-       "--nimcache:$out/cache" "-o:$exe" tools/bench_ordered_attention.nim
+       "${extra[@]}" "--nimcache:$out/cache" "-o:$exe" tools/bench_ordered_attention.nim
     ;;
 esac
 file="$out/$name"

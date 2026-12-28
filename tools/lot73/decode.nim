@@ -12,11 +12,16 @@ proc model73[F:SomeFloat](model:TypedLanguageModel[F];seed,d:int;input:seq[int])
   let quick=paramStr(11)=="smoke"
   let tokens=if quick:24 else:96
   let dec=if d<256:1 else:2
-  doAssert train in ["prior","up","down","current"] and paramStr(11) in ["smoke","full"]
+  doAssert paramStr(11) in ["smoke","full"]
   doAssert be in pairedBackends() and pre in [1,2,8] and pre>=dec
   doAssert page in [8,16,64] and start in 0..2
-  skipUp73=train in ["prior","down"]
-  skipDown73=train in ["prior","up"]
+  when defined(nimmlLot74Bench):
+    doAssert train in ["prior74","current74"]
+    priorTaskVote74=train=="prior74"
+  else:
+    doAssert train in ["prior","up","down","current"]
+    skipUp73=train in ["prior","down"]
+    skipDown73=train in ["prior","up"]
   let ctx=newExecutionContext(threads=pre,backend=be,memoryLimit=192*1024*1024)
   var refs:array[97,TensorOf[F]]
   var attention:array[96,TypedAttentionStats]

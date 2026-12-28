@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lot72.measure import ISA, MODEL_KEY, compare, expected, positive
 
 KERNELS = ("splat", "order", "store", "all")
-MODES = (*KERNELS, "up", "down", "decode2", "decode8", "controls")
+VOTES74 = ("vote2", "vote8")
+MODES = (*KERNELS, "up", "down", "decode2", "decode8", "controls", *VOTES74)
 ARCH = {1: "avx2", 2: "avx512", 3: "neon"}
 KERNEL_KEY = ("arch", "dtype", "op", "k", "n")
 
@@ -45,6 +46,8 @@ def grid(mode, seed, backends, smoke):
         products = ["native"] if single else ["native", "precise"]
         for start, pre, product in itertools.product(range(1 if smoke else 3), ceilings, products):
             versions = ["prior", mode if single else "current"]
+            if mode in VOTES74:
+                versions = ["prior74", "current74"]
             if (seed//2 + start) % 2:
                 versions.reverse()
             for train in versions:
@@ -93,20 +96,21 @@ def kernel(r, mode, smoke):
     return compare(*timings)
 
 
-def task_vote(trace, initial):
+def task_vote(trace, initial, unanimous=False):
     if not initial:
         assert trace == []
         return 1
     assert [s["tasks"] for s in trace] == [1, 2, 2, 1]*3 + [1, 2]
     assert all(positive(s["ns"]) for s in trace)
     a, b = [[s["ns"] for s in trace[2:] if s["tasks"] == task] for task in (3-initial, initial)]
-    sustained = sum(u*1.07 < v for u, v in zip(a, b)) >= 5 and all(
+    sustained = sum(u*1.07 < v for u, v in zip(a, b)) >= (6 if unanimous else 5) and all(
         median(a[i:i+3])*1.07 < median(b[i:i+3]) for i in [0, 3])
     return 3-initial if sustained else initial
 
 
 def votes(r, projection):
     d, dtype, prod, _, be, _, _, train = (r[f] for f in MODEL_KEY)
+    incumbent = "current" if train in ("prior74", "current74") else train
     shapes = [(d, d), (d, d//2), (d, d//2), (d, d), (d, d*3//2), (d*3//2, d)]*2 + [(d, 128)]
     assert len(projection) == len(r["isa_trials"]) == 13 and len(r["tasks"]) == 4
     assert projection[:6] == projection[6:12] and projection[0] == projection[3] and projection[1] == projection[2]
@@ -115,8 +119,8 @@ def votes(r, projection):
         target = dtype == "f32" and d == 512 and (
             (prod == "precise" and j % 6 in (1, 2)) or
             (prod == "native" and j < 12 and (j % 6 in (0, 3) or
-             (j % 6 == 4 and train in ("up", "current")) or
-             (j % 6 == 5 and train in ("down", "current")))))
+             (j % 6 == 4 and incumbent in ("up", "current")) or
+             (j % 6 == 5 and incumbent in ("down", "current")))))
         trials = r["isa_trials"][j]
         if j == 12 and k*n < 16384:
             # The tied head is transposed, outside the short dense kernel.
@@ -140,7 +144,9 @@ def votes(r, projection):
         pair = prod == "precise" or dtype == "f64"
         active = r["dec"] == 2 and (k*n >= 262144 or (pair and k*n == 131072))
         assert initial == ((1 if target and isa == 2 else 2) if active else 0)
-        assert tasks == task_vote(r["tasks"][index], initial)
+        strict = train == "current74" and isa == 2 and (
+            index == 0 or (prod == "native" and index == 3))
+        assert tasks == task_vote(r["tasks"][index], initial, strict)
 
 
 def model(r, smoke, avx2):
@@ -211,4 +217,5 @@ if __name__ == "__main__":
         collect(args.exe.resolve(), args.raw, args.inventory, args.mode, args.seed, args.smoke)
     report = validate(args.raw, args.inventory, args.mode, args.seed, args.smoke)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"lot73-{args.mode} seed={args.seed} smoke={args.smoke} cases={len(report['results'])}")
+    lot = 74 if args.mode in VOTES74 else 73
+    print(f"lot{lot}-{args.mode} seed={args.seed} smoke={args.smoke} cases={len(report['results'])}")
