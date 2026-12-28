@@ -49,6 +49,7 @@ def test(mode, seed, prefix, smoke):
         mutate("missing run", lambda r: r["runs"].pop())
         if mode == "pool":
             mutate("future arrival", lambda r: r["runs"][0].update(arrival=[10**15]))
+            mutate("order", lambda r: r["runs"][0].update(pos=1))
         elif mode == "tail":
             mutate("wrong order", lambda r: r["runs"][0].update(pos=1))
             mutate("wrong mask coverage", lambda r: r["runs"][0].update(small=999))

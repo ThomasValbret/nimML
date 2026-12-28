@@ -2,9 +2,38 @@
 # ISA decision and cold trace. Repeated samples never retrain the selector.
 import std/json
 
+proc checkWake71() =
+  # Each submission owns all output indices exactly once, including
+  # sparse changes in active worker count, failure and restart.
+  let pool=newThreadPool(7)
+  var marks:array[23,int]
+  let dest=addr marks
+  proc visit(lo,hi:int) {.gcsafe.} =
+    doAssert insidePoolJob() and parallelCapacity()==1
+    for i in lo..<hi:inc dest[][i]
+  for i in 0..<128:
+    unlockBeforeWake71=(i mod 4) in [1,2]
+    withThreadBudget(1+(i mod 7)):
+      pool.parallelForChunks(marks.len,visit)
+    for n in marks:doAssert n==i+1
+    if i mod 31==0:pool.shutdown()
+  for unlock in [false,true]:
+    unlockBeforeWake71=unlock
+    var caught=false
+    try:
+      pool.parallelForChunks(2,proc(lo,hi:int) {.gcsafe.} =
+        if lo!=0:raise newException(ValueError,"wake test"))
+    except WorkerJobError:caught=true
+    doAssert caught
+    pool.parallelForChunks(marks.len,visit)
+    pool.shutdown()
+  for n in marks:doAssert n==130
+  unlockBeforeWake71=false
+
 proc pool71(seed:int) =
   # Measure arrival and synchronous return separately. Each participant
   # writes a different cache line. No printing or allocation in the job.
+  checkWake71()
   for threads in budgets69(seed):
     let ctx=newExecutionContext(threads=threads)
     withContext(ctx):
@@ -15,17 +44,22 @@ proc pool71(seed:int) =
         dest[][lo][0]=getMonoTime().ticks
       var runs=newJArray()
       for rep in -4..<64:
-        let start=getMonoTime().ticks
-        if threads==1:mark(0,1)
-        else:parallelForChunks(threads,mark)
-        let finish=getMonoTime().ticks
-        var entries:seq[int64]
-        for j in 0..<threads:
-          doAssert stamps[j][0] in start..finish
-          entries.add(stamps[j][0]-start)
-        if rep>=0:runs.add(%*{"rep":rep,"ns":finish-start,"arrival":entries})
+        for pos in 0..1:
+          unlockBeforeWake71=(seed+rep+pos+4) mod 2==1
+          let start=getMonoTime().ticks
+          if threads==1:mark(0,1)
+          else:parallelForChunks(threads,mark)
+          let finish=getMonoTime().ticks
+          var entries:seq[int64]
+          for j in 0..<threads:
+            doAssert stamps[j][0] in start..finish
+            entries.add(stamps[j][0]-start)
+          if rep>=0:
+            runs.add(%*{"rep":rep,"pos":pos,"unlock":unlockBeforeWake71,
+              "ns":finish-start,"arrival":entries})
       echo $(%*{"seed":seed,"threads":threads,"runs":runs})
     ctx.shutdown()
+  unlockBeforeWake71=false
 
 proc tail71[F:SomeFloat](seed:int;_:typedesc[F]) =
   # Only the group size in the final complete vectors changes. Include

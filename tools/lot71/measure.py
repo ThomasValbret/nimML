@@ -152,8 +152,11 @@ def session(row, allowed, smoke):
         pairs += [(a, b) for a, b in zip(arms[2::2], arms[3::2])]
     def metric(a, key):
         return [r["early"] + r["tail"] if key == "decode" else r[key] for r in per_arm[a]]
+    metrics = ["prefill", "first", "early", "decode"]
+    if not smoke:
+        metrics.append("tail")
     tests = {b + "_over_" + a: {key: compare(metric(a, key), metric(b, key))
-                                for key in ("first", "early", "decode")} for a, b in pairs}
+                                for key in metrics} for a, b in pairs}
     result = {k: v for k, v in row.items() if k not in ("runs", "trials")}
     result.update(tests=tests, allocs=allocs, train=row["runs"][0]["projection"],
                   prior=per_arm["prior"][0]["projection"])
@@ -183,17 +186,45 @@ def tail(row, allowed):
 
 def pool(row):
     t = row["threads"]
-    assert len(row["runs"]) == 64
-    total, last, join = [], [], []
+    assert len(row["runs"]) == 128
+    data = {False: [], True: []}
     for i, r in enumerate(row["runs"]):
-        assert r["rep"] == i and positive(r["ns"])
+        rep, pos = divmod(i, 2)
+        assert r["rep"] == rep and r["pos"] == pos and positive(r["ns"])
+        assert r["unlock"] is ((rep + pos + row["seed"]) % 2 == 1)
         a = r["arrival"]
         assert len(a) == t and all(type(x) is int and 0 <= x <= r["ns"] for x in a)
-        total.append(r["ns"])
-        last.append(max(a))
-        join.append(r["ns"] - max(a))
-    return dict(threads=t, total_ns=MED(total), last_arrival_ns=MED(last),
-                return_after_last_ns=MED(join), p95_total_ns=sorted(total)[60])
+        data[r["unlock"]].append((r["ns"], max(a), r["ns"]-max(a)))
+
+    def summary(samples):
+        total, last, join = zip(*samples)
+        return dict(total_ns=MED(total), last_arrival_ns=MED(last),
+                    return_after_last_ns=MED(join), p95_total_ns=sorted(total)[60])
+
+    return dict(threads=t, locked=summary(data[False]), unlocked=summary(data[True]),
+                paired=compare([r[0] for r in data[False]], [r[0] for r in data[True]]))
+
+
+def stability(results, mode):
+    """Compare fresh processes only, excluding changes caused by switching ISA."""
+    groups = {}
+    for r in results:
+        groups.setdefault((r["backend"], r["dtype"], r["pre"]), []).append(r)
+    target = (0, 3) if mode == "native" else (1, 2)
+    rows = []
+    for (backend, dtype, pre), group in sorted(groups.items()):
+        assert sorted(x["restart"] for x in group) == [0, 1, 2]
+        row = dict(backend=backend, dtype=dtype, pre=pre)
+        for field in ("train", "prior"):
+            choices = [tuple((p[2], p[3]) for p in r[field]) for r in group]
+            pairs = [(a, b) for u, v in itertools.combinations(choices, 2)
+                     for a, b in zip(u, v) if a[0] == b[0]]
+            row[field] = dict(
+                task_patterns=len({tuple(t for _, t in xs) for xs in choices}),
+                target_patterns=len({tuple(xs[i][1] for i in target) for xs in choices}),
+                matched_isa=len(pairs), changed_tasks=sum(a[1] != b[1] for a, b in pairs))
+        rows.append(row)
+    return rows
 
 
 def validate(raw, inventory, mode, seed, smoke=False):
@@ -225,7 +256,10 @@ def validate(raw, inventory, mode, seed, smoke=False):
             seen.add(key)
             results.append(report)
     assert seen == set(grid(mode, seed, backends, smoke)), "incomplete or unexpected grid"
-    return dict(schema=1, mode=mode, seed=seed, smoke=smoke, backends=backends, results=results)
+    report = dict(schema=1, mode=mode, seed=seed, smoke=smoke, backends=backends, results=results)
+    if not smoke and mode in ("native", "kv"):
+        report["restarts"] = stability(results, mode)
+    return report
 
 
 def main():
