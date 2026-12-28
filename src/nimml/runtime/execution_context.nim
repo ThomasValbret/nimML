@@ -232,9 +232,15 @@ proc loadRngState*(ctx: ExecutionContext, node: JsonNode) =
     raise newException(ValueError, "loadRngState: format attendu " & RngStateFormat)
   if not node.hasKey("default"):
     raise newException(ValueError, "loadRngState: champ default requis")
+  if ctx == nil or ctx.rng == nil:
+    raise newException(ValueError, "loadRngState: contexte invalide")
+  var restoredSeed = ctx.seed
   if node.hasKey("seed"):
-    ctx.seed = uint64(parseBiggestUInt(node["seed"].getStr()))
-  rngFromJson(ctx.rng, node["default"])
+    if node["seed"].kind != JString:
+      raise newException(ValueError, "loadRngState: seed invalide")
+    restoredSeed = uint64(parseBiggestUInt(node["seed"].getStr()))
+  let restoredDefault = newRng(0)
+  rngFromJson(restoredDefault, node["default"])
   var rebuilt = initTable[uint64, Rng]()
   if node.hasKey("streams"):
     let snode = node["streams"]
@@ -242,11 +248,17 @@ proc loadRngState*(ctx: ExecutionContext, node: JsonNode) =
       raise newException(ValueError, "loadRngState: streams doit être un objet")
     for key, val in snode.pairs:
       let id = uint64(parseBiggestUInt(key))
-      let r = newRng(streamSeed(ctx, id))
+      if rebuilt.hasKey(id):
+        raise newException(ValueError, "loadRngState: identifiant de flux dupliqué")
+      let r = newRng(0)
       rngFromJson(r, val)
       rebuilt[id] = r
   acquire(ctx.streamsLock)
   try:
+    ctx.seed = restoredSeed
+    ctx.rng.st = restoredDefault.st
+    ctx.rng.spareGauss = restoredDefault.spareGauss
+    ctx.rng.hasSpareGauss = restoredDefault.hasSpareGauss
     ctx.streams = rebuilt
   finally:
     release(ctx.streamsLock)
