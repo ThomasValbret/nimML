@@ -300,6 +300,34 @@ proc tokenMajor[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
           storage.basePtr[1+((bi*t+ti)*h+hi)*d+z]=x.basePtr[((bi*h+hi)*t+ti)*d+z]
   unsafeTensorOf(storage.unsafeStorage,x.shape,[t*h*d,d,h*d,1],1)
 
+proc decodeWidths[F:SomeFloat](_:typedesc[F]) =
+  let v=patterned([1,1,37,17],5,F)
+  for be in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    let ctx=newExecutionContext(threads=2,backend=be)
+    withContext(ctx):
+      let native=orderedAttentionDispatch(F is float64).scores!=nil
+      for d in [15,16,17,18,19,20,21,22,23,28,30,32,34,48,63,65,80,96,129,192,255,256,257]:
+        let q=tokenMajor(patterned([1,2,1,d],7,F))
+        let k=patterned([1,1,37,d],8,F)
+        let cache=newTypedKvCache(1,1,d,17,37,F,pageSize=31)
+        cache.appendKv(k,v)
+        let expected=typedAttentionCached(q,cache,typedAttentionConfig(true,window=35,kernel=takScalar))
+        let outp=typedAttentionCached(q,cache,typedAttentionConfig(true,window=35))
+        let st=lastTypedAttentionStats()
+        sameDecodeBits(outp,expected)
+        doAssert st.scoreVectorKeys==(if native and d in 16..256:70 else:0)
+        doAssert st.scoreScalarKeys+st.scoreVectorKeys==70 and st.scoreReplayKeys==0
+        # Preserve admission and work estimates outside single-token cache reads.
+        discard typedAttentionForward(q,k,v,typedAttentionConfig(true),false)
+        doAssert lastTypedAttentionStats().scoreVectorKeys==0
+        discard typedAttentionCached(patterned([1,2,2,d],1,F),cache)
+        doAssert lastTypedAttentionStats().scoreVectorKeys==0
+    ctx.shutdown()
+  echo "PASS cached decode feature widths, scalar boundaries, strides and prefill ",F
+
+decodeWidths(float32)
+decodeWidths(float64)
+
 proc wideQualify[F:SomeFloat](_:typedesc[F]) =
   let wide=parseFile("tests/fixtures/typed_attention_wide.json")
   for c in wide:

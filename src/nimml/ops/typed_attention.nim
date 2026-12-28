@@ -234,7 +234,14 @@ proc rowDot[F:SomeFloat](a,b:ptr UncheckedArray[F]; ai,bi,astride,bstride,width:
 
 when defined(nimmlLot72Bench):
   # Read once on the submitting thread. No per-worker or public policy.
-  var disableHalf72*,disableTail72* {.threadvar.}:bool
+  var disableHalf72*,disableTail72*,disableWidths72* {.threadvar.}:bool
+
+proc scoreWidth(dk:int;cachedDecode:bool):bool {.inline.} =
+  if dk in [64,128]:return true
+  when not defined(nimmlGemvComparison) or defined(nimmlLot72Bench):
+    when defined(nimmlLot72Bench):
+      if disableWidths72:return false
+    return cachedDecode and dk in 16..256
 
 proc decodeTailKernel(primary:OrderedAttentionDispatch;cachedDecode:bool):AttentionScoreKernel =
   when not defined(nimmlGemvComparison) or defined(nimmlLot72Bench):
@@ -277,6 +284,7 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
   # scheduling estimate. In particular pageSize=8 keeps the same budget.
   let halfKernel=decodeHalfKernel(dispatch,cachedDecode,F is float64)
   let tailKernel=decodeTailKernel(dispatch,cachedDecode)
+  let scoreEligible=dispatch.scores!=nil and qs==1 and scoreWidth(s.dk,cachedDecode)
   # Estimate work after dispatch rather than charging accelerated lanes as
   # scalar compensated products. Keep the old budget for takScalar. The
   # window bound is an upper bound on visible keys, not a change to the mask.
@@ -324,8 +332,7 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
           var scoreMask=0'u64
           var attempted=0
           let kstep=page.k.strides[2]
-          if dispatch.scores!=nil and qs==1 and page.k.strides[3]==1 and
-              s.dk in [64,128] and kstep>=s.dk and
+          if scoreEligible and page.k.strides[3]==1 and kstep>=s.dk and
               kstep<=int(high(int32)) div (dispatch.lanes-1):
             attempted=(count div dispatch.lanes)*dispatch.lanes
             let ki=rowBase(page.k,b,kh,off)
