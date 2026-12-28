@@ -925,6 +925,20 @@ adaptiveTasks(float32)
 adaptiveTasks(float64)
 
 
+block stableDecodeIsaVote:
+  let base=[100'i64,100,100]
+  for i in 0..2:
+    var burst=[80'i64,80,80]
+    burst[i]=101
+    doAssert preferNarrowIsa(burst,base,false)
+    doAssert not preferNarrowIsa(burst,base,true)
+    burst[i]=0
+    doAssert not preferNarrowIsa(burst,base,true)
+  doAssert preferNarrowIsa([81'i64,90,95],base,true)
+  doAssert not preferNarrowIsa([100'i64,100,100],[105'i64,105,105],true)
+  doAssert not preferNarrowIsa([95'i64,95,101],[98'i64,110,110],true)
+  echo "PASS decode ISA consensus, paired gains, strict boundary and invalid samples"
+
 block stableTaskVote:
   const base=[100'i64,100,100,100,100,100]
   doAssert sustainedTaskGain([80'i64,80,900,80,80,80],base)

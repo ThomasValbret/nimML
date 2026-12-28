@@ -10,7 +10,7 @@ from pathlib import Path
 ISA = {"backendAvx2": 1, "backendAvx512": 2, "backendNeon": 3}
 ARMS = ("prior", "half", "tail", "width", "current", "repeat")
 PAGES = ("half", "tail", "width", "current")
-MODES = (*PAGES, "decode2", "decode8", "controls")
+MODES = (*PAGES, "decode2", "decode8", "vote2", "vote8", "controls")
 MODEL_KEY = ("d", "dtype", "product", "pre", "backend", "page", "restart", "train")
 PAGE_KEY = ("width", "page", "keys", "dtype", "backend")
 med = statistics.median
@@ -56,8 +56,11 @@ def run(exe, raw, inventory, mode, seed, smoke):
         if mode in PAGES:
             subprocess.run([exe, "--lot72-pages", mode, str(seed)], stdout=target, check=True)
         else:
+            duration = "smoke" if smoke else "full"
+            if mode.startswith("vote"):
+                duration = "vote-smoke" if smoke else "vote"
             for key in grid(mode, seed, inventory.read_text().splitlines(), smoke):
-                args = [exe, "--lot72-model", str(seed), *map(str, key), "smoke" if smoke else "full"]
+                args = [exe, "--lot72-model", str(seed), *map(str, key), duration]
                 subprocess.run(args, stdout=target, check=True)
 
 
@@ -114,14 +117,35 @@ def pages(r, mode, avx2):
     return dict(extra_vector_keys=counts[mode]-counts["prior"], **compare(times["prior"], times[mode]))
 
 
-def session(r, smoke, avx2):
+def check_votes(r, projections):
+    """Reconstruct every settled ISA decision from the same three pairs."""
+    assert len(r["isa_trials"]) == 13
+    for (k, m, isa, _, initial, _, _), trials in zip(projections, r["isa_trials"]):
+        if not (r["backend"] == "backendAuto" and r["isa"] == 2 and k*m >= 65536):
+            assert trials == []
+            continue
+        narrow, wide = trials
+        assert len(narrow) == len(wide) == 3 and all(map(positive, narrow+wide))
+        target = (r["dtype"] == "f32" and k == 512 and r["dec"] == 2 and
+                  m == (256 if r["product"] == "precise" else 512))
+        threshold = 3 if target and r["train"] == "current" else 2
+        votes = sum(a*1.05 < b for a, b in zip(narrow, wide))
+        prefer = votes >= threshold and med(narrow)*1.05 < med(wide)
+        assert isa == (1 if prefer else 2)
+        if target:
+            assert initial == (2 if prefer else 1)
+
+
+def session(r, smoke, avx2, vote):
     d, dtype, _, pre, _, size, start, train = (r[k] for k in MODEL_KEY)
     n = 24 if smoke else 96
     budget = 1 if d < 256 else 2
-    assert r["tokens"] == n and r["dec"] == budget and len(r["runs"]) == 1+len(ARMS)*(2 if smoke else 4)
+    assert r["tokens"] == n and r["dec"] == budget and r["vote"] is vote
+    assert len(r["runs"]) == (2 if vote else 1+len(ARMS)*(2 if smoke else 4))
     shape = [(d, d), (d, d//2), (d, d//2), (d, d), (d, d*3//2), (d*3//2, d)]*2 + [(d, 128)]
     cold = r["runs"][0]
     assert len(cold["projection"]) == 13
+    check_votes(r, cold["projection"])
     for (k, m, isa, tasks, initial, small, fixed), dims in zip(cold["projection"], shape):
         assert (k, m) == dims and isa in ({1, 2} if r["isa"] == 2 and avx2 else {r["isa"]}) | {0}
         assert int(isa != 0) <= tasks <= (budget if isa else 0)
@@ -134,7 +158,9 @@ def session(r, smoke, avx2):
         counts = [expected(r["isa"], dtype, d//4, size, 33+i, arm, budget, avx2) for i in range(n)]
         coverage[arm] = tuple(sum(col) for col in zip(*counts))[:4]
     for i, t in enumerate(r["runs"]):
-        if i == 0:
+        if vote:
+            rep, pos, arm = i-1, 0, "current"
+        elif i == 0:
             rep, pos, arm = -1, 0, train
         else:
             rep, pos = divmod(i-1, len(ARMS))
@@ -146,10 +172,13 @@ def session(r, smoke, avx2):
         assert len(t["ns"]) == n and all(map(positive, t["ns"]))
         if i:
             times[arm].append(sum(t["ns"]))
-    tests = {arm: compare(times["prior"], times[arm]) for arm in ARMS[1:]}
-    tests["repeat_over_current"] = compare(times["current"], times["repeat"])
+    tests = {}
+    if not vote:
+        tests = {arm: compare(times["prior"], times[arm]) for arm in ARMS[1:]}
+        tests["repeat_over_current"] = compare(times["current"], times["repeat"])
     return dict(tests=tests, cold_ns=sum(cold["ns"]), tasks=[p[3] for p in cold["projection"]],
-                isa_by_projection=[p[2] for p in cold["projection"]], allocs=cold["allocs"])
+                warm_ns=med(times["current"]), isa_by_projection=[p[2] for p in cold["projection"]],
+                allocs=cold["allocs"])
 
 
 def stability(rows):
@@ -183,11 +212,12 @@ def validate(raw, inventory, mode, seed, smoke=False):
             key = tuple(r[k] for k in fields)
             assert key not in seen
             seen.add(key)
-            report = pages(r, mode, 1 in available) if mode in PAGES else session(r, smoke, 1 in available)
+            report = (pages(r, mode, 1 in available) if mode in PAGES
+                      else session(r, smoke, 1 in available, mode.startswith("vote")))
             rows.append({**dict(zip(fields, key)), **report})
     assert seen == set(grid(mode, seed, backends, smoke)), "incomplete grid"
     result = dict(schema=1, mode=mode, seed=seed, smoke=smoke, backends=backends, results=rows)
-    if mode.startswith("decode") and not smoke:
+    if mode.startswith(("decode", "vote")) and not smoke:
         result["restarts"] = stability(rows)
     return result
 

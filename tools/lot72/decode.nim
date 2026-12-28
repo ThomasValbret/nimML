@@ -1,5 +1,5 @@
 # Included after lot 71 to share its exact projection receipts and model.
-# Bits control attention only. There are no task or ISA overrides.
+# These six arms control attention only. There are no forced task counts.
 const effects72=["prior","half","tail","width","current","repeat"]
 proc configure72(arm:string) =
   doAssert arm in effects72
@@ -73,11 +73,15 @@ proc model72[F:SomeFloat](model:TypedLanguageModel[F];seed,d:int;input:seq[int])
   let size=parseInt(paramStr(8))
   let restart=parseInt(paramStr(9))
   let train=paramStr(10)
-  let quick=paramStr(11)=="smoke"
+  let quick=paramStr(11) in ["smoke","vote-smoke"]
+  let vote=paramStr(11) in ["vote","vote-smoke"]
+  # Never change an ISA rule once this fresh process starts measuring.
+  # vote runs always use the new attention paths on both sides.
+  previousVote72=train=="prior"
   let tokens=if quick:24 else:96
-  let reps=if quick:2 else:4
+  let reps=if vote:1 elif quick:2 else:4
   let dec=if d<256:1 else:2
-  doAssert train in ["prior","current"] and paramStr(11) in ["smoke","full"]
+  doAssert train in ["prior","current"] and paramStr(11) in ["smoke","full","vote","vote-smoke"]
   doAssert be in pairedBackends() and pre in [1,2,8] and pre>=dec
   doAssert size in [8,16] and restart in 0..2
   let ctx=newExecutionContext(threads=pre,backend=be,memoryLimit=192*1024*1024)
@@ -89,9 +93,9 @@ proc model72[F:SomeFloat](model:TypedLanguageModel[F];seed,d:int;input:seq[int])
   var runs=newJArray()
   withContext(ctx):
     for rep in -1..<reps:
-      for pos in 0..<(if rep<0:1 else:effects72.len):
+      for pos in 0..<(if rep<0 or vote:1 else:effects72.len):
         let order=if rep mod 2==0:pos else:effects72.high-pos
-        let arm=if rep<0:train else:effects72[(seed+restart+order+rep div 2) mod effects72.len]
+        let arm=if vote:"current" elif rep<0:train else:effects72[(seed+restart+order+rep div 2) mod effects72.len]
         configure72(arm)
         let session=newTypedGenerationSession(model,prefix+tokens,pageSize=size,
           prefillThreads=pre,decodeThreads=dec)
@@ -131,6 +135,13 @@ proc model72[F:SomeFloat](model:TypedLanguageModel[F];seed,d:int;input:seq[int])
           "projection":receipt71(settled),"chunks":chunks,"vector":vector,"half":half,"tail":tail})
   ctx.shutdown()
   configure72("current")
+  var trials=newJArray()
+  for evidence in isaEvidence72:
+    if evidence.phase==otpSettled:
+      trials.add(%*[evidence.avx2SamplesNs,evidence.avx512SamplesNs])
+    else:
+      doAssert evidence.phase==otpBypass
+      trials.add(newJArray())
   echo $(%*{"seed":seed,"d":d,"dtype":dtype,"product":product,"pre":pre,"dec":dec,
     "backend": $be,"isa":ord(ctx.isa),"page":size,"restart":restart,"train":train,
-    "tokens":tokens,"runs":runs})
+    "tokens":tokens,"vote":vote,"isa_trials":trials,"runs":runs})

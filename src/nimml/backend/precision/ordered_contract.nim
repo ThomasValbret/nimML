@@ -336,7 +336,17 @@ proc cancelOrderedTune*(t:OrderedTuneTicket) {.inline.} =
         e.busy=false
         inc e.failures
 
-proc finishOrderedTune*(t:var OrderedTuneTicket;successful=true):OrderedTuneStats =
+func preferNarrowIsa*(narrow,wide:array[3,int64];unanimous:bool):bool =
+  ## Some decode geometries would also switch the task incumbent with
+  ## the ISA. Keep the wide baseline there on a contradictory pair.
+  var votes=0
+  for i in 0..<3:
+    if narrow[i]<=0 or wide[i]<=0:return false
+    if float64(narrow[i])*1.05<float64(wide[i]):inc votes
+  votes>=(if unanimous:3 else:2) and
+    float64(median3(narrow))*1.05<float64(median3(wide))
+
+proc finishOrderedTune*(t:var OrderedTuneTicket;successful=true;unanimous=false):OrderedTuneStats =
   result=t.stats
   when defined(amd64) and (defined(gcc) or defined(clang)):
     if t.slot==0:return
@@ -359,10 +369,7 @@ proc finishOrderedTune*(t:var OrderedTuneTicket;successful=true):OrderedTuneStat
       result.avx512Ns=median3(e.wide)
       result.avx2SamplesNs=e.narrow
       result.avx512SamplesNs=e.wide
-      var votes=0
-      for i in 0..<3:
-        if float64(e.narrow[i])*1.05<float64(e.wide[i]):inc votes
-      if votes>=2 and float64(result.avx2Ns)*1.05<float64(result.avx512Ns):
+      if preferNarrowIsa(e.narrow,e.wide,unanimous):
         e.chosen=isaAvx2Fma
 
 # Tune only the partition of complete outputs, after ISA selection. One

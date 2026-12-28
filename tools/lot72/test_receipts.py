@@ -45,6 +45,8 @@ def test(mode, seed, file, smoke):
             change("work estimate", lambda t: t.update(work=t["work"]+1))
             change("duration", lambda t: t.update(ns=0))
         else:
+            reject("missing ISA evidence", [dict(rows[0], isa_trials=[])] + rows[1:])
+            reject("vote mode", [dict(rows[0], vote=not rows[0]["vote"])] + rows[1:])
             change("pool", lambda t: t.update(chunks=t["chunks"]+1))
             change("missing token", lambda t: t["ns"].pop())
             change("duration", lambda t: t["ns"].__setitem__(0, 0))

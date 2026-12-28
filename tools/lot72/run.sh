@@ -4,7 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 mode=${1:-}
 seed=${2:-}
-case "$mode" in half|tail|width|current|decode2|decode8|controls) ;; *) echo "expected half, tail, width, current, decode2, decode8 or controls" >&2; exit 2 ;; esac
+case "$mode" in
+  half|tail|width|current|decode2|decode8|vote2|vote8|controls) ;;
+  *) echo "expected half, tail, width, current, decode2, decode8, vote2, vote8 or controls" >&2; exit 2 ;;
+esac
 [[ "$seed" =~ ^[0-9]{1,6}$ && $# -le 3 ]] || exit 2
 name="lot72-$mode-$seed"
 opt=()
