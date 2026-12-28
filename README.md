@@ -31,6 +31,13 @@ matmul(c, a, b)
 For complete, runnable public-API workflows (classical ML, neural training and
 language models), see [end-to-end workflows](docs/PUBLIC_WORKFLOWS.md).
 
+## External CPU benchmarks
+
+See [CPU comparison with external ML libraries](docs/CPU_EXTERNAL_BENCHMARK.md)
+for reproducible, numerical-oracle-gated comparisons with NumPy,
+scikit-learn and CPU PyTorch. The separate campaign records actual timings
+and process peak RSS; no speed claim is made without completed receipts.
+
 ## CPU profiling
 
 `nimble benchModels` measures full Transformer, MoE, SSM and VAE workloads.
