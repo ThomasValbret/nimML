@@ -30,7 +30,7 @@ type
     configured*: bool
 
 proc getSetup*(m: Model): ModelSetup =
-  if m.setup == nil: nil
+  if m == nil or m.setup == nil: nil
   else: ModelSetup(m.setup)
 
 proc requireSetup*(m: Model): ModelSetup =
