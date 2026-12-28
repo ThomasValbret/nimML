@@ -1044,18 +1044,18 @@ block phaseIsolation:
     echo "PASS GEMV decode and isolated caches, nested scopes and rollback"
 
 proc checkDecodePrior[F:SomeFloat](be:BackendKind; width,budget:int;
-    accurate:bool; expected:int; _:typedesc[F]) =
+    accurate:bool; expected:int; _:typedesc[F]; depth=512) =
   # Fixed backends let us inspect the task trial independently of ISA voting.
   let ctx=newExecutionContext(threads=budget,backend=be)
-  let x=onesOf[F]([1,512])
-  let w=onesOf[F]([512,width])
+  let x=onesOf[F]([1,depth])
+  let w=onesOf[F]([depth,width])
   withContext(ctx):
     withGemvDecode(true):
       for i in 0..15:
         let y=if accurate:matmulProductAccurate(x,w,tgvAdaptive)
               else:matmulAs(x,w,F,F,F,tgvAdaptive)
         let st=lastTypedContractionStats()
-        for j in 0..<width:doAssert y.basePtr[j]==F(512)
+        for j in 0..<width:doAssert y.basePtr[j]==F(depth)
         if expected==0 or strictTileDispatch(F is float64,accurate,ctx.isa).kernel==nil:
           doAssert st.scheduling.phase==otpBypass and st.scheduling.initial==0
           doAssert st.tileTasks<=1
@@ -1089,3 +1089,15 @@ block preciseKvPrior:
     checkDecodePrior(be,257,2,true,2,float32)
   checkDecodePrior(backendScalar,256,2,true,0,float32)
   echo "PASS precise K/V decode prior, FP64 and adjacent shapes"
+
+block feedForwardDecodePrior:
+  for be in [backendAvx512,backendAvx2,backendNeon]:
+    let isa=resolveBackend(be)
+    if isa==isaScalar:continue
+    for (k,n) in [(512,768),(768,512)]:
+      checkDecodePrior(be,n,2,false,(if isa==isaAvx512Fma:1 else:2),float32,k)
+      checkDecodePrior(be,n,2,true,2,float32,k)
+      checkDecodePrior(be,n,2,false,2,float64,k)
+      checkDecodePrior(be,n+1,2,false,2,float32,k)
+      checkDecodePrior(be,n,1,false,0,float32,k)
+  echo "PASS FFN decode incumbents, both directions, neighbouring widths and product modes"
