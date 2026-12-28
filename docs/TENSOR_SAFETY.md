@@ -45,3 +45,25 @@ let p = unsafeBasePtr(t)
 La validation est O(rang) à la construction de vue uniquement. `basePtr` et
 les kernels (`gemm`, elementwise) ne revalident pas. Benches GEMM / MLP / CNN
 doivent rester dans le bruit machine après ces changements.
+
+## Broadcast invariants (lot 77)
+
+`broadcastShapes` rejects negative or incompatible dimensions with
+`TensorError`, including on the public binary-operator path. Singleton
+axes can expand to zero length; a zero-length axis cannot expand to a
+nonzero length except by matching an input singleton on the other side.
+
+`unbroadcast(g, target)` is only defined when broadcasting `target` to
+`g.shape` is legal: the target rank must not exceed the gradient rank,
+and each aligned target axis must equal the corresponding gradient axis
+or be one. Validation precedes materialization and output allocation.
+Empty gradient reductions produce zeros where the target is nonempty.
+The same-shape fast path and accumulation order are preserved.
+
+The previous reduction accepted incompatible target dimensions and could
+write outside the allocated result (including a nil pointer for a zero
+axis) or silently produce invalid values. The existing
+[test_tensor_safety](../tests/test_tensor_safety.nim) suite now exercises
+invalid and valid cases in FP32 and FP64, scalar and strided views. These
+are regression tests to be qualified on the PR head, not new measured
+performance or locally executed test results.

@@ -9,7 +9,8 @@ proc broadcastShapes*(sa, sb: openArray[int]): seq[int] =
     let bi = sb.len - n + i
     let a = if ai >= 0: sa[ai] else: 1
     let b = if bi >= 0: sb[bi] else: 1
-    doAssert a == b or a == 1 or b == 1, "broadcastShapes: incompatible"
+    if a < 0 or b < 0 or not (a == b or a == 1 or b == 1):
+      raise newException(TensorError, "broadcastShapes: incompatible dimensions")
     result[i] = if a == 1: b else: a
 
 proc broadcasted*(t: Tensor, outShape: openArray[int]): Tensor =
@@ -19,22 +20,24 @@ proc broadcasted*(t: Tensor, outShape: openArray[int]): Tensor =
 
 proc unbroadcast*[T](g: TensorOf[T], target: openArray[int]): TensorOf[T] =
   ## Somme `g` sur les dimensions diffusées pour retrouver shape `target`.
-  if g.shape == @target: return g.contiguous
-  # Reject overflowing target products the same way `numel` / strides do.
-  discard numel(target)
-  let gc = g.contiguous
-  result = zerosOf[T](target)
-  let n = gc.shape.len
+  ## The target must have been broadcastable to exactly g.shape.
+  if g == nil:
+    raise newException(TensorError, "unbroadcast: nil gradient")
+  let n = g.shape.len
   let pad = n - target.len
   if pad < 0:
-    raise newException(ValueError, "unbroadcast: target rank exceeds gradient")
-  var tstrides = newSeq[int](target.len)
-  var s = 1
-  for i in countdown(target.len - 1, 0):
-    tstrides[i] = s
-    if target[i] < 0 or (target[i] != 0 and s > high(int) div target[i]):
-      raise newException(ValueError, "unbroadcast: stride overflow")
-    s *= target[i]
+    raise newException(TensorError, "unbroadcast: target rank exceeds gradient")
+  # Reject incompatible axes before materializing g or allocating the output.
+  # In particular, a zero target axis cannot receive a nonempty gradient.
+  for j in 0..<target.len:
+    let d = target[j]
+    if d < 0 or not (d == 1 or d == g.shape[pad + j]):
+      raise newException(TensorError, "unbroadcast: incompatible target dimension")
+  if g.shape == @target: return g.contiguous
+  let gc = g.contiguous
+  result = zerosOf[T](target)
+  if gc.numel == 0: return
+  let tstrides = result.strides
   var bstrides = newSeq[int](n)
   for i in 0..<n:
     let j = i - pad
