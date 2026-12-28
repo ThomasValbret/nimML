@@ -1,6 +1,7 @@
 ## Checkpoint PR C : buffers BN, ExecutionContext RNG, DataLoader.
 import std/[os, json, math, tables]
 import nimml
+import nimml/io/checkpoint_components
 
 proc closeT(a, b: Tensor, tol = 1e-5'f32) =
   doAssert a.shape == b.shape
@@ -117,6 +118,73 @@ block dataloader_roundtrip:
   doAssert dl2.indices == idxSnap
   doAssert dl2.rng.st.state == rngState
   echo "OK dataloader"
+
+template rejectsState(body: untyped) =
+  block:
+    var rejected = false
+    try: body
+    except ValueError: rejected = true
+    doAssert rejected
+
+block rngDecodeAtomic:
+  let r = newRng(42)
+  discard r.normal()
+  let before = rngToJson(r)
+  for key in ["inc", "spareGauss", "hasSpareGauss"]:
+    let bad = rngToJson(newRng(99))
+    case key
+    of "inc": bad[key] = %"2"
+    of "spareGauss": bad[key] = %"not a number"
+    else: bad[key] = %1
+    rejectsState: rngFromJson(r, bad)
+    doAssert rngToJson(r) == before
+  let restored = newRng(0)
+  rngFromJson(restored, before)
+  doAssert restored.normal() == r.normal()
+  doAssert restored.nextU32() == r.nextU32()
+
+block contextDecodeAtomic:
+  let ctx = newExecutionContext(threads = 1, seed = 123'u64)
+  let stream = rngStream(ctx, 7)
+  discard stream.nextU32()
+  let before = saveRngState(ctx)
+  let bad = saveRngState(ctx)
+  bad["seed"] = %"999"
+  bad["default"] = rngToJson(newRng(987))
+  bad["streams"]["7"]["inc"] = %"broken"
+  rejectsState: loadRngState(ctx, bad)
+  doAssert saveRngState(ctx) == before
+  doAssert rngStream(ctx, 7) == stream
+  shutdown(ctx)
+
+block dataLoaderDecodeAtomic:
+  let dl = dataLoader(tensorDataset(ones([5,2]), ones([5,1])), 2,
+                      shuffle = true, rng = newRng(73))
+  prepareEpoch(dl)
+  dl.cursor = 1
+  dl.fillSlot = 1
+  let before = dataLoaderToJson(dl, dl.cursor)
+  for mode in 0..6:
+    let bad = dataLoaderToJson(dl, 0)
+    bad["epoch"] = %9
+    case mode
+    of 0, 1, 2:
+      let malformed = newJArray()
+      for i, idx in dl.indices:
+        let value = if i != 0: idx
+                    elif mode == 0: -1
+                    elif mode == 1: 5
+                    else: dl.indices[1]
+        malformed.add(%value)
+      bad["indices"] = malformed
+    of 3: bad["batchIndex"] = %4
+    of 4: bad["fillSlot"] = %2
+    of 5: bad["rng"]["inc"] = %"0"
+    else: bad["epoch"] = %(-1)
+    rejectsState: discard applyDataLoaderJson(dl, bad)
+    doAssert dataLoaderToJson(dl, dl.cursor) == before
+  let finished = dataLoaderToJson(dl, dl.numBatches)
+  doAssert applyDataLoaderJson(dl, finished) == dl.numBatches
 
 shutdownPool()
 echo "test_checkpoint_stateful: OK"

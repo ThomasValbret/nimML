@@ -161,6 +161,23 @@ proc loadOptStateDict(o: Optimizer, tensors: Table[string, Tensor]) =
       c.copyInto(t)
       o.stateV[idx] = c
 
+type CheckpointOptSnap = object
+  moments: OptStateSnap
+  lr, momentum, beta1, beta2, eps, wd: Scalar
+
+proc snapshotCheckpointOpt(o: Optimizer): CheckpointOptSnap =
+  CheckpointOptSnap(moments: snapshotState(o), lr: o.lr, momentum: o.momentum,
+                    beta1: o.beta1, beta2: o.beta2, eps: o.eps, wd: o.wd)
+
+proc restoreCheckpointOpt(o: Optimizer, snap: CheckpointOptSnap) =
+  restoreState(o, snap.moments)
+  o.lr = snap.lr
+  o.momentum = snap.momentum
+  o.beta1 = snap.beta1
+  o.beta2 = snap.beta2
+  o.eps = snap.eps
+  o.wd = snap.wd
+
 proc applyRngJson(r: Rng, rj: JsonNode) =
   rngFromJson(r, rj)
 
@@ -228,6 +245,26 @@ proc checkpointOwners(m:Model):JsonNode =
       if seen.hasKey(key): owner=seen[key]
       else: seen[key]=i
     result.add(%owner)
+
+proc validateOptStateDict(m: Model, opt: Optimizer, tensors: Table[string, Tensor]) =
+  let params = m.params
+  let owners = checkpointOwners(m)
+  for name, t in tensors.pairs:
+    check(name.startsWith("m.") or name.startsWith("v."), "unknown optimizer state: " & name)
+    check(name.len > 2, "missing optimizer state index")
+    let idx = parseInt(name[2..^1])
+    check(name[2..^1] == $idx, "noncanonical optimizer state index")
+    check(idx >= 0 and idx < params.len, "optimizer state index out of bounds")
+    check(params[idx] != nil and owners[idx].getInt() == idx, "optimizer state without canonical owner")
+    check(t != nil and t.shape == params[idx].shape, "optimizer state shape mismatch: " & name)
+    if name.startsWith("m."):
+      check(opt.kind != oRMSProp, "unexpected first moment")
+      if opt.kind in {oAdam, oAdamW}:
+        check(tensors.hasKey("v." & $idx), "incomplete Adam state")
+    else:
+      check(opt.kind != oSGD, "unexpected second moment")
+      if opt.kind in {oAdam, oAdamW}:
+        check(tensors.hasKey("m." & $idx), "incomplete Adam state")
 
 proc checkpointTrainable(m:Model):JsonNode =
   result=newJArray()
@@ -456,7 +493,7 @@ proc writeCheckpointV2(m: Model; opt: Optimizer; path: string; epoch: int;
     if opts.hashes:
       fileHashes[WeightsName] = %*{"sha256": sha256File(wPath),
                                    "size": getFileSize(wPath)}
-      if optTensors.len > 0:
+      if fileExists(staging / OptName):
         fileHashes[OptName] = %*{"sha256": sha256File(staging / OptName),
                                 "size": getFileSize(staging / OptName)}
       if execCtx != nil and opts.includeRng and not opts.weightsOnly:
@@ -561,6 +598,11 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       check(parseOptKind(oj["kind"].getStr()) == opt.kind,
             "kind d'optimiseur incompatible")
 
+  if opt != nil:
+    check(trainNode != nil and trainNode.hasKey("opt"), "training optimizer metadata missing")
+    check(fileExists(optPath), "optimizer.safetensors missing")
+    validateOptStateDict(m, opt, optTensors)
+
   if sched != nil and trainNode != nil and trainNode.hasKey("sched"):
     let sj = trainNode["sched"]
     check(parseSchedKind(sj["kind"].getStr()) == sched.kind,
@@ -569,19 +611,19 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
   if execCtx != nil and rngCtxNode != nil:
     check(rngCtxNode.hasKey("format"), "rng.ctx: format manquant")
   if dl != nil and dlNode != nil:
-    check(dlNode.hasKey("format") and
-          dlNode["format"].getStr() == DataLoaderFormat,
-          "format dataloader incompatible")
-    check(dlNode["batchSize"].getInt() == dl.batchSize,
-          "batchSize DataLoader incompatible")
+    validateDataLoaderJson(dl, dlNode)
+  elif dl != nil and trainNode != nil and trainNode.hasKey("batchIndex"):
+    let bi = trainNode["batchIndex"]
+    check(bi.kind == JInt and bi.getBiggestInt() >= 0 and
+          bi.getBiggestInt() <= BiggestInt(dl.numBatches), "invalid batchIndex")
 
   # 4) Snapshots pour rollback
   let paramSnap = snapshotModelParams(m)
   let bufSnap = snapshotModelBuffers(m)
-  var optSnap: OptStateSnap
+  var optSnap: CheckpointOptSnap
   var hadOptSnap = false
   if opt != nil:
-    optSnap = snapshotState(opt)
+    optSnap = snapshotCheckpointOpt(opt)
     hadOptSnap = true
   var schedSnap: JsonNode = nil
   if sched != nil:
@@ -599,7 +641,10 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
   if dl != nil:
     dlSnap = dataLoaderToJson(dl, dl.cursor)
 
-  # 5) Apply — rollback on failure
+  # 5) Apply — rollback on failure. Transactional component decoders do not
+  # need to be restored if they never committed.
+  var ctxApplied = false
+  var dlApplied = false
   try:
     applyTensorsToModel(m, weights)
     if opt != nil and trainNode != nil and trainNode.hasKey("opt"):
@@ -626,14 +671,17 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       applyRngJson(rngTarget, trainNode["rng"])
     if execCtx != nil and rngCtxNode != nil:
       loadRngState(execCtx, rngCtxNode)
+      ctxApplied = true
     if dl != nil and dlNode != nil:
       discard applyDataLoaderJson(dl, dlNode)
+      dlApplied = true
     elif dl != nil and trainNode != nil and trainNode.hasKey("batchIndex"):
       dl.cursor = trainNode["batchIndex"].getInt()
+      dlApplied = true
   except CatchableError:
     restoreModelParams(m, paramSnap)
     restoreModelBuffers(m, bufSnap)
-    if hadOptSnap: restoreState(opt, optSnap)
+    if hadOptSnap: restoreCheckpointOpt(opt, optSnap)
     if sched != nil and schedSnap != nil:
       sched.baseLr = Scalar(schedSnap["baseLr"].getFloat())
       sched.stepSize = schedSnap["stepSize"].getInt()
@@ -644,9 +692,9 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       sched.lastStep = schedSnap["lastStep"].getInt()
     if rngSnap != nil and rngSnap.kind != JNull:
       applyRngJson(rngTarget, rngSnap)
-    if execCtx != nil and ctxRngSnap != nil:
+    if ctxApplied and ctxRngSnap != nil:
       loadRngState(execCtx, ctxRngSnap)
-    if dl != nil and dlSnap != nil:
+    if dlApplied and dlSnap != nil:
       discard applyDataLoaderJson(dl, dlSnap)
     raise
 
@@ -687,12 +735,14 @@ proc loadTrainStateV1(m: Model, opt: Optimizer, path: string,
   if fileExists(modelMetaPath):
     validateModelAgainstMeta(m, parseJson(readFile(modelMetaPath)))
   validateTensorsAgainstModel(m, weightTensors)
+  validateOptStateDict(m, opt, optTensors)
   if sched != nil and meta.hasKey("sched"):
     check(parseSchedKind(meta["sched"]["kind"].getStr()) == sched.kind,
           "kind d'ordonnanceur incompatible")
 
   let paramSnap = snapshotModelParams(m)
-  let optSnap = snapshotState(opt)
+  let bufSnap = snapshotModelBuffers(m)
+  let optSnap = snapshotCheckpointOpt(opt)
   var schedSnap: JsonNode = nil
   if sched != nil:
     schedSnap = %*{
@@ -726,7 +776,8 @@ proc loadTrainStateV1(m: Model, opt: Optimizer, path: string,
       applyRngJson(rngTarget, meta["rng"])
   except CatchableError:
     restoreModelParams(m, paramSnap)
-    restoreState(opt, optSnap)
+    restoreModelBuffers(m, bufSnap)
+    restoreCheckpointOpt(opt, optSnap)
     if sched != nil and schedSnap != nil:
       sched.baseLr = Scalar(schedSnap["baseLr"].getFloat())
       sched.stepSize = schedSnap["stepSize"].getInt()

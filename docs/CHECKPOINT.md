@@ -57,6 +57,20 @@ recharger, **ne pas** rappeler `prepareEpoch` avant d’avoir fini l’époque
 courante. Si `accumSteps > 1`, reprendre sur une **frontière
 d’accumulation** (les grads micro-lot ne sont pas dans le checkpoint).
 
+## Validation de la reprise
+
+Les états PCG32 et les flux de contexte sont décodés avant leur
+modification. Le DataLoader exige une permutation complète des indices,
+un curseur entre 0 et le nombre de batches inclus, et un état RNG valide.
+Les moments de l'optimiseur doivent correspondre aux formes et aux
+slots propriétaires du modèle (les deux moments Adam doivent être présents
+ensemble). Une reprise d'entraînement exige le fichier optimiseur, même
+si celui-ci ne contient aucun moment. En cas d'échec pendant l'application,
+le rollback restaure également les hyperparamètres de l'optimiseur.
+
+Les sauvegardes doivent toujours être réalisées à une frontière
+d'accumulation, hors utilisation concurrente des RNG ou du DataLoader.
+
 ## Clés tenseurs
 
 Aujourd’hui : clés legacy `layer{i}.p{j}` et buffers `layer{i}.runningMean` /

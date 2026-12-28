@@ -251,5 +251,72 @@ block v1_migration_still_loads:
     closeT(m.params[i], m2.params[i])
   echo "OK v1 migration"
 
+block rejectMalformedOptimizerState:
+  let m = sequential(dense(2, 1))
+  let opt = adam()
+  let dir = getTempDir() / "nimml_ckpt_bad_moments"
+  if dirExists(dir): removeDir(dir)
+  createDir(dir)
+  let path = dir / "m.safetensors"
+  let target = sequential(dense(2, 1))
+  let before = fingerprint(target)
+  let targetOpt = adam(lr = 0.03'f32)
+  for mode in 0..3:
+    opt.stateM.clear()
+    opt.stateV.clear()
+    case mode
+    of 0: opt.stateM[0] = zeros([1]); opt.stateV[0] = zeros([1])
+    of 1: opt.stateM[9] = zeros([1]); opt.stateV[9] = zeros([1])
+    of 2: opt.stateM[0] = zeros(m.params[0].shape)
+    else: discard
+    saveTrainState(m, opt, path)
+    if mode == 3:
+      removeFile(checkpointDirFor(path) / "optimizer.safetensors")
+    var rejected = false
+    try: discard loadTrainState(target, targetOpt, path)
+    except CatchableError: rejected = true
+    doAssert rejected
+    doAssert fingerprint(target) == before
+    doAssert targetOpt.lr == 0.03'f32 and targetOpt.t == 0
+    doAssert targetOpt.stateM.len == 0 and targetOpt.stateV.len == 0
+  removeDir(dir)
+
+block lateFailureRestoresOptimizerHyperparameters:
+  let source = sequential(dense(2, 1))
+  let sourceOpt = adam(lr = 0.04'f32, beta1 = 0.7'f32, beta2 = 0.8'f32,
+                       eps = 0.01'f32, wd = 0.02'f32)
+  let badRng = newRng(99)
+  badRng.st.inc = 2'u64
+  let dir = getTempDir() / "nimml_ckpt_late_rollback"
+  if dirExists(dir): removeDir(dir)
+  createDir(dir)
+  let path = dir / "m.safetensors"
+  saveTrainState(source, sourceOpt, path, rng = badRng)
+  let target = sequential(dense(2, 1))
+  let opt = adam(lr = 0.02'f32, beta1 = 0.91'f32, beta2 = 0.98'f32,
+                 eps = 1e-6'f32, wd = 0.001'f32)
+  discard trainStep(target, ones([4,2]), zeros([4,1]), lossMSE(), opt, dmManual, 0.0'f32)
+  let before = fingerprint(target)
+  let moments = optTensors(opt)
+  let t = opt.t
+  let hyper = (opt.lr, opt.momentum, opt.beta1, opt.beta2, opt.eps, opt.wd)
+  let rng = newRng(17)
+  let rngBefore = rngToJson(rng)
+  var rejected = false
+  try: discard loadTrainState(target, opt, path, rng = rng)
+  except ValueError: rejected = true
+  doAssert rejected
+  doAssert fingerprint(target) == before and opt.t == t
+  doAssert (opt.lr, opt.momentum, opt.beta1, opt.beta2, opt.eps, opt.wd) == hyper
+  doAssert rngToJson(rng) == rngBefore
+  let after = optTensors(opt)
+  doAssert after.len == moments.len
+  for key, tensor in moments.pairs:
+    let restored = after[key]
+    doAssert restored.shape == tensor.shape
+    for i in 0..<tensor.numel:
+      doAssert cast[uint32](tensor.basePtr[i]) == cast[uint32](restored.basePtr[i])
+  removeDir(dir)
+
 shutdownPool()
 echo "test_checkpoint_v2: OK"

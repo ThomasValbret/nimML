@@ -128,26 +128,67 @@ proc dataLoaderToJson*(dl: DataLoader; batchIndex: int): JsonNode =
     "fillSlot": dl.fillSlot
   }
 
-proc applyDataLoaderJson*(dl: DataLoader; node: JsonNode): int =
-  ## Restaure indices / RNG / epoch ; retourne batchIndex pour reprise.
+type DataLoaderRestore = object
+  epoch, cursor, fillSlot: int
+  indices: seq[int]
+  rng: Rng
+
+proc decodeDataLoader(dl: DataLoader; node: JsonNode): DataLoaderRestore =
+  checkComp(dl != nil and dl.ds != nil and dl.rng != nil, "DataLoader invalide")
   checkComp(node != nil and node.kind == JObject, "dataloader JSON invalide")
   checkComp(node.hasKey("format") and node["format"].getStr() == DataLoaderFormat,
             "format dataloader attendu " & DataLoaderFormat)
-  checkComp(node["batchSize"].getInt() == dl.batchSize, "batchSize DataLoader incompatible")
+  for key in ["batchSize", "epoch", "batchIndex"]:
+    checkComp(node.hasKey(key) and node[key].kind == JInt, "dataloader: " & key)
+  for key in ["shuffle", "dropLast"]:
+    checkComp(node.hasKey(key) and node[key].kind == JBool, "dataloader: " & key)
+  checkComp(node["batchSize"].getBiggestInt() == BiggestInt(dl.batchSize),
+            "batchSize DataLoader incompatible")
   checkComp(node["shuffle"].getBool() == dl.shuffle, "shuffle DataLoader incompatible")
   checkComp(node["dropLast"].getBool() == dl.dropLast, "dropLast DataLoader incompatible")
+  let epoch = node["epoch"].getBiggestInt()
+  let cursor = node["batchIndex"].getBiggestInt()
+  checkComp(epoch >= 0 and epoch <= BiggestInt(high(int)), "epoch DataLoader invalide")
+  checkComp(cursor >= 0 and cursor <= BiggestInt(dl.numBatches), "batchIndex DataLoader invalide")
+  result.epoch = int(epoch)
+  result.cursor = int(cursor)
+  if node.hasKey("fillSlot"):
+    checkComp(node["fillSlot"].kind == JInt, "fillSlot DataLoader invalide")
+    let slot = node["fillSlot"].getBiggestInt()
+    checkComp(slot == 0 or slot == 1, "fillSlot DataLoader invalide")
+    result.fillSlot = int(slot)
+  checkComp(node.hasKey("indices"), "indices DataLoader manquants")
   let idxNode = node["indices"]
   checkComp(idxNode.kind == JArray and idxNode.len == dl.ds.n,
             "indices DataLoader incompatibles")
-  stopPrefetch(dl)
-  dl.epoch = node["epoch"].getInt()
-  dl.fillSlot = if node.hasKey("fillSlot"): node["fillSlot"].getInt() else: 0
-  dl.indices.setLen(idxNode.len)
+  var seen = newSeq[bool](idxNode.len)
+  result.indices = newSeq[int](idxNode.len)
   for i in 0..<idxNode.len:
-    dl.indices[i] = idxNode[i].getInt()
-  if node.hasKey("rng"):
-    rngFromJson(dl.rng, node["rng"])
-  dl.cursor = node["batchIndex"].getInt()
+    checkComp(idxNode[i].kind == JInt, "indice DataLoader non entier")
+    let idx = idxNode[i].getBiggestInt()
+    checkComp(idx >= 0 and idx < BiggestInt(idxNode.len), "indice DataLoader hors limites")
+    let j = int(idx)
+    checkComp(not seen[j], "indice DataLoader dupliqué")
+    seen[j] = true
+    result.indices[i] = j
+  checkComp(node.hasKey("rng"), "RNG DataLoader manquant")
+  result.rng = newRng(0)
+  rngFromJson(result.rng, node["rng"])
+
+proc validateDataLoaderJson*(dl: DataLoader; node: JsonNode) =
+  discard decodeDataLoader(dl, node)
+
+proc applyDataLoaderJson*(dl: DataLoader; node: JsonNode): int =
+  ## Decode before stopping prefetch or mutating any live state.
+  let restored = decodeDataLoader(dl, node)
+  stopPrefetch(dl)
+  dl.epoch = restored.epoch
+  dl.fillSlot = restored.fillSlot
+  dl.indices = restored.indices
+  dl.rng.st = restored.rng.st
+  dl.rng.spareGauss = restored.rng.spareGauss
+  dl.rng.hasSpareGauss = restored.rng.hasSpareGauss
+  dl.cursor = restored.cursor
   result = dl.cursor
 
 # --------------------------------------------------------------------------- ExecutionContext RNG

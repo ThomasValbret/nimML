@@ -48,15 +48,25 @@ proc rngToJson*(r: Rng): JsonNode =
 
 proc rngFromJson*(r: Rng, node: JsonNode) =
   ## Restaure l'état in-place (reprise bit à bit).
-  if node.isNil or node.kind != JObject:
-    raise newException(ValueError, "rngFromJson: objet JSON requis")
+  if r.isNil or node.isNil or node.kind != JObject:
+    raise newException(ValueError, "rngFromJson: RNG et objet JSON requis")
   if not (node.hasKey("state") and node.hasKey("inc") and
           node.hasKey("spareGauss") and node.hasKey("hasSpareGauss")):
     raise newException(ValueError, "rngFromJson: champs state/inc/spareGauss/hasSpareGauss requis")
-  r.st.state = uint64(parseBiggestUInt(node["state"].getStr()))
-  r.st.inc = uint64(parseBiggestUInt(node["inc"].getStr()))
-  r.spareGauss = Scalar(node["spareGauss"].getFloat())
-  r.hasSpareGauss = node["hasSpareGauss"].getBool()
+  if node["state"].kind != JString or node["inc"].kind != JString or
+      node["spareGauss"].kind notin {JInt, JFloat} or
+      node["hasSpareGauss"].kind != JBool:
+    raise newException(ValueError, "rngFromJson: types de champs invalides")
+  let state = uint64(parseBiggestUInt(node["state"].getStr()))
+  let increment = uint64(parseBiggestUInt(node["inc"].getStr()))
+  let spare = Scalar(node["spareGauss"].getFloat())
+  let hasSpare = node["hasSpareGauss"].getBool()
+  if (increment and 1'u64) == 0 or classify(spare) in {fcNan, fcInf, fcNegInf}:
+    raise newException(ValueError, "rngFromJson: état PCG invalide")
+  # Commit only after every field has been decoded and validated.
+  r.st = RngState(state: state, inc: increment)
+  r.spareGauss = spare
+  r.hasSpareGauss = hasSpare
 
 proc nextF32*(r: Rng): Scalar {.inline.} =
   ## uniforme [0, 1)
