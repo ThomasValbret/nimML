@@ -137,4 +137,86 @@ block detach_validates:
   doAssert sameBuffer(d, t)
   echo "OK detach_validates"
 
+
+template expectTensorError(body: untyped) =
+  block:
+    var rejected = false
+    try:
+      body
+    except TensorError:
+      rejected = true
+    doAssert rejected
+
+block broadcast_shape_contract:
+  doAssert broadcastShapes([2, 1, 3], [4, 3]) == @[2, 4, 3]
+  doAssert broadcastShapes([0, 3], [1, 3]) == @[0, 3]
+  doAssert broadcastShapes([1, 3], [0, 3]) == @[0, 3]
+  expectTensorError:
+    discard broadcastShapes([2, 3], [4, 3])
+  expectTensorError:
+    discard broadcastShapes([-1, 3], [1, 3])
+  expectTensorError:
+    discard broadcastShapes([1, 3], [-1, 3])
+  expectTensorError:
+    discard add(ones([2, 3]), ones([4, 3]))
+
+proc checkUnbroadcastContract[T]() =
+  let g = onesOf[T]([2, 3])
+  # Old code wrote outside the result for smaller or zero target axes,
+  # and silently returned an incorrect result for larger target axes.
+  expectTensorError:
+    discard unbroadcast(g, [2])
+  expectTensorError:
+    discard unbroadcast(g, [2, 2])
+  expectTensorError:
+    discard unbroadcast(g, [0, 3])
+  expectTensorError:
+    discard unbroadcast(g, [2, 4])
+  expectTensorError:
+    discard unbroadcast(g, [1, 2, 3])
+  expectTensorError:
+    discard unbroadcast(g, [-1, 3])
+  expectTensorError:
+    discard unbroadcast(TensorOf[T](nil), [1])
+  let emptyGrad = zerosOf[T]([0, 3])
+  expectTensorError:
+    discard unbroadcast(emptyGrad, [2, 3])
+  # Valid singleton reductions, omitted leading axes and empty gradients.
+  let singleton = unbroadcast(g, [1, 3])
+  doAssert singleton.shape == @[1, 3]
+  for j in 0..<3:
+    doAssert singleton[0, j] == T(2)
+  let leading = unbroadcast(g, [3])
+  doAssert leading.shape == @[3]
+  for j in 0..<3:
+    doAssert leading[j] == T(2)
+  let scalar = unbroadcast(g, newSeq[int]())
+  doAssert scalar.shape.len == 0
+  doAssert scalar.basePtr[0] == T(6)
+  let emptyReduced = unbroadcast(emptyGrad, [1, 3])
+  doAssert emptyReduced.shape == @[1, 3]
+  for j in 0..<3:
+    doAssert emptyReduced[0, j] == T(0)
+  doAssert unbroadcast(emptyGrad, [0, 3]).numel == 0
+  # The same contract applies to non-contiguous source views.
+  let x = zerosOf[T]([3, 2])
+  for i in 0..<3:
+    for j in 0..<2:
+      x[i, j] = T(i * 2 + j)
+  let v = x.transpose
+  doAssert not v.isContiguous
+  let reduced = unbroadcast(v, [3])
+  for j in 0..<3:
+    doAssert reduced[j] == T(j * 4 + 1)
+  let identical = unbroadcast(v, [2, 3])
+  doAssert identical.isContiguous
+  for i in 0..<2:
+    for j in 0..<3:
+      doAssert identical[i, j] == v[i, j]
+
+block unbroadcast_shape_contract:
+  checkUnbroadcastContract[float32]()
+  checkUnbroadcastContract[float64]()
+  echo "OK broadcast shape contracts FP32/FP64"
+
 echo "test_tensor_safety: all passed"
