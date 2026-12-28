@@ -202,6 +202,46 @@ proc sameOrdered[F:SomeFloat](a,b:TensorOf[F];name:string) =
       else:
         doAssert cast[uint32](av)==cast[uint32](bv),name & " ordered FP32 drift @" & $i & ": " & $av & " != " & $bv
 
+proc sameDecodeBits[F:SomeFloat](a,b:TensorOf[F]) =
+  doAssert a.shape==b.shape and a.isContiguous and b.isContiguous
+  for j in 0..<a.numel:
+    when F is float64:doAssert cast[uint64](a.basePtr[j])==cast[uint64](b.basePtr[j])
+    else:doAssert cast[uint32](a.basePtr[j])==cast[uint32](b.basePtr[j])
+
+proc decodeHalfPages[F:SomeFloat](_:typedesc[F]) =
+  const half=32 div sizeof(F)
+  let q=patterned([1,4,1,128],2,F)
+  let k=patterned([1,2,6*half,128],3,F)
+  let v=patterned([1,2,6*half,35],4,F)
+  for be in [backendScalar,backendAvx512,backendAvx2,backendNeon]:
+    let ctx=newExecutionContext(threads=4,backend=be)
+    withContext(ctx):
+      let primary=orderedAttentionDispatch(F is float64)
+      let eligible=primary.isa==isaAvx512Fma and
+        orderedAttentionDispatch(F is float64,isaAvx2Fma).scores!=nil
+      for size in [half,2*half,3*half]:
+        let cache=newTypedKvCache(1,2,128,35,6*half,F,pageSize=size)
+        cache.appendKv(k,v)
+        let before=cache.kvStats
+        let expected=typedAttentionCached(q,cache,typedAttentionConfig(causal=true,kernel=takScalar))
+        for mode in [takAuto,takScoreOnly,takValuesOnly]:
+          resetTensorAllocationCount()
+          let y=typedAttentionCached(q,cache,typedAttentionConfig(causal=true,kernel=mode))
+          let st=lastTypedAttentionStats()
+          doAssert tensorAllocationCount()==1 and cache.kvStats==before
+          sameDecodeBits(y,expected)
+          let halves=if eligible and mode!=takValuesOnly and size!=2*half:4*(6*half div size)*half else:0
+          doAssert st.scoreHalfKeys==halves and st.scoreVectorKeys+st.scoreScalarKeys==24*half
+          doAssert st.scoreReplayKeys==0
+        # A two-row prefill must not take the decode-only path.
+        discard typedAttentionCached(patterned([1,4,2,128],1,F),cache)
+        doAssert lastTypedAttentionStats().scoreHalfKeys==0
+    ctx.shutdown()
+  echo "PASS cached decode half groups, GQA, offsets, prefill and forced ISAs ",F
+
+decodeHalfPages(float32)
+decodeHalfPages(float64)
+
 proc tokenMajor[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
   let b=x.shape[0];let h=x.shape[1];let t=x.shape[2];let d=x.shape[3]
   let storage=emptyOf[F]([b*t*h*d+1])
