@@ -57,6 +57,24 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  package-consumer:
+    needs: [x86-toolchain]
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: x86-nim-toolchain
+          path: build/ci-toolchain
+      - name: Install verified compiler and bundled Nimble
+        run: |
+          dest="$RUNNER_TEMP/nimml-nim-2.4.0"
+          bash tools/ci/setup_nim_x86.sh install build/ci-toolchain/nim.tar.xz "$dest"
+          echo "$dest/bin" >> "$GITHUB_PATH"
+      - name: Qualify installed NimML outside the repository
+        run: bash tools/ci/package_smoke.sh
+
   units:
     needs: [plan, x86-toolchain]
     name: "${{ matrix.profile }} shard ${{ matrix.shard }}"
@@ -170,7 +188,7 @@ jobs:
   # conservative aggregate of the entire selected matrix, not a bypass of a
   # failed or skipped shard. The new single gate can be required later by an admin.
   gate:
-    needs: [plan, x86-toolchain, units, arm-toolchain, arm-units]
+    needs: [plan, x86-toolchain, units, arm-toolchain, arm-units, package-consumer]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -185,6 +203,7 @@ jobs:
       UNIT_RESULT: ${{ needs.units.result }}
       ARM_SETUP_RESULT: ${{ needs.arm-toolchain.result }}
       ARM_UNIT_RESULT: ${{ needs.arm-units.result }}
+      PACKAGE_RESULT: ${{ needs.package-consumer.result }}
       MODE: ${{ needs.plan.outputs.mode }}
     steps:
       - name: Require all planned shards
@@ -195,4 +214,5 @@ jobs:
           test "$UNIT_RESULT" = success
           test "$ARM_SETUP_RESULT" = success
           test "$ARM_UNIT_RESULT" = success
+          test "$PACKAGE_RESULT" = success
           test "$MODE" = targeted || test "$MODE" = full

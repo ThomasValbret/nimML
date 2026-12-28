@@ -380,4 +380,77 @@ block grads_manual_vs_autograd:
     if mAg.params[i].grad != nil:
       closeT(mMan.grads[i], mAg.params[i].grad, 1e-5'f32)
 
+template rejectsConvenience(body: untyped) =
+  block:
+    var rejected = false
+    try: body
+    except ValueError: rejected = true
+    doAssert rejected
+
+block tensorConvenienceParity:
+  let x = zeros([7,1])
+  let y = zeros([7,1])
+  for i in 0..<7:
+    x[i,0] = Scalar(i-3) * 0.25'f32
+    y[i,0] = 2*x[i,0]+1
+  let vx = zeros([3,1])
+  let vy = ones([3,1])
+  let loss = lossMSE()
+  for mode in [dmManual, dmAutograd]:
+    let a = sequential(dense(1,1))
+    let b = sequential(dense(1,1))
+    for p in a.params: p.fill(0)
+    for p in b.params: p.fill(0)
+    let oa = sgd(lr = 0.1'f32)
+    let ob = sgd(lr = 0.1'f32)
+    configure(a, oa, loss, [Metric(metricRMSE())], diffMode = mode)
+    configure(b, ob, loss, [Metric(metricRMSE())], diffMode = mode)
+    let ha = fit(a, x, y, epochs = 4, batchSize = 3, seed = 9'u64,
+                 valX = vx, valY = vy, verbose = false)
+    let trainDl = dataLoader(tensorDataset(x,y), 3, shuffle = true, rng = newRng(9))
+    let valDl = dataLoader(tensorDataset(vx,vy), 3, shuffle = false)
+    let hb = fit(b, trainDl, epochs = 4, valDl = valDl, verbose = false)
+    doAssert ha.trainLoss == hb.trainLoss and ha.valLoss == hb.valLoss
+    doAssert ha.metricHistory == hb.metricHistory and oa.t == ob.t and oa.t == 12
+    for i, p in a.params: closeT(p, b.params[i], 0)
+    let direct = evaluate(a, vx, vy, batchSize = 2)
+    let configured = evaluate(a, dataLoader(tensorDataset(vx,vy), 2, shuffle = false))
+    let explicit = evaluate(a, vx, vy, loss, batchSize = 2, metrics = [Metric(metricRMSE())])
+    doAssert direct == configured and direct == explicit
+    doAssert direct.metrics.len == 1 and direct.metrics[0][0] == "rmse"
+    doAssert a.isTraining and oa.t == 12
+    a.eval()
+    discard evaluate(a, vx, vy)
+    doAssert not a.isTraining
+    # Batch size greater than the sample count keeps a single partial batch.
+    let small = evaluate(a, vx, vy, batchSize = 128)
+    close(small.loss, direct.loss)
+    doAssert oa.t == 12
+
+block tensorConvenienceValidation:
+  let x = ones([3,1])
+  let y = ones([3,1])
+  let m = sequential(dense(1,1))
+  let loss = lossMSE()
+  rejectsConvenience: discard fit(m, x, y, epochs = 1, verbose = false)
+  rejectsConvenience: discard evaluate(m, x, y)
+  let missing: Model = nil
+  doAssert not isConfigured(missing)
+  rejectsConvenience: discard evaluate(missing, x, y, loss)
+  rejectsConvenience: discard fit(missing, x, y, epochs = 1, verbose = false)
+  discard evaluate(m, x, y, loss)
+  let opt = sgd()
+  configure(m, opt, loss)
+  rejectsConvenience: discard fit(m, x, y, epochs = 0, verbose = false)
+  rejectsConvenience: discard fit(m, x, y, epochs = 1, batchSize = 0, verbose = false)
+  rejectsConvenience: discard fit(m, x, y, epochs = 1, valX = x, verbose = false)
+  rejectsConvenience: discard fit(m, x, y, epochs = 1, valX = x,
+                                  valY = ones([2,1]), verbose = false)
+  rejectsConvenience: discard fit(m, x, ones([2,1]), epochs = 1, verbose = false)
+  rejectsConvenience: discard evaluate(m, zeros([0,1]), zeros([0,1]))
+  rejectsConvenience: discard evaluate(m, x, y, batchSize = -1)
+  rejectsConvenience: discard evaluate(m, x, Tensor(nil))
+  rejectsConvenience: discard evaluate(m, zeros(newSeq[int]()), y)
+  doAssert opt.t == 0
+
 echo "API train qualification: all tests passed"

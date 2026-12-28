@@ -11,7 +11,7 @@ import std/[math, times, monotimes, strformat, strutils, tables]
 import ../core/[alloc, tensor, autograd]
 import ../optim/[optimizer, schedulers]
 import ../ops/elementwise
-import ../data/dataloader
+import ../data/[dataloader, dataset, rng]
 import ../nn/model
 import ../nn/layer
 import ./metrics
@@ -74,6 +74,37 @@ proc evaluate*(model: Model, dl: DataLoader, loss: Loss,
         break
   finally:
     if wasTraining: train(model)
+
+proc evaluate*(model: Model, dl: DataLoader): EvalResult =
+  ## Use the loss and metrics supplied by configure.
+  let s = requireSetup(model)
+  if dl == nil:
+    raise newException(ValueError, "evaluate: DataLoader is nil")
+  evaluate(model, dl, s.loss, s.metrics)
+
+proc validateTensorPair(x, y: Tensor; batchSize: int) =
+  if batchSize <= 0:
+    raise newException(ValueError, "batchSize must be positive")
+  checkTensor(x)
+  checkTensor(y)
+  if x.shape.len == 0 or y.shape.len == 0 or
+      x.shape[0] <= 0 or x.shape[0] != y.shape[0]:
+    raise newException(ValueError, "expected matching, nonempty sample axes")
+
+proc evaluate*(model: Model; x, y: Tensor; loss: Loss;
+               batchSize = 32; metrics: openArray[Metric] = []): EvalResult =
+  ## Explicit loss for an unconfigured inference model, with stable sample order.
+  if model == nil:
+    raise newException(ValueError, "evaluate: model is nil")
+  validateTensorPair(x, y, batchSize)
+  let dl = dataLoader(tensorDataset(x, y), min(batchSize, x.shape[0]),
+                      shuffle = false)
+  evaluate(model, dl, loss, metrics)
+
+proc evaluate*(model: Model; x, y: Tensor; batchSize = 32): EvalResult =
+  ## Configured-model convenience overload; no training or shuffle.
+  let s = requireSetup(model)
+  evaluate(model, x, y, s.loss, batchSize, s.metrics)
 
 proc predict*(model: Model, x: Tensor): Tensor =
   let prev = model.isTraining
@@ -431,6 +462,32 @@ proc fit*(model: Model, trainDl: DataLoader, epochs: int,
   fit(model, trainDl, s.loss, s.opt, epochs, valDl, sched, clipMax,
       earlyStopPatience, earlyStopMinDelta, verbose, callbacks, s.metrics,
       s.diffMode)
+
+proc fit*(model: Model; x, y: Tensor; epochs: int;
+          batchSize = 32; shuffle = true; seed = 42'u64;
+          valX, valY: Tensor = nil;
+          sched: Scheduler = nil; clipMax: Scalar = 0.0'f32;
+          earlyStopPatience = 0; earlyStopMinDelta = 0.0'f32;
+          verbose = true; callbacks: seq[Callback] = @[]): History =
+  ## Train directly on paired tensors. Each call creates a fresh seeded
+  ## synchronous loader; use the DataLoader overload for persistent loader state,
+  ## prefetch, custom datasets or a checkpointed shuffle stream.
+  discard requireSetup(model)
+  if epochs <= 0:
+    raise newException(ValueError, "epochs must be positive")
+  validateTensorPair(x, y, batchSize)
+  if (valX == nil) != (valY == nil):
+    raise newException(ValueError, "valX and valY must be supplied together")
+  if valX != nil:
+    validateTensorPair(valX, valY, batchSize)
+  let dl = dataLoader(tensorDataset(x, y), min(batchSize, x.shape[0]),
+                      shuffle = shuffle, rng = newRng(seed))
+  var valDl: DataLoader
+  if valX != nil:
+    valDl = dataLoader(tensorDataset(valX, valY), min(batchSize, valX.shape[0]),
+                       shuffle = false)
+  fit(model, dl, epochs, valDl, sched, clipMax,
+      earlyStopPatience, earlyStopMinDelta, verbose, callbacks)
 
 proc plotHistory*(h: History) =
   for i, v in h.trainLoss:
