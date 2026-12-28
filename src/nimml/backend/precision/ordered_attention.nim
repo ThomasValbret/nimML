@@ -37,7 +37,11 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
   const path=currentSourcePath().parentDir / "ordered_attention.c"
   # Apply flags at the external C compilation as well as the source pragma.
   # Do not depend on target-specific compiler defaults for contraction.
-  {.compile(path, "-ffp-contract=off -fno-fast-math").}
+  const flags = when defined(nimmlGemvComparison) and not defined(nimmlLot74Bench):
+      "-ffp-contract=off -fno-fast-math -DNML_FREEZE_73"
+    else:
+      "-ffp-contract=off -fno-fast-math"
+  {.compile(path, flags).}
   template scoreDecl(name:untyped) =
     proc name(outp,q,k:pointer;count,width,keyStep:int64;scale:float64):uint64
       {.importc,cdecl,gcsafe,raises:[].}
