@@ -28,6 +28,9 @@ let c = zeros([2, 4])
 matmul(c, a, b)
 ```
 
+For complete, runnable public-API workflows (classical ML, neural training and
+language models), see [end-to-end workflows](docs/PUBLIC_WORKFLOWS.md).
+
 ## CPU profiling
 
 `nimble benchModels` measures full Transformer, MoE, SSM and VAE workloads.

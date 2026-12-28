@@ -10,6 +10,15 @@ NimML is a native, general-purpose CPU-first ML library: classical estimators, n
 - **Test**: a source file exists and, unless marked otherwise, is named by a Nimble CI task. A test name is an index, not proof of exhaustive behavior or independent numerical agreement. The [planner](../tools/ci/plan.py) determines exact profiles and shards; the [CI workflow](../.github/workflows/ci.yml) supplies platform and sanitizer scope.
 - **Contract**: the linked document describes a bounded feature; historical status notes may lag. Source and exact-head test receipts take precedence. No measured speed or external parity is inferred from this inventory.
 
+## Cross-family public workflow qualification
+
+[Public workflows](PUBLIC_WORKFLOWS.md) (lot 80) describes the executable
+`tests/test_public_workflows.nim`: classic pipeline fitting and persistence,
+neural manual/autograd training and resume, and text-to-token LM training,
+evaluation and generation. It is a bounded integration test using the public
+facade and synthetic held-out data, not a new independent oracle campaign or
+an external installed-package test. Check CI receipts for its exact revision.
+
 ## Capability matrix
 
 | Capability | Public module entry points | Representative test files (prefix test_) | Contract / design notes | Limits and qualification questions |
