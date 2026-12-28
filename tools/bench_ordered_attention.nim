@@ -376,6 +376,9 @@ when defined(nimmlLot70Bench):
     ctx.shutdown()
     gemvExperiment=geStable
 
+when defined(nimmlLot71Bench):
+  include lot71/projections
+
 proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false;
     decodeSmall=false;decodeWidth=256;decodeSeed=17;compareNormIsa=false;compareNormRows=false;
     compareGemv=false;gemvAccurate=false;lot69=false) =
@@ -383,7 +386,7 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
   # high-precision reference on this synthetic model.
   let d=if decodeSmall:decodeWidth else:256
   let hidden=d*3 div 2;const vocab=128
-  let n=if defined(nimmlLot70Bench):128 elif not decodeSmall:32 elif compareNormRows:132 elif compareNormIsa and d<=128:136 else:64
+  let n=if defined(nimmlLot70Bench) or defined(nimmlLot71Bench):128 elif not decodeSmall:32 elif compareNormRows:132 elif compareNormIsa and d<=128:136 else:64
   const dtype=(when F is float64:"f64" else:"f32")
   const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
   proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false;legacyNorm=false;preferNarrow=false;extendRows=false;gemv=tgvLegacy):TypedLanguageModel[F] =
@@ -411,6 +414,12 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
   var input,target:seq[int]
   for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
   let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
+  when defined(nimmlLot71Bench):
+    if paramStr(1)=="--lot71-session":
+      let m71=build(tgpAccurateResidual,accurateForward=gemvAccurate,
+        accurateNorm=true,gemv=tgvAdaptive)
+      benchSessions71(m71,decodeSeed,d,input)
+      return
   when defined(nimmlLot70Bench):
     if paramStr(1)=="--lot70-session":
       let model=build(tgpAccurateResidual,accurateForward=gemvAccurate,
@@ -1312,6 +1321,30 @@ proc benchPool(seed:int) =
         for i in 0..<threads:doAssert marks[i][0]==(rep+3)*iters
         if rep>=0:echo seed,",",threads,",",rep,",",iters,",",ns
     ctx.shutdown()
+
+when defined(nimmlLot71Bench):
+  case paramStr(1)
+  of "--lot71-backends":
+    for be in pairedBackends():echo be
+  of "--lot71-pool":pool71(parseInt(paramStr(2)))
+  of "--lot71-tail":
+    tail71(parseInt(paramStr(2)),float32)
+    tail71(parseInt(paramStr(2)),float64)
+  of "--lot71-session":
+    doAssert paramCount()==9 and paramStr(2) in ["native","kv","small"]
+    let width=parseInt(paramStr(4))
+    let seed=parseInt(paramStr(3))
+    doAssert paramStr(5) in ["f32","f64"]
+    doAssert (if paramStr(2)=="small":width in [112,120,128,136] else:width==512)
+    if paramStr(5)=="f32":
+      benchLanguage(float32,decodeSmall=true,decodeWidth=width,decodeSeed=seed,
+        gemvAccurate=paramStr(2)!="native")
+    else:
+      doAssert paramStr(2)!="native"
+      benchLanguage(float64,decodeSmall=true,decodeWidth=width,decodeSeed=seed,
+        gemvAccurate=paramStr(2)=="small")
+  else:quit("invalid lot 71 mode",2)
+  if paramCount()>0:quit(0)
 
 when defined(nimmlLot70Bench):
   if paramCount()==1 and paramStr(1)=="--lot70-backends":
