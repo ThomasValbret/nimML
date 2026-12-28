@@ -32,7 +32,7 @@ build() {
   shift
   for file in "$p"/{ordered_attention,compact_contract}.c "$x"/kernels_avx{2,512}.c; do
     obj="$out/$lib-${file##*/}.o"
-    "$cc" -O3 -ffp-contract=off -fno-fast-math -fPIC "$@" -c "$file" -o "$obj"
+    "$cc" -O3 -ffp-contract=off -fno-fast-math -fPIC -DNML_FREEZE_74 "$@" -c "$file" -o "$obj"
     objects+=("$obj")
   done
   "$cc" -shared "${objects[@]}" -lm -o "$out/$lib.so"

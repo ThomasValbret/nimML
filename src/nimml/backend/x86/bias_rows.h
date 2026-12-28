@@ -1,4 +1,4 @@
-/* Disjoint, short rows only. Preserve the existing raw overlap semantics
+/* Disjoint, bounded rows only. Preserve the existing raw overlap semantics
  * by falling back before the first store when either range intersects. */
 #ifndef NML_BIAS_ROWS_H
 #define NML_BIAS_ROWS_H
@@ -17,13 +17,111 @@ typedef __m256 NmlVec;
 #define FULL_STORE _mm256_storeu_ps
 #endif
 
-static inline int nml_short_rows(const float *matrix,const float *bias,
+static inline int nml_disjoint_rows(const float *matrix,const float *bias,
                                  long long rows,long long cols) {
-  if(rows<2 || cols<1 || cols>4*W || (uint64_t)rows>UINTPTR_MAX/sizeof(float)/(unsigned)cols)
+  if(rows<2 || cols<1 || (uint64_t)rows>UINTPTR_MAX/sizeof(float)/(uint64_t)cols)
     return 0;
   uintptr_t a=(uintptr_t)matrix,b=(uintptr_t)bias;
   return b>=a ? b-a >= (uintptr_t)rows*cols*sizeof(float) : a-b >= (uintptr_t)cols*sizeof(float);
 }
+
+static inline int nml_short_rows(const float *matrix,const float *bias,
+                                 long long rows,long long cols) {
+  return cols<=4*W && nml_disjoint_rows(matrix,bias,rows,cols);
+}
+
+#if defined(__x86_64__) && !defined(NML_FREEZE_73) && !defined(NML_FREEZE_74)
+#define NML_WIDE_ROWS 1
+/* On Clang the paired row loop benefits from folding both inputs into
+ * VADDPS memory operands. GCC and the ordered reduction prefer intrinsics.
+ * The benchmark flips just this instruction choice for each operation. */
+#if defined(__clang__) || defined(NML_ALTERNATE_75)
+static inline NmlVec nml_memory_add(NmlVec sum, const float *p) {
+  __asm__("vaddps {%1, %0, %0|%0, %0, %1}"
+          : "+x"(sum) : "m"(*(const float (*)[W])p));
+  return sum;
+}
+#endif
+
+static inline NmlVec nml_bias_add(NmlVec bias, const float *p) {
+#if defined(__clang__) != defined(NML_ALTERNATE_75)
+  return nml_memory_add(bias,p);
+#else
+  return FULL_ADD(FULL_LOAD(p),bias);
+#endif
+}
+
+/* Tile across independent columns. Each accumulator visits the existing
+ * gradient and then every row in order. Specialize the remainder at the
+ * call site so the compiler keeps even the short blocks in registers. */
+static inline __attribute__((always_inline)) void nml_grad_block(
+    float *dst,const float *src,long long rows,long long stride,int vectors) {
+  NmlVec acc[8];
+  for(int j=0;j<vectors;j++) acc[j]=FULL_LOAD(dst+j*W);
+  for(long long r=0;r<rows;r++) {
+    const float *row=src+r*stride;
+    for(int j=0;j<vectors;j++) {
+#if defined(NML_ALTERNATE_75)
+      acc[j]=nml_memory_add(acc[j],row+j*W);
+#else
+      acc[j]=FULL_ADD(acc[j],FULL_LOAD(row+j*W));
+#endif
+    }
+  }
+  for(int j=0;j<vectors;j++) FULL_STORE(dst+j*W,acc[j]);
+}
+
+static __attribute__((noinline)) void nml_grad_wide(
+    float *bias,const float *matrix,long long rows,long long cols) {
+  long long j=0;
+  for(;cols-j>=8*W;j+=8*W) nml_grad_block(bias+j,matrix+j,rows,cols,8);
+  if(cols-j>=4*W) {
+    nml_grad_block(bias+j,matrix+j,rows,cols,4);
+    j+=4*W;
+  }
+  int full=(int)((cols-j)/W);
+  if(full==3) nml_grad_block(bias+j,matrix+j,rows,cols,3);
+  else if(full==2) nml_grad_block(bias+j,matrix+j,rows,cols,2);
+  else if(full==1) nml_grad_block(bias+j,matrix+j,rows,cols,1);
+  j+=full*W;
+  if(j<cols) {
+    int rem=(int)(cols-j);
+    NML_TAIL_MASK(rem);
+    NmlVec last=NML_TAIL_LOAD(bias+j);
+    for(long long r=0;r<rows;r++) last=FULL_ADD(last,NML_TAIL_LOAD(matrix+r*cols+j));
+    NML_TAIL_STORE(bias+j,last);
+  }
+}
+
+/* Reuse each bias vector for a pair of rows. The last vector may
+ * overlap the previous one, so compute it before the first store.
+ * No mask, padding, or out-of-range load even on the last odd row. */
+static __attribute__((noinline)) void nml_bias_wide(
+    float *matrix,const float *bias,long long rows,long long cols) {
+  const long long edge=cols-W;
+  NmlVec last=FULL_LOAD(bias+edge);
+  long long r=0;
+  for(;r+1<rows;r+=2) {
+    float *a=matrix+r*cols, *b=a+cols;
+    NmlVec x=FULL_ADD(FULL_LOAD(a+edge),last);
+    NmlVec y=FULL_ADD(FULL_LOAD(b+edge),last);
+    for(long long j=0;j<edge;j+=W) {
+      NmlVec v=FULL_LOAD(bias+j);
+      FULL_STORE(a+j,nml_bias_add(v,a+j));
+      FULL_STORE(b+j,nml_bias_add(v,b+j));
+    }
+    FULL_STORE(a+edge,x);
+    FULL_STORE(b+edge,y);
+  }
+  if(r<rows) {
+    float *a=matrix+r*cols;
+    NmlVec x=FULL_ADD(FULL_LOAD(a+edge),last);
+    for(long long j=0;j<edge;j+=W)
+      FULL_STORE(a+j,FULL_ADD(FULL_LOAD(a+j),FULL_LOAD(bias+j)));
+    FULL_STORE(a+edge,x);
+  }
+}
+#endif
 
 /* One masked memory operand on the short, wide AVX-512 gradient.
  * The mask addresses just rem floats. Use the same length for the

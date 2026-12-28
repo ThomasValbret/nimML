@@ -207,6 +207,13 @@ void nml_avx2_add_bias_rows_ps(float* y, const float* bias, long long rows, long
     nml_bias_tile(y,bias,rows,cols);
     return;
   }
+#if defined(NML_WIDE_ROWS)
+  if(cols>4*NML_POINTWISE_WIDTH && cols<=128 && rows<=512 &&
+     nml_disjoint_rows(y,bias,rows,cols)) {
+    nml_bias_wide(y,bias,rows,cols);
+    return;
+  }
+#endif
 #endif
   for (long long r = 0; r < rows; ++r) {
     float* row = y + r * cols;
@@ -224,6 +231,14 @@ void nml_avx2_add_bias_rows_grad_ps(float* gb, const float* gy, long long rows, 
     nml_grad_tile(gb,gy,rows,cols);
     return;
   }
+#if defined(NML_WIDE_ROWS)
+  /* Limit strided column passes to the measured working sets. */
+  if(cols>4*NML_POINTWISE_WIDTH && cols<=1024 && rows<=512 &&
+     nml_disjoint_rows(gy,gb,rows,cols)) {
+    nml_grad_wide(gb,gy,rows,cols);
+    return;
+  }
+#endif
 #endif
   for (long long r = 0; r < rows; ++r) {
     const float* row = gy + r * cols;
