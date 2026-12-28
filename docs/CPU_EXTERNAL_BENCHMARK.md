@@ -1,0 +1,83 @@
+# CPU comparison with external ML libraries — lot 82
+
+The benchmark covers three public FP32 workloads, complementing the existing
+typed-MLP/Transformer PyTorch comparison and independent oracle campaigns.
+
+| Workload | Input sizes (rows, inner, columns or train/query/features/k) | Reference |
+|---|---|---|
+| Preallocated GEMM | 64×128×64; 512×512×512 | NumPy matmul(out=), Torch mm(out=) |
+| KNN regression prediction | 1024/64/16/5; 4096/128/32/5 | scikit-learn uniform-weight brute Euclidean |
+| MLP training step | batch/in/hidden/out: 32/64/64/16; 64/256/256/64 | PyTorch eager autograd, SGD |
+
+MLP uses dense → tanh → dense, mean MSE over all outputs, SGD lr=0.01,
+no momentum or weight decay; NimML manual differentiation with prepared
+buffers. This is a comparison of public eager training paths, not a pure
+kernel or matched allocator benchmark. Every step uses the same fixed batch;
+warmups update weights and are included in the numerical trajectory, but
+not in the timing samples.
+
+## Reproduce
+
+Linux little-endian, Nim 2.4+, Python 3.12, native toolchain, taskset.
+Install dependencies in a dedicated Python environment, not the NimML
+runtime:
+
+```sh
+python -m pip install -r tools/cpu_external_requirements.txt
+python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+python tools/test_cpu_external_bench.py
+nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_cpu_external tools/bench_cpu_external.nim
+python tools/cpu_external_bench.py --nim build/bench_cpu_external --output build/cpu-external --threads 1,2,4
+```
+
+The output path must not exist. Use `--smoke --threads 1 --warmup 2 --repeats 3`
+for a quick correctness run. Thread budgets must fit the current process
+affinity. On smaller hosts explicitly select available budgets (e.g. 1,2).
+Full runs contain 14 backend/shape groups per budget (42 at 1,2,4); smoke
+contains 7 at one budget. The separate GitHub Actions workflow runs smoke
+on benchmark changes; use workflow_dispatch for the full campaign. It is
+not an additional latency gate in normal CI.
+
+## Measurement protocol
+
+- One immutable fixture per case: little-endian FP32 arrays generated once
+  by fixed seed; same bytes are loaded by all implementations. Keep hashes,
+  actual arrays, case configuration and independent FP64 oracle.
+- Each backend/case/budget executes in a separate process, serially, under
+  the same taskset affinity (logical CPU IDs). Environment limits BLAS and
+  OpenMP; Python additionally uses threadpoolctl, Torch intra/inter-op
+  configuration, and sklearn n_jobs. NimML uses backendAuto and its execution
+  context. These are allowed CPU budgets, not proof every worker is active.
+- Compilation, initialization, input I/O, model fitting for KNN, numerical
+  checking and output serialization are excluded from timed intervals.
+  GEMM output is reused; KNN includes output allocation; MLP includes
+  zero-grad, forward, loss, backward and SGD update. No GPU or compiled Torch.
+- Warmup then repeated monotonic wall-time measurements; raw samples, median,
+  p90, GFLOP/s, queries/s or samples/s, same-budget NimML speedup and scaling
+  relative to one thread. Report peak process RSS (Linux VmHWM, KiB converted
+  to MiB), including runtime/import/setup overhead, not tensor-only memory
+  or allocation counts. No arbitrary subtraction between processes.
+- FP64 oracle uses NumPy matmul, explicit Euclidean distances with separated
+  neighbours, and analytic MLP backward. Full GEMM/KNN output and every MLP
+  loss, final parameter and prediction are checked with workload-specific
+  absolute/relative thresholds. Nonfinite, incomplete or incorrect values,
+  invalid thread budgets and invalid timings fail the run. There is no
+  timing-based pass/fail criterion on shared runners.
+
+## Evidence
+
+`host.json` records commit, tracked dirty state, CPU info/affinity, cgroup
+limits and platform. `summary.csv` and `report.json` contain paired metrics;
+each child directory contains raw values, timings, log and correctness
+diagnostics. CI also uploads pinned-reference package versions. The speedup
+column means external backend median / NimML median: greater than 1 favours
+NimML. Report only completed, oracle-passing runs. For publication repeat
+full campaigns on the same dedicated host, controlling frequency, SMT,
+thermal state, library versions and background load; CI is a smoke and
+observational measurement environment, not an absolute performance ranking.
+
+Scope limitations: synthetic workloads, one numerical dtype, no CNN/LLM
+benchmark in this harness, no packaging/runtime modifications, no proof of
+real-dataset quality. FP64 oracle arithmetic is independent of NimML but
+NumPy is also one timed library; it is not an arbitrary-precision oracle.
+No actual performance results are asserted by this document.
