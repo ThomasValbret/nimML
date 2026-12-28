@@ -195,6 +195,42 @@ proc pointwiseTails(isa: CpuIsa; lanes:int) =
     doAssert equalMem(addr dst,addr want,sizeof(Rows))
   echo "✔ pointwise tails, aliases, bias and gradients ",isa
 
+  # Disjoint rows, cancellation, and a bias view of the second row.
+  # Include both sides of the width and working-set limits.
+  type Wide = array[9*1025+3,Scalar]
+  var input,actual,expected:Wide
+  for n in [32,33,39,48,55,63,64,65,71,79,80,95,96,109,112,127,128,
+            129,143,161,191,223,255,256,257,511,512,513,768,1023,1024,1025]:
+    for height in [1,2,3,4,9]:
+      for i in 0..<actual.len:
+        actual[i]=Scalar(i mod 37-18)/Scalar(13)
+        input[i]=Scalar(i mod 17-8)/Scalar(9)
+      expected=actual
+      for r in 0..<height:
+        for j in 1..n:expected[r*n+j]+=input[j+1]
+      addBiasRowsPS(ptrAt(actual),ptrAt(input,2),height,n)
+      doAssert equalMem(addr actual,addr expected,sizeof(Wide))
+      for j in 1..n:
+        input[j+1]=Scalar(1e20)
+        input[n+j+1]=Scalar(-1e20)
+        input[2*n+j+1]=Scalar(j)
+      for r in 0..<height:
+        for j in 1..n:expected[j]+=input[1+r*n+j]
+      addBiasRowsGradPS(ptrAt(actual),ptrAt(input,2),height,n)
+      doAssert equalMem(addr actual,addr expected,sizeof(Wide))
+    for offset in [0,n]:
+      actual=input
+      expected=input
+      for r in 0..<4:
+        for j in 1..n:expected[r*n+j]+=expected[offset+j]
+      addBiasRowsPS(ptrAt(actual),ptrAt(actual,offset+1),4,n)
+      doAssert equalMem(addr actual,addr expected,sizeof(Wide))
+      for r in 0..<4:
+        for j in 1..n:expected[offset+j]+=expected[r*n+j]
+      addBiasRowsGradPS(ptrAt(actual,offset+1),ptrAt(actual),4,n)
+      doAssert equalMem(addr actual,addr expected,sizeof(Wide))
+  echo "✔ wide bias, gradient order and overlapping rows ",isa
+
 if hardwareAvx2Fma():pointwiseTails(isaAvx2Fma,8)
 if hardwareAvx512Fma():pointwiseTails(isaAvx512Fma,16)
 if hardwareNeon():pointwiseTails(isaNeon,4)
