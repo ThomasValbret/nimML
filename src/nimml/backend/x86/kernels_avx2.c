@@ -207,6 +207,13 @@ void nml_avx2_add_bias_rows_ps(float* y, const float* bias, long long rows, long
     nml_bias_tile(y,bias,rows,cols);
     return;
   }
+#if !defined(NML_FREEZE_74)
+  if(cols>4*NML_POINTWISE_WIDTH && cols<=128 && rows<=512 &&
+     nml_disjoint_rows(y,bias,rows,cols)) {
+    nml_bias_wide(y,bias,rows,cols);
+    return;
+  }
+#endif
 #endif
   for (long long r = 0; r < rows; ++r) {
     float* row = y + r * cols;

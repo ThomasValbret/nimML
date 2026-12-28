@@ -78,6 +78,35 @@ static __attribute__((noinline)) void nml_grad_wide(
     NML_TAIL_STORE(bias+j,last);
   }
 }
+
+/* Reuse each bias vector for a pair of rows. The last vector may
+ * overlap the previous one, so compute it before the first store.
+ * No mask, padding, or out-of-range load even on the last odd row. */
+static __attribute__((noinline)) void nml_bias_wide(
+    float *matrix,const float *bias,long long rows,long long cols) {
+  const long long edge=cols-W;
+  NmlVec last=FULL_LOAD(bias+edge);
+  long long r=0;
+  for(;r+1<rows;r+=2) {
+    float *a=matrix+r*cols, *b=a+cols;
+    NmlVec x=FULL_ADD(FULL_LOAD(a+edge),last);
+    NmlVec y=FULL_ADD(FULL_LOAD(b+edge),last);
+    for(long long j=0;j<edge;j+=W) {
+      NmlVec v=FULL_LOAD(bias+j);
+      FULL_STORE(a+j,nml_wide_add(v,a+j));
+      FULL_STORE(b+j,nml_wide_add(v,b+j));
+    }
+    FULL_STORE(a+edge,x);
+    FULL_STORE(b+edge,y);
+  }
+  if(r<rows) {
+    float *a=matrix+r*cols;
+    NmlVec x=FULL_ADD(FULL_LOAD(a+edge),last);
+    for(long long j=0;j<edge;j+=W)
+      FULL_STORE(a+j,FULL_ADD(FULL_LOAD(a+j),FULL_LOAD(bias+j)));
+    FULL_STORE(a+edge,x);
+  }
+}
 #endif
 
 /* One masked memory operand on the short, wide AVX-512 gradient.
