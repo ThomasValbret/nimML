@@ -33,8 +33,14 @@ nimml_proof_provenance() {
     printf 'source_sha='; git rev-parse HEAD
     printf 'architecture='; uname -m
     printf 'os='; uname -s
-    if command -v lscpu >/dev/null; then
-      LC_ALL=C lscpu | awk -F: '/^(Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)):/ { print }'
+    # Containers can have the binary but no CPU topology mounted in sysfs.
+    # Keep compiler provenance and never infer physical cores from affinity.
+    local cpu
+    if command -v lscpu >/dev/null && cpu=$(LC_ALL=C lscpu 2>/dev/null); then
+      awk -F: '/^(Model name|CPU\(s\)|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)):/ { print }' <<<"$cpu"
+    elif [[ -r /proc/cpuinfo ]]; then
+      awk -F: '/^model name[[:space:]]*:/ { print "Model name:" $2; exit }' /proc/cpuinfo
+      if command -v nproc >/dev/null; then printf 'Available CPUs: %s\n' "$(nproc)"; fi
     fi
     "${NIM:-nim}" --version | awk '/^Nim Compiler Version |^git hash: |^active boot switches: /'
     if command -v cc >/dev/null; then cc --version | awk 'NR==1 {print}'; fi
