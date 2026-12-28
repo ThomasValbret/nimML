@@ -283,7 +283,10 @@ def campaign(args):
         raise ValueError("invalid budgets/warmup/repeats or insufficient CPUs")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    write_json(output / "host.json", host_info())
+    host = host_info()
+    host.update(numpy_version=np.__version__, nim_worker_sha256=sha(args.nim.resolve()),
+                budgets=budgets, warmup=args.warmup, repeats=args.repeats, smoke=args.smoke)
+    write_json(output / "host.json", host)
     rows, details = [], []
     for case, task, dims, backends in CASES:
         if args.smoke and case.endswith("-large"):
@@ -322,7 +325,7 @@ def campaign(args):
                                    stdout=log, stderr=subprocess.STDOUT, check=True,
                                    timeout=240)
                 m = checked_measurement(path, backend, threads, cfg, expected)
-                if backend != "nimml" and m["affinity"] != affinity:
+                if m["affinity"] != affinity:
                     raise AssertionError(f"incorrect affinity: {path}")
                 if any(p.get("num_threads", 0) > threads
                        for p in m.get("threadpools", [])):

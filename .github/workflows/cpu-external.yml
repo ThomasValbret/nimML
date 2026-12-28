@@ -33,14 +33,11 @@ jobs:
         run: |
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_cpu_external tools/bench_cpu_external.nim
       - name: Run numerical qualification and record CPU measurements
-        env:
-          EVENT: ${{ github.event_name }}
         run: |
-          if [ "$EVENT" = pull_request ]; then
-            python tools/cpu_external_bench.py --nim build/bench_cpu_external --output build/cpu-external --threads 1 --warmup 2 --repeats 3 --smoke
-          else
-            python tools/cpu_external_bench.py --nim build/bench_cpu_external --output build/cpu-external --threads 1,2,4
-          fi
+          # Run all shapes, and all standard budgets that the runner permits.
+          budgets=$(python -c 'import os; print(",".join(str(n) for n in (1,2,4) if n <= len(os.sched_getaffinity(0))))')
+          echo "CPU budgets: $budgets"
+          python tools/cpu_external_bench.py --nim build/bench_cpu_external --output build/cpu-external --threads "$budgets"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

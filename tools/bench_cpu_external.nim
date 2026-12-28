@@ -20,6 +20,17 @@ proc peakRssKiB(): int =
       return parseInt(line.splitWhitespace()[1])
   raise newException(IOError, "VmHWM unavailable")
 
+proc cpuAffinity(): seq[int] =
+  for line in lines("/proc/self/status"):
+    if line.startsWith("Cpus_allowed_list:"):
+      for item in line.splitWhitespace()[1].split(','):
+        let bounds = item.split('-')
+        let first = parseInt(bounds[0])
+        let last = if bounds.len == 1: first else: parseInt(bounds[1])
+        for cpu in first..last: result.add(cpu)
+      return
+  raise newException(IOError, "CPU affinity unavailable")
+
 proc run(dir, output: string; threads: int) =
   let cfg = parseFile(dir / "case.json")
   let task = cfg["task"].getStr()
@@ -97,7 +108,8 @@ proc run(dir, output: string; threads: int) =
         close(f)
       writeFile(output / "measurement.json",$(%*{
         "backend":"nimml", "version":NimVersion, "threads":threads,
-        "isa":isa, "samples_ns":samples, "peak_rss_kib":peak
+        "isa":isa, "samples_ns":samples, "peak_rss_kib":peak,
+        "affinity":cpuAffinity()
       }))
   finally:
     shutdown(ctx)

@@ -34,9 +34,11 @@ The output path must not exist. Use `--smoke --threads 1 --warmup 2 --repeats 3`
 for a quick correctness run. Thread budgets must fit the current process
 affinity. On smaller hosts explicitly select available budgets (e.g. 1,2).
 Full runs contain 14 backend/shape groups per budget (42 at 1,2,4); smoke
-contains 7 at one budget. The separate GitHub Actions workflow runs smoke
-on benchmark changes; use workflow_dispatch for the full campaign. It is
-not an additional latency gate in normal CI.
+contains 7 at one budget. The separate GitHub Actions workflow runs the
+full shape matrix on benchmark changes or workflow_dispatch, selecting
+the subset of 1, 2 and 4 threads allowed by runner affinity. The selected
+budgets are recorded; a one-CPU host cannot demonstrate multicore scaling.
+It is not an additional latency gate in normal CI.
 
 ## Measurement protocol
 
@@ -67,7 +69,8 @@ not an additional latency gate in normal CI.
 ## Evidence
 
 `host.json` records commit, tracked dirty state, CPU info/affinity, cgroup
-limits and platform. `summary.csv` and `report.json` contain paired metrics;
+limits, selected budgets, compiled worker SHA-256, NumPy version and
+platform. `summary.csv` and `report.json` contain paired metrics;
 each child directory contains raw values, timings, log and correctness
 diagnostics. CI also uploads pinned-reference package versions. The speedup
 column means external backend median / NimML median: greater than 1 favours
