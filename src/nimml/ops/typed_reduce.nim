@@ -404,9 +404,12 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
           # still get the same real calls and can win the two-window vote.
           # Preserve the frozen lot 68-70 comparisons in the benchmark tool.
           when F is float32 and (not defined(nimmlGemvComparison) or defined(nimmlLot71Bench)):
+            # At d512 the square native product and the widened K/V
+            # projection both stream 16384 AVX-512 vectors. Leave the
+            # wider MLP projections and native K/V admission untouched.
             if decodingGemv and gemv==tgvAdaptive and budget==2 and
                 dispatch.isa==isaAvx512Fma and not add and ac==1 and bc==1 and
-                br==n and k==512 and n==512 and not accurate:
+                br==n and k==512 and n==(if accurate:256 else:512):
               cap=1
           let key:OrderedTuneKey=[3+scheduleFamily(),ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
             ord(add),budget,ord(gemv),ord(dispatch.isa),limit,units,lanes]

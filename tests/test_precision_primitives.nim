@@ -1013,3 +1013,15 @@ block nativeDecodePrior:
     checkDecodePrior(be,256,2,false,0,float32)
   checkDecodePrior(backendScalar,512,2,false,0,float32)
   echo "PASS native decode prior, Q/output only, ISA and ceiling controls"
+
+block preciseKvPrior:
+  for be in [backendAvx512,backendAvx2,backendNeon]:
+    let isa=resolveBackend(be)
+    if isa==isaScalar:continue
+    checkDecodePrior(be,256,2,true,(if isa==isaAvx512Fma:1 else:2),float32)
+    checkDecodePrior(be,256,2,true,2,float64)
+    checkDecodePrior(be,256,2,false,2,float64)
+    checkDecodePrior(be,256,4,true,0,float32)
+    checkDecodePrior(be,257,2,true,2,float32)
+  checkDecodePrior(backendScalar,256,2,true,0,float32)
+  echo "PASS precise K/V decode prior, FP64 and adjacent shapes"
