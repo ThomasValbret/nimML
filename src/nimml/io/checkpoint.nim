@@ -641,7 +641,10 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
   if dl != nil:
     dlSnap = dataLoaderToJson(dl, dl.cursor)
 
-  # 5) Apply — rollback on failure
+  # 5) Apply — rollback on failure. Transactional component decoders do not
+  # need to be restored if they never committed.
+  var ctxApplied = false
+  var dlApplied = false
   try:
     applyTensorsToModel(m, weights)
     if opt != nil and trainNode != nil and trainNode.hasKey("opt"):
@@ -668,10 +671,13 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       applyRngJson(rngTarget, trainNode["rng"])
     if execCtx != nil and rngCtxNode != nil:
       loadRngState(execCtx, rngCtxNode)
+      ctxApplied = true
     if dl != nil and dlNode != nil:
       discard applyDataLoaderJson(dl, dlNode)
+      dlApplied = true
     elif dl != nil and trainNode != nil and trainNode.hasKey("batchIndex"):
       dl.cursor = trainNode["batchIndex"].getInt()
+      dlApplied = true
   except CatchableError:
     restoreModelParams(m, paramSnap)
     restoreModelBuffers(m, bufSnap)
@@ -686,9 +692,9 @@ proc loadCheckpointV2(m: Model; opt: Optimizer; dir: string;
       sched.lastStep = schedSnap["lastStep"].getInt()
     if rngSnap != nil and rngSnap.kind != JNull:
       applyRngJson(rngTarget, rngSnap)
-    if execCtx != nil and ctxRngSnap != nil:
+    if ctxApplied and ctxRngSnap != nil:
       loadRngState(execCtx, ctxRngSnap)
-    if dl != nil and dlSnap != nil:
+    if dlApplied and dlSnap != nil:
       discard applyDataLoaderJson(dl, dlSnap)
     raise
 
@@ -735,6 +741,7 @@ proc loadTrainStateV1(m: Model, opt: Optimizer, path: string,
           "kind d'ordonnanceur incompatible")
 
   let paramSnap = snapshotModelParams(m)
+  let bufSnap = snapshotModelBuffers(m)
   let optSnap = snapshotCheckpointOpt(opt)
   var schedSnap: JsonNode = nil
   if sched != nil:
@@ -769,6 +776,7 @@ proc loadTrainStateV1(m: Model, opt: Optimizer, path: string,
       applyRngJson(rngTarget, meta["rng"])
   except CatchableError:
     restoreModelParams(m, paramSnap)
+    restoreModelBuffers(m, bufSnap)
     restoreCheckpointOpt(opt, optSnap)
     if sched != nil and schedSnap != nil:
       sched.baseLr = Scalar(schedSnap["baseLr"].getFloat())

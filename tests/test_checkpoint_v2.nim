@@ -311,7 +311,11 @@ block lateFailureRestoresOptimizerHyperparameters:
   doAssert rngToJson(rng) == rngBefore
   let after = optTensors(opt)
   doAssert after.len == moments.len
-  for key, tensor in moments.pairs: closeT(tensor, after[key], 0)
+  for key, tensor in moments.pairs:
+    let restored = after[key]
+    doAssert restored.shape == tensor.shape
+    for i in 0..<tensor.numel:
+      doAssert cast[uint32](tensor.basePtr[i]) == cast[uint32](restored.basePtr[i])
   removeDir(dir)
 
 shutdownPool()

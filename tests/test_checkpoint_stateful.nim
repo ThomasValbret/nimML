@@ -168,9 +168,15 @@ block dataLoaderDecodeAtomic:
     let bad = dataLoaderToJson(dl, 0)
     bad["epoch"] = %9
     case mode
-    of 0: bad["indices"][0] = %(-1)
-    of 1: bad["indices"][0] = %5
-    of 2: bad["indices"][0] = bad["indices"][1]
+    of 0, 1, 2:
+      let malformed = newJArray()
+      for i, idx in dl.indices:
+        let value = if i != 0: idx
+                    elif mode == 0: -1
+                    elif mode == 1: 5
+                    else: dl.indices[1]
+        malformed.add(%value)
+      bad["indices"] = malformed
     of 3: bad["batchIndex"] = %4
     of 4: bad["fillSlot"] = %2
     of 5: bad["rng"]["inc"] = %"0"
