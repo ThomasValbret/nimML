@@ -1072,7 +1072,7 @@ proc checkDecodePrior[F:SomeFloat](be:BackendKind; width,budget:int;
         else:
           doAssert st.scheduling.initial==expected and st.scheduling.limit==2
           let unanimous=ctx.isa==isaAvx512Fma and F is float32 and budget==2 and
-            width==512 and depth==(if accurate:512 else:768)
+            width==512 and (depth==512 or (not accurate and depth==768))
           doAssert st.scheduling.unanimous==unanimous
           doAssert st.tileTasks in 1..2
           if i>=14:doAssert st.scheduling.phase==otpSettled

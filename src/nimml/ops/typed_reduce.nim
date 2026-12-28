@@ -462,13 +462,13 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
             # the task limit nor the number of real-call samples changes.
             if dispatch.isa==isaAvx512Fma and decodeLocalPrior(k,n,ac,br,bc,budget,accurate,add,gemv):
               cap=1
-          # Only these two AVX-512 decode geometries oscillated on restarts.
-          # Keep the existing incumbent, both candidates and the sample count.
+          # Q/output in either product mode and the native FFN down projection
+          # oscillated on fresh starts. Keep both candidates and the sample count.
           var unanimous=false
           when F is float32 and (not defined(nimmlGemvComparison) or defined(nimmlLot74Bench)):
             unanimous=decodingGemv and gemv==tgvAdaptive and budget==2 and
               dispatch.isa==isaAvx512Fma and not add and ac==1 and bc==1 and
-              br==n and n==512 and k==(if accurate:512 else:768)
+              br==n and n==512 and (k==512 or (not accurate and k==768))
             when defined(nimmlLot74Bench):
               if priorTaskVote74:unanimous=false
           let key:OrderedTuneKey=[3+scheduleFamily()+16*ord(unanimous),ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
