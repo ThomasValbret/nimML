@@ -353,6 +353,7 @@ type
   GemvTaskStats* = object
     phase*: OrderedTunePhase
     limit*, completed*, chosen*: int
+    initial*:int ## incumbent before voting, zero if tuning is bypassed
     elapsedNs*:int64 ## warmup/sample round trip only
   TaskEntry = object
     used,busy:bool
@@ -393,6 +394,7 @@ proc beginGemvTasks*(key:OrderedTuneKey; limit,initial:int; stable=true):GemvTas
   result.tasks=initial
   result.stats.limit=limit
   if limit<=1:return
+  result.stats.initial=initial
   let h=cast[uint](hash(key))
   let start=int(h mod uint(taskSlots))
   # A key-specific odd stride visits distinct slots in the power-of-two

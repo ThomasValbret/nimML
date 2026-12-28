@@ -307,7 +307,7 @@ when defined(nimmlLot70Bench):
      else:ord(gemvExperiment))
 else:
   # tools/bench_ordered_attention.nim preserves the lot 68/69 grid.
-  const oldRules=defined(nimmlGemvComparison)
+  const oldRules=defined(nimmlGemvComparison) and not defined(nimmlLot71Bench)
   const variant=ord(oldRules)
 
 proc scheduleFamily():int {.inline.} =
@@ -400,6 +400,14 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
                       else:393216.0
         cap=min(limit,if work<firstPair:1 elif work<786432.0:2 else:4)
         if not isaSampling:
+          # Only change the incumbent after ISA selection. Both candidates
+          # still get the same real calls and can win the two-window vote.
+          # Preserve the frozen lot 68-70 comparisons in the benchmark tool.
+          when F is float32 and (not defined(nimmlGemvComparison) or defined(nimmlLot71Bench)):
+            if decodingGemv and gemv==tgvAdaptive and budget==2 and
+                dispatch.isa==isaAvx512Fma and not add and ac==1 and bc==1 and
+                br==n and k==512 and n==512 and not accurate:
+              cap=1
           let key:OrderedTuneKey=[3+scheduleFamily(),ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
             ord(add),budget,ord(gemv),ord(dispatch.isa),limit,units,lanes]
           trial=beginGemvTasks(key,limit,cap,stable=not oldRules)
