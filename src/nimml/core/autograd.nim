@@ -31,17 +31,24 @@ proc isTracked*(t: Tensor): bool {.inline.} =
   t != nil and t.requiresGrad
 
 proc addGrad*(t: Tensor, g: Tensor) =
-  if t == nil or g == nil or t.shape != g.shape:
-    raise newException(ValueError,"addGrad: incompatible gradient")
+  checkTensor(t)
+  checkTensor(g)
+  if t.shape != g.shape:
+    raise newException(TensorError,"addGrad: incompatible gradient")
   if not t.requiresGrad: return
+  if t.grad != nil:
+    checkTensor(t.grad)
+    if t.grad.requiresGrad or not t.grad.isContiguous or sameBuffer(t,t.grad):
+      raise newException(TensorError,"addGrad: unsafe FP32 gradient destination")
   let n = t.numel
   if n == 0: return
-  let gc = g.contiguous
-  if t.grad == nil:
-    t.grad = empty(t.shape)
-    t.grad.copyInto(gc)
-  else:
-    addPS(t.grad.basePtr, t.grad.basePtr, gc.basePtr, n)
+  noGrad:
+    let gc = if sameBuffer(g,t.grad): g.to(Scalar) else: g.contiguous
+    if t.grad == nil:
+      t.grad = empty(t.shape)
+      t.grad.copyInto(gc)
+    else:
+      addPS(t.grad.basePtr, t.grad.basePtr, gc.basePtr, n)
 
 proc makeOp*(d: TensorF64, parents: seq[TensorF64],
              bwd: proc(g: TensorF64) {.gcsafe, closure.}) =
@@ -427,26 +434,34 @@ proc backward*(loss: Tensor, seed: Tensor = nil) =
   if seed != nil and seed.shape != loss.shape:
     raise newException(ValueError,"backward: incompatible seed")
   var order: seq[Tensor]
-  var visited = initHashSet[pointer]()
+  var state = initTable[pointer,uint8]()
   var stack = @[(loss,false)]
   # Same reverse-DFS commit order as before, but a long F32 prefix of a
   # mixed graph cannot overflow the call stack before discovering a cast.
   while stack.len > 0:
     let (t,expanded)=stack.pop()
     if t == nil: continue
+    let key=cast[pointer](t)
     if expanded:
+      state[key] = 2
       order.add(t)
       continue
-    let key=cast[pointer](t)
-    if key in visited: continue
-    visited.incl(key)
+    case state.getOrDefault(key)
+    of 2: continue
+    of 1: raise newException(TensorError,"backward: cyclic FP32 graph")
+    else: discard
+    state[key] = 1
     if t.crossParent != nil:
       mixedBackward(loss,seed)
       return
     stack.add((t,true))
     for i in countdown(t.parents.len-1,0):
       stack.add((t.parents[i],false))
-  let initial = if seed == nil: ones(loss.shape) else: seed
+  # Validate all destinations before clearing intermediate adjoints.
+  for t in order:
+    validateMixed(t)
+  if seed != nil: checkTensor(seed)
+  let initial = if seed == nil: ones(loss.shape) else: seed.to(Scalar)
   # Fresh adjoints for every operation; only leaf gradients accumulate.
   for t in order:
     if t.backwardFn != nil: t.grad = nil

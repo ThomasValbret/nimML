@@ -116,6 +116,15 @@ block vectorSeed:
   reject: backward(v,seed)
   a.grad=nil
 
+block gradientDestinationSafety:
+  let x=parameterOf[float64]([2])
+  x.grad=onesOf[float64]([1])
+  reject: addGrad(x,onesOf[float64]([2]))
+  doAssert x.grad[0]==1
+  x.grad=onesOf[float64]([2])
+  addGrad(x,x.grad)
+  close(x.grad[0],2)
+
 block elementary:
   let a=parameterOf[float64]([2]); a[0]=2; a[1]=4
   let b=parameterOf[float64]([1]); b[0]=2
