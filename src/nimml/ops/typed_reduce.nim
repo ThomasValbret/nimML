@@ -316,11 +316,27 @@ proc scheduleFamily():int {.inline.} =
   elif decodingGemv:8
   else:0
 
+when defined(nimmlLot73Bench):
+  # One configuration per fresh process, before any tuning.
+  var skipUp73*,skipDown73* {.threadvar.}:bool
+
 proc decodeLocalPrior(k,n,ac,br,bc,budget:int;accurate,add:bool;gemv:TypedGemvPolicy):bool {.inline.} =
-  # Exactly the two FP32 geometries where switching from AVX-512 to
-  # AVX2 also changes the two-participant task incumbent.
-  decodingGemv and gemv==tgvAdaptive and budget==2 and not add and
-    ac==1 and bc==1 and br==n and k==512 and n==(if accurate:256 else:512)
+  # Dense FP32 geometries where a change of ISA also changes the
+  # two-participant incumbent. The ISA vote and task vote share this gate.
+  if not decodingGemv or gemv!=tgvAdaptive or budget!=2 or add or
+      ac!=1 or bc!=1 or br!=n:return false
+  if accurate:return k==512 and n==256
+  if k==512 and n==512:return true
+  when not defined(nimmlGemvComparison) or defined(nimmlLot73Bench):
+    # Native d512 FFN only. Two tasks can still win on both projections
+    # independently. Preserve the earlier paired experiment definitions.
+    if k==512 and n==768:
+      when defined(nimmlLot73Bench):return not skipUp73
+      else:return true
+    if k==768 and n==512:
+      when defined(nimmlLot73Bench):return not skipDown73
+      else:return true
+  false
 
 when defined(nimmlLot72Bench):
   var previousVote72* {.threadvar.}:bool
@@ -439,9 +455,8 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
           # still get the same real calls and can win the two-window vote.
           # Preserve the frozen lot 68-70 comparisons in the benchmark tool.
           when F is float32 and (not defined(nimmlGemvComparison) or defined(nimmlLot71Bench)):
-            # At d512 the square native product and the widened K/V
-            # projection both stream 16384 AVX-512 vectors. Leave the
-            # wider MLP projections and native K/V admission untouched.
+            # Only the selected AVX-512 path changes incumbent. Neither
+            # the task limit nor the number of real-call samples changes.
             if dispatch.isa==isaAvx512Fma and decodeLocalPrior(k,n,ac,br,bc,budget,accurate,add,gemv):
               cap=1
           let key:OrderedTuneKey=[3+scheduleFamily(),ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,

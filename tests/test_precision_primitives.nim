@@ -801,6 +801,55 @@ qualifyGemv(float64)
 gemvBudget(float32)
 gemvBudget(float64)
 
+proc checkOrderedLanes[F:SomeFloat](_:typedesc[F]) =
+  # Direct kernel calls expose failed stores that a scalar replay could hide.
+  # Both orders of cancellation, signed zeros and the smallest subnormal
+  # must survive the magnitude selection, even with neighbouring bad lanes.
+  let tiny=when F is float32:cast[float32](1'u32) else:cast[float64](1'u64)
+  let huge=when F is float32:F(3e38) else:F(1e308)
+  let x=[F(1),F(1),F(1)]
+  for be in [backendAvx512,backendAvx2,backendNeon]:
+    let isa=resolveBackend(be)
+    for accurate in [false,true]:
+      let gemv=strictGemvDispatch(F is float64,accurate,isa)
+      if gemv.kernel==nil:continue
+      let width=gemv.vectors*strictTileDispatch(F is float64,accurate,isa).lanes
+      doAssert width in 8..64
+      for shift in -1..<8:
+        var w:array[3*65,F]
+        var y:array[66,F]
+        for i in 0..y.high:y[i]=F(-17)
+        var expected:uint64
+        for j in 0..<width:
+          let s=if j mod 2==0:F(1) else:F(-1)
+          let kind=if shift<0:j mod 5 else:(shift+j) mod 8
+          let terms=case kind
+            of 0:[s,-s,tiny]
+            of 1:[tiny,s,-s]
+            of 2:[s,-tiny,-s]
+            of 3:[-tiny,s,-s]
+            of 4:[F(-0.0),F(0),F(-0.0)]
+            of 5:[s,F(NaN),-s]
+            of 6:[s,-s,s*F(Inf)]
+            else:[huge,huge,F(0)] # includes overflow after FP64 -> FP32
+          for p in 0..2:w[65*p+j]=terms[p]
+          if kind<5:expected=expected or (1'u64 shl j)
+        let mask=gemv.kernel(addr y[1],unsafeAddr x[0],addr w[0],3,1,65,0)
+        doAssert mask==expected and y[0]==F(-17) and y[width+1]==F(-17)
+        for j in 0..<width:
+          let kind=if shift<0:j mod 5 else:(shift+j) mod 8
+          let value=case kind
+            of 0,1:tiny
+            of 2,3: -tiny
+            of 4:F(0)
+            else:F(-17)
+          when F is float32:identical32(y[1+j],value)
+          else:identical(y[1+j],value)
+      echo "PASS compensation, signed ties, subnormals and failed stores ",F," ",isa," accurate=",accurate
+
+checkOrderedLanes(float32)
+checkOrderedLanes(float64)
+
 proc smallGemvParity[F:SomeFloat](_:typedesc[F]) =
   let scalar=newExecutionContext(threads=1,backend=backendScalar)
   let huge=when F is float32:F(3e38) else:F(1e308)
@@ -995,18 +1044,18 @@ block phaseIsolation:
     echo "PASS GEMV decode and isolated caches, nested scopes and rollback"
 
 proc checkDecodePrior[F:SomeFloat](be:BackendKind; width,budget:int;
-    accurate:bool; expected:int; _:typedesc[F]) =
+    accurate:bool; expected:int; _:typedesc[F]; depth=512) =
   # Fixed backends let us inspect the task trial independently of ISA voting.
   let ctx=newExecutionContext(threads=budget,backend=be)
-  let x=onesOf[F]([1,512])
-  let w=onesOf[F]([512,width])
+  let x=onesOf[F]([1,depth])
+  let w=onesOf[F]([depth,width])
   withContext(ctx):
     withGemvDecode(true):
       for i in 0..15:
         let y=if accurate:matmulProductAccurate(x,w,tgvAdaptive)
               else:matmulAs(x,w,F,F,F,tgvAdaptive)
         let st=lastTypedContractionStats()
-        for j in 0..<width:doAssert y.basePtr[j]==F(512)
+        for j in 0..<width:doAssert y.basePtr[j]==F(depth)
         if expected==0 or strictTileDispatch(F is float64,accurate,ctx.isa).kernel==nil:
           doAssert st.scheduling.phase==otpBypass and st.scheduling.initial==0
           doAssert st.tileTasks<=1
@@ -1040,3 +1089,15 @@ block preciseKvPrior:
     checkDecodePrior(be,257,2,true,2,float32)
   checkDecodePrior(backendScalar,256,2,true,0,float32)
   echo "PASS precise K/V decode prior, FP64 and adjacent shapes"
+
+block feedForwardDecodePrior:
+  for be in [backendAvx512,backendAvx2,backendNeon]:
+    let isa=resolveBackend(be)
+    if isa==isaScalar:continue
+    for (k,n) in [(512,768),(768,512)]:
+      checkDecodePrior(be,n,2,false,(if isa==isaAvx512Fma:1 else:2),float32,k)
+      checkDecodePrior(be,n,2,true,2,float32,k)
+      checkDecodePrior(be,n,2,false,2,float64,k)
+      checkDecodePrior(be,n+1,2,false,2,float32,k)
+      checkDecodePrior(be,n,1,false,0,float32,k)
+  echo "PASS FFN decode incumbents, both directions, neighbouring widths and product modes"

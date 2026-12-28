@@ -36,7 +36,11 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
   const tailFlags = when defined(nimmlLot71Bench): " -DNML_COMPARE_TAIL71"
                     elif defined(nimmlLot70Bench): " -DNML_FREEZE_TAIL70"
                     else: ""
-  {.compile(path, "-ffp-contract=off -fno-fast-math" & tailFlags).}
+  # Earlier paired experiments must retain their original CPU kernels.
+  const contractFlags = when defined(nimmlGemvComparison) and not defined(nimmlLot73Bench):
+                          " -DNML_FREEZE_72"
+                        else: ""
+  {.compile(path, "-ffp-contract=off -fno-fast-math" & tailFlags & contractFlags).}
   template declaration(name: untyped) =
     proc name(dst, broadcast, lanes: pointer;
         k, broadcastStep, kStep, laneStep, dstStep: int64;

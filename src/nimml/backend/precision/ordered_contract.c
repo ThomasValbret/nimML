@@ -23,17 +23,124 @@
 
 #define CAT2_(a,b) a##b
 #define CAT2(a,b) CAT2_(a,b)
+
+/* A lane-fill loop can turn into a chain of inserts or masked broadcasts
+ * in every iteration of K. Request a single splat in the operand dtype.
+ * The caller still owns the scalar load, including its stride and offset. */
+#if defined(__x86_64__)
+#include <immintrin.h>
+#define SPLAT_f4(x)   _mm_set1_ps(x)
+#define SPLAT_f8(x)   _mm256_set1_ps(x)
+#define SPLAT_sf8(x)  _mm256_set1_ps(x)
+#define SPLAT_sf16(x) _mm512_set1_ps(x)
+#define SPLAT_d4(x)   _mm256_set1_pd(x)
+#define SPLAT_d8(x)   _mm512_set1_pd(x)
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define SPLAT_f2(x)  vdup_n_f32(x)
+#define SPLAT_sf4(x) vdupq_n_f32(x)
+#define SPLAT_d2(x)  vdupq_n_f64(x)
+#endif
+#if defined(NML_FREEZE_72) || defined(NML_OLD_SPLAT)
+#define BROADCAST(F,L,v,x) do { for(int l=0;l<L;l++) (v)[l]=(x); } while(0)
+#else
+#define BROADCAST(F,L,v,x) ((v)=CAT2(SPLAT_,F)(x))
+#endif
+
 #define SELECT(V,U,mask,a,b) ((V)(((U)(a)&(mask))|((U)(b)&~(mask))))
-#define STEP(V,U,sum,corr,x) do { \
-    V t = (sum) + (x); \
+#define ORDER_PORTABLE(V,U,hi,lo,a,b) do { \
     U absmask = (U){0}; \
     absmask = ~absmask >> 1; \
-    V as = (V)((U)(sum)&absmask), ax = (V)((U)(x)&absmask); \
+    V as = (V)((U)(a)&absmask), ax = (V)((U)(b)&absmask); \
     U mask = (U)(as >= ax); \
-    V hi = SELECT(V,U,mask,sum,x), lo = SELECT(V,U,mask,x,sum); \
+    (hi) = SELECT(V,U,mask,a,b); (lo) = SELECT(V,U,mask,b,a); \
+} while (0)
+
+/* Register-only magnitude ordering for Neumaier's correction. The sum,
+ * residual and K traversal stay in the same order. No memory operand,
+ * clobber or compiler barrier between independent accumulators. */
+#if defined(NML_FREEZE_72) || defined(NML_OLD_ORDER)
+#define ORDER_PAIR ORDER_PORTABLE
+#else
+#define ORDER_PAIR(V,U,hi,lo,a,b) CAT2(ORDER_,V)(V,U,hi,lo,a,b)
+#if defined(__x86_64__)
+#define ORDER_sf8 ORDER_PORTABLE
+#define ORDER_d4 ORDER_PORTABLE
+/* AVX-512DQ is checked together with OS ZMM state. 7 selects the operand
+ * of greater magnitude WITH its sign. XOR3 (truth table 0x96) recovers
+ * the other operand exactly. Opposite-sign ties cancel exactly in either
+ * order. A nonfinite operand poisons t and still triggers scalar replay.
+ * Early clobber protects both inputs until the second instruction. */
+#define ORDER_512(suffix,hi,lo,a,b) do { \
+    (lo)=(a); \
+    __asm__("vrange" suffix " {$7, %2, %1, %0|%0, %1, %2, 7}\n\t" \
+            "vpternlogd {$0x96, %2, %0, %1|%1, %0, %2, 0x96}" \
+            : "=&v"(hi), "+v"(lo) : "v"(b)); \
+} while (0)
+#define ORDER_sf16(V,U,hi,lo,a,b) ORDER_512("ps",hi,lo,a,b)
+#define ORDER_d8(V,U,hi,lo,a,b)   ORDER_512("pd",hi,lo,a,b)
+#elif defined(__aarch64__)
+/* FACGE compares absolute values directly. Select the original bits,
+ * including the sign of zero, and recover the complement by XOR. */
+#define ORDER_ARM(shape,hi,lo,a,b) \
+    __asm__("facge %0." shape ", %2." shape ", %3." shape "\n\t" \
+            "eor %1.16b, %2.16b, %3.16b\n\t" \
+            "bsl %0.16b, %2.16b, %3.16b\n\t" \
+            "eor %1.16b, %1.16b, %0.16b" \
+            : "=&w"(hi), "=&w"(lo) : "w"(a), "w"(b))
+#define ORDER_sf4(V,U,hi,lo,a,b) ORDER_ARM("4s",hi,lo,a,b)
+#define ORDER_d2(V,U,hi,lo,a,b)  ORDER_ARM("2d",hi,lo,a,b)
+#endif
+#endif
+
+#define STEP(V,U,sum,corr,x) do { \
+    V t = (sum) + (x), hi, lo; \
+    ORDER_PAIR(V,U,hi,lo,sum,x); \
     (corr) += (hi-t)+lo; \
     (sum) = t; \
 } while (0)
+
+/* Test the actual storage vector, AFTER narrowing a widened FP32 dot.
+ * The full-store path requires a contiguous, complete, all-finite group.
+ * A strided view or even one failed lane keeps the original lane stores. */
+#if defined(__x86_64__)
+/* FPCLASS 0x99 = quiet/signalling NaN or either infinity. */
+#define FINITE_sf16(y) (_mm512_fpclass_ps_mask(y,0x99)==0)
+#define FINITE_d8(y) (_mm512_fpclass_pd_mask(y,0x99)==0)
+#define FINITE_f8(y) (_mm256_movemask_ps(_mm256_cmp_ps(_mm256_andnot_ps( \
+    _mm256_set1_ps(-0.0f),y),_mm256_set1_ps(INFINITY),_CMP_LT_OQ))==255)
+#define FINITE_sf8 FINITE_f8
+#define FINITE_f4(y) (_mm_movemask_ps(_mm_cmp_ps(_mm_andnot_ps( \
+    _mm_set1_ps(-0.0f),y),_mm_set1_ps(INFINITY),_CMP_LT_OQ))==15)
+#define FINITE_d4(y) (_mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd( \
+    _mm256_set1_pd(-0.0),y),_mm256_set1_pd(INFINITY),_CMP_LT_OQ))==15)
+#elif defined(__aarch64__)
+#define FINITE_d2(y) (vminvq_u32(vreinterpretq_u32_u64(vcltq_f64( \
+    vabsq_f64(y),vdupq_n_f64(INFINITY))))!=0)
+#define FINITE_sf4(y) (vminvq_u32(vcltq_f32(vabsq_f32(y),vdupq_n_f32(INFINITY)))!=0)
+#define FINITE_f2(y) (vminv_u32(vclt_f32(vabs_f32(y),vdup_n_f32(INFINITY)))!=0)
+#endif
+#define ROUND_plain(F,v) (v)
+#define ROUND_f32(F,v) __builtin_convertvector(v,F)
+#define ROUND_f64(F,v) (v)
+#if defined(NML_FREEZE_72) || defined(NML_OLD_STORE)
+#define STORE_GROUP(T,F,L,ptr,stride,base,v,mode) do { \
+    for(int l=0;l<L;l++){ \
+        T rounded=(T)(v)[l]; \
+        if(isfinite(rounded)){(ptr)[l*(stride)]=rounded; mask|=UINT64_C(1)<<((base)+l);} \
+    } \
+} while(0)
+#else
+#define STORE_GROUP(T,F,L,ptr,stride,base,v,mode) do { \
+    F rounded=CAT2(ROUND_,mode)(F,v); \
+    if((stride)==1 && CAT2(FINITE_,F)(rounded)){ \
+        memcpy((ptr),&rounded,sizeof(rounded)); \
+        mask|=((UINT64_C(1)<<(L))-1)<<(base); \
+    }else for(int l=0;l<L;l++) if(isfinite(rounded[l])){ \
+        (ptr)[l*(stride)]=rounded[l]; mask|=UINT64_C(1)<<((base)+l); \
+    } \
+} while(0)
+#endif
 
 /* Convert from F32 only after the F32 multiply for round32. For round64,
  * widen both operands before multiplication. Neither path uses FMA. */
@@ -52,7 +159,7 @@ ATTR uint32_t NAME(double *out, const T *broadcast, const T *lanes, \
     for (int64_t p=0;p<k;p++) { \
         F va, vb; \
         T scalar = broadcast[p*bs]; \
-        for (int l=0;l<L;l++) va[l] = scalar; \
+        BROADCAST(F,L,va,scalar); \
         if (ls==1) memcpy(&vb,lanes+p*ks,sizeof(vb)); \
         else for (int l=0;l<L;l++) vb[l] = lanes[p*ks+l*ls]; \
         V product = CAT2(PRODUCT_,MODE)(V,F,va,vb); \
@@ -60,9 +167,7 @@ ATTR uint32_t NAME(double *out, const T *broadcast, const T *lanes, \
     } \
     V result = sum+corr; \
     uint32_t mask = 0; \
-    for (int l=0;l<L;l++) if (isfinite(result[l])) { \
-        out[l*os] = result[l]; mask |= UINT32_C(1)<<l; \
-    } \
+    STORE_GROUP(double,V,L,out,os,0,result,plain); \
     return mask; \
 }
 
@@ -104,7 +209,7 @@ FAMILY(,nml_ordered_neon,d2,u2,f2,2)
         else for(int l=0;l<L;l++) vb[l]=lp[l*ls]; \
         for(int r=0;r<ROWS;r++){ \
             V va; T x=broadcast[r*rs+p*bs]; \
-            for(int l=0;l<L;l++) va[l]=x; \
+            BROADCAST(V,L,va,x); \
             V prod=va*vb; \
             STEP(V,U,sum[r],corr[r],prod); \
         } \
@@ -112,9 +217,7 @@ FAMILY(,nml_ordered_neon,d2,u2,f2,2)
     uint64_t mask=0; \
     for(int r=0;r<ROWS;r++){ \
         V value=sum[r]+corr[r]; \
-        for(int l=0;l<L;l++) if(isfinite(value[l])) { \
-            out[r*os+l*ol]=value[l]; mask|=UINT64_C(1)<<(r*L+l); \
-        } \
+        STORE_GROUP(T,V,L,out+r*os,ol,r*L,value,plain); \
     } \
     return mask; \
 } while(0)
@@ -168,7 +271,7 @@ STRICT_KERNEL(,nml_strict_neon_f64,double,d2,u2,2)
         else for(int l=0;l<L;l++) vb[l]=lp[l*ls]; \
         for(int r=0;r<R;r++){ \
             F va; T x=broadcast[r*rs+p*bs]; \
-            for(int l=0;l<L;l++) va[l]=x; \
+            BROADCAST(F,L,va,x); \
             V prod; CAT2(ACC_PRODUCT_,MODE)(V,va,vb,prod,corr[r]); \
             STEP(V,U,sum[r],corr[r],prod); \
             CAT2(RESIDUAL_,MODE)(V,va,vb,prod,corr[r],FMA); \
@@ -177,9 +280,7 @@ STRICT_KERNEL(,nml_strict_neon_f64,double,d2,u2,2)
     uint64_t mask=0; \
     for(int r=0;r<R;r++){ \
         V value=sum[r]+corr[r]; \
-        for(int l=0;l<L;l++){ T rounded=(T)value[l]; \
-            if(isfinite(rounded)){out[r*os+l*ol]=rounded;mask|=UINT64_C(1)<<(r*L+l);} \
-        } \
+        STORE_GROUP(T,F,L,out+r*os,ol,r*L,value,MODE); \
     } return mask; \
 } while(0)
 #define ACC_KERNEL(ATTR,NAME,T,V,U,F,L,MODE,FMA) \
@@ -193,7 +294,6 @@ ATTR uint64_t NAME(T *out,const T *broadcast,const T *lanes, \
     } \
 }
 #if defined(__x86_64__)
-#include <immintrin.h>
 #define ACC_A2 __attribute__((target("avx2,fma")))
 #define ACC_A5 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
 #define FMA4(a,b,c) ((d4)_mm256_fmadd_pd((__m256d)(a),(__m256d)(b),(__m256d)(c)))
@@ -203,7 +303,6 @@ ACC_KERNEL(ACC_A2,nml_accurate_avx2_f64,double,d4,u4,d4,4,f64,FMA4)
 ACC_KERNEL(ACC_A5,nml_accurate_avx512_f32,float,d8,u8,f8,8,f32,FMA8)
 ACC_KERNEL(ACC_A5,nml_accurate_avx512_f64,double,d8,u8,d8,8,f64,FMA8)
 #elif defined(__aarch64__)
-#include <arm_neon.h>
 #define FMA2(a,b,c) ((d2)vfmaq_f64((float64x2_t)(c),(float64x2_t)(a),(float64x2_t)(b)))
 ACC_KERNEL(,nml_accurate_neon_f32,float,d2,u2,f2,2,f32,FMA2)
 ACC_KERNEL(,nml_accurate_neon_f64,double,d2,u2,d2,2,f64,FMA2)
@@ -231,7 +330,7 @@ ATTR uint64_t NAME(T *out,const T *x,const T *w,int64_t k,int64_t xs,int64_t ws,
         STEP(V,U,sum[g],corr[g],init); \
     } \
     for(int64_t p=0;p<k;p++){ \
-        F va; for(int l=0;l<L;l++) va[l]=x[p*xs]; \
+        F va; BROADCAST(F,L,va,x[p*xs]); \
         const T *row=w+p*ws; \
         GEMV_UNROLL \
         for(int g=0;g<G;g++){ \
@@ -244,10 +343,7 @@ ATTR uint64_t NAME(T *out,const T *x,const T *w,int64_t k,int64_t xs,int64_t ws,
     uint64_t mask=0; \
     for(int g=0;g<G;g++){ \
         V value=sum[g]+corr[g]; \
-        for(int l=0;l<L;l++){ \
-            T rounded=(T)value[l]; \
-            if(isfinite(rounded)){out[g*L+l]=rounded; mask|=UINT64_C(1)<<(g*L+l);} \
-        } \
+        STORE_GROUP(T,F,L,out+g*L,1,g*L,value,MODE); \
     } \
     return mask; \
 }
@@ -276,9 +372,8 @@ GEMV_FAMILY(,nml_gemv_neon,sf4,su4,d2,u2,f2,2,4,FMA2)
 #define KV_WIDEN_8(v) _mm512_cvtps_pd(v)
 #define KV_WEIGHT_f32(L,v) CAT2(KV_WIDEN_,L)(v)
 #define KV_WEIGHT_f64(L,v) (v)
-#define KV_FINITE_2(y) (vminvq_u32(vreinterpretq_u32_u64(vcltq_f64(vabsq_f64(y),vdupq_n_f64(INFINITY)))) != 0)
-#define KV_FINITE_4(y) (_mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd( \
-    _mm256_set1_pd(-0.0),y),_mm256_set1_pd(INFINITY),_CMP_LT_OQ)) == 15)
+#define KV_FINITE_2 FINITE_d2
+#define KV_FINITE_4 FINITE_d4
 #define KV_FINITE_8(y) (_mm512_cmp_pd_mask(_mm512_abs_pd(y), \
     _mm512_set1_pd(INFINITY),_CMP_LT_OQ) == 255)
 #define KV_ROUND_f32(F,v) __builtin_convertvector(v,F)
