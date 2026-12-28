@@ -8,6 +8,7 @@ import ../backend/precision/ordered_attention
 export TypedGemvPolicy
 import ../optim/typed_optimizer
 import ../data/rng
+import ../parallel/pool
 
 when defined(nimmlOperatorTrace64):
   static:doAssert defined(nimmlOperatorTrace63),"lot64 stage trace requires lot63 operator trace"
@@ -97,6 +98,7 @@ type
     revisions:seq[uint64]
     history:seq[TokenId]
     capacity,pageSize,budget,eos:int
+    prefillThreads,decodeThreads:int
     sampling:TypedLanguageSampling
     random:Rng
     last:TensorOf[F]
@@ -787,13 +789,17 @@ proc revisionSnapshot[F](m:TypedLanguageModel[F]):seq[uint64] =
 
 proc newTypedGenerationSession*[F:SomeFloat](m:TypedLanguageModel[F]; capacity:int;
     pageSize=16;maxPayloadBytes=0;sampling=typedLanguageSampling();eos= -1;
-    seed=0'u64):TypedGenerationSession[F] =
+    seed=0'u64;prefillThreads=0;decodeThreads=0):TypedGenerationSession[F] =
+  ## Zero inherits the enclosing ceiling. A one-token append uses the
+  ## decode budget, including the first token of an empty session.
+  if prefillThreads<0 or decodeThreads<0:invalid("negative typed generation thread budget")
   if m==nil or capacity<=0 or capacity>m.maxTokens or pageSize<=0 or maxPayloadBytes<0 or
       eos < -1 or eos>=m.vocab: invalid("invalid typed generation capacity/config")
   discard typedLanguageSampling(sampling.temperature,sampling.topK,sampling.topP)
   if not finite(F(sampling.temperature)) or (sampling.temperature>0 and F(sampling.temperature)==F(0)) or
       F(sampling.topP)<=F(0): invalid("sampling config not representable in compute dtype")
   result=TypedGenerationSession[F](model:m,revisions:revisionSnapshot(m),capacity:capacity,
+    prefillThreads:prefillThreads,decodeThreads:decodeThreads,
     pageSize:min(pageSize,capacity),budget:maxPayloadBytes,sampling:sampling,eos:eos,random:newRng(seed))
   let c=m.body.cfg;let dh=c.d div c.heads
   var reserved=0
@@ -822,8 +828,8 @@ proc sessionLogits*[F:SomeFloat](s:TypedGenerationSession[F]):TensorOf[F] =
   if s.revisions!=revisionSnapshot(s.model): invalid("stale typed generation session")
   s.last.to(F)
 
-proc appendTypedTokens*[F:SomeFloat](s:TypedGenerationSession[F];ids:openArray[int];
-    allLogits=false):TensorOf[F] =
+proc appendPhase[F:SomeFloat](s:TypedGenerationSession[F];ids:openArray[int];
+    allLogits:bool):TensorOf[F] =
   ## Chunk prefill/decode, one sequence. Commit tokens, last logits and all KV
   ## lengths together. Any recoverable error rolls back all previously appended
   ## layer pages, including when a later layer or logits allocation fails.
@@ -850,6 +856,19 @@ proc appendTypedTokens*[F:SomeFloat](s:TypedGenerationSession[F];ids:openArray[i
       for cache in s.caches:
         if cache.kvStats.tokens>old:cache.truncateKv(old)
   y
+
+proc appendTypedTokens*[F:SomeFloat](s:TypedGenerationSession[F];ids:openArray[int];
+    allLogits=false):TensorOf[F] =
+  ## Synchronous scope, including rollback. Never resize or replace the pool.
+  if s==nil:invalid("nil typed session")
+  let decode=ids.len==1
+  let limit=if decode:s.decodeThreads else:s.prefillThreads
+  withGemvDecode(decode):
+    if limit>0:
+      withThreadBudget(limit):
+        result=appendPhase(s,ids,allLogits)
+    else:
+      result=appendPhase(s,ids,allLogits)
 
 proc sample[F:SomeFloat](logits:TensorOf[F];cfg:TypedLanguageSampling;r:Rng):int =
   ensureFinite(logits)

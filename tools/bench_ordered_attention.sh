@@ -8,7 +8,7 @@ nimml_proof_init
 out=build/ordered-attention/bench
 mkdir -p "$out"
 case "${1:-}" in
-  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode|lot67-norm|lot67-lm|lot67-profile|lot68-gemv|lot68-lm|lot68-profile|lot69-gemv|lot69-lm|lot69-profile)
+  lot64-raw|lot64-norm|lot64-lm|lot64-tuner|lot65-small|lot65-decode|lot66-norm|lot66-decode|lot67-norm|lot67-lm|lot67-profile|lot68-gemv|lot68-lm|lot68-profile|lot69-gemv|lot69-lm|lot69-profile|lot70-micro|lot70-stability|lot70-long)
     publish_lot64_proof() {
       local status=$?
       trap - EXIT
@@ -20,6 +20,65 @@ case "${1:-}" in
     }
     trap 'publish_lot64_proof "${1:-lot64}"' EXIT ;;
 esac
+if [[ "${1:-}" =~ ^lot70-(micro|stability|long)$ ]]; then
+  mode="$1"
+  seed="${2:-17}"
+  [[ "$seed" =~ ^[0-9]{1,6}$ ]]
+  file="$out/$mode-$seed"
+  exe="$out/gemv70"
+  "${NIM:-nim}" c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
+    -d:nimmlLot70Bench --passC:-O3 --passL:-lm "--parallelBuild:${NIMML_QA_PARALLEL_BUILD:-4}" \
+    "--nimcache:$out/cache70" "-o:$exe" tools/bench_ordered_attention.nim
+  "$exe" --lot70-backends > "$file-backends.txt"
+  mapfile -t backends < "$file-backends.txt"
+  [[ "${backends[0]}" == backendAuto ]]
+  nimml_proof_copy 3 "$file-backends.txt" "$mode-$seed-backends.txt"
+  if [[ "$mode" == lot70-micro ]]; then
+    echo 'seed,dtype,threads,backend,k,n,accurate,arm,rep,position,iters,elapsed_ns,isa,native_cells,scalar_cells,small_cells,kv64_cells,tile_tasks,schedule,limit,completed,trials' > "$file.csv"
+    budgets=(1 2 4 8)
+    if (( 10#$seed % 4 >= 2 )); then budgets=(8 4 2 1); fi
+    for budget in "${budgets[@]}"; do
+      "$exe" --lot70-micro "$seed" "$budget" >> "$file.csv"
+    done
+    "$exe" --lot70-pool "$seed" > "$out/lot70-pool-$seed.csv"
+    python3 tools/ordered_attention_bench_report.py "$out/lot70-pool-$seed.csv" "$out/lot70-pool-$seed-summary.json" --lot69-pool
+    nimml_proof_copy 3 "$out/lot70-pool-$seed.csv" "lot70-pool-$seed-cpu.csv"
+    nimml_proof_copy 3 "$out/lot70-pool-$seed-summary.json" "lot70-pool-$seed-cpu-summary.json"
+  else
+    echo 'seed,dtype,width,accurate,prefill_threads,decode_threads,prefix,tokens,backend,restart,rep,position,arm,policy,prefill_ns,first_ns,next19_ns,tail_ns,prefill_allocs,decode_allocs,first,twentieth,last' > "$file.csv"
+    if [[ "$mode" == lot70-stability ]]; then
+      for restart in 0 1 2; do
+        for be in "${backends[@]}"; do
+          for prefix in 8 32; do
+            echo "$mode seed=$seed restart=$restart backend=$be prefix=$prefix"
+            "$exe" --lot70-session "$seed" 512 f32 1 2 2 "$prefix" 24 "$be" "$restart" >> "$file.csv"
+            "$exe" --lot70-session "$seed" 512 f64 0 2 2 "$prefix" 24 "$be" "$restart" >> "$file.csv"
+          done
+        done
+      done
+    else
+      # Invert phase-budget order between seeds. Each process owns its pool.
+      pairs=(1/1 2/2 4/4 8/2 8/4 8/8)
+      if (( 10#$seed % 4 >= 2 )); then pairs=(8/8 8/4 8/2 4/4 2/2 1/1); fi
+      for width in 128 256 512 768; do
+        for dtype in f32 f64; do
+          for accurate in 0 1; do
+            echo "$mode seed=$seed d=$width $dtype accurate=$accurate"
+            for pair in "${pairs[@]}"; do
+              "$exe" --lot70-session "$seed" "$width" "$dtype" "$accurate" \
+                "${pair%/*}" "${pair#*/}" 32 96 backendAuto 0 >> "$file.csv"
+            done
+          done
+        done
+      done
+    fi
+  fi
+  nimml_proof_copy 3 "$file.csv" "$mode-$seed-cpu.csv"
+  python3 tools/ordered_attention_bench_report.py "$file.csv" "$file-summary.json" "--$mode" "$file-backends.txt" "$seed"
+  nimml_proof_copy 3 "$file-summary.json" "$mode-$seed-cpu-summary.json"
+  echo "$mode seed=$seed rows=$(( $(wc -l < "$file.csv") - 1 ))"
+  exit 0
+fi
 if [[ "${1:-}" == lot64-raw ]]; then
   bash tools/run_typed_norm_logits.sh release
   obs=build/typed-norm-logits/release/observations.json.norm64.json
