@@ -145,7 +145,7 @@ def votes(r, projection):
         active = r["dec"] == 2 and (k*n >= 262144 or (pair and k*n == 131072))
         assert initial == ((1 if target and isa == 2 else 2) if active else 0)
         strict = train == "current74" and isa == 2 and (
-            index == 0 or (prod == "native" and index == 3))
+            index == 0 or (prod == "native" and index in (2, 3)))
         assert tasks == task_vote(r["tasks"][index], initial, strict)
 
 

@@ -38,7 +38,8 @@ controls for the grouped lot 75 campaign.
 
 Only adaptive dense FP32 AVX-512 decode with two available participants,
 unit feature strides, compact weights and no accumulation is eligible.
-For square 512 × 512 products in either mode and native 768 × 512 products,
+For square 512 × 512 products in either mode and both native FFN products
+(512 × 768 and 768 × 512),
 replacing the incumbent requires six paired wins and both window medians
 at the existing margin. The comparison is strictly
 `challenger_ns * 1.07 < incumbent_ns`. Each side gets a warmup and six
