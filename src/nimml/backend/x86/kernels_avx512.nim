@@ -7,6 +7,8 @@ when defined(amd64) or defined(i386):
   const kernelPath = currentSourcePath().parentDir / "kernels_avx512.c"
   when defined(nimmlGemvComparison) and not defined(nimmlLot74Bench):
     {.compile(kernelPath, "-DNML_FREEZE_73").}
+  elif defined(nimmlLot74Bench):
+    {.compile(kernelPath, "-DNML_FREEZE_74").}
   else:
     {.compile: kernelPath.}
 

@@ -33,7 +33,7 @@ publish72() {
 }
 trap publish72 EXIT
 if [[ "$mode" == width && "$(uname -s)" == Linux ]]; then
-  "${CC:-cc}" -O3 -ffp-contract=off -fno-fast-math \
+  "${CC:-cc}" -O3 -ffp-contract=off -fno-fast-math -DNML_FREEZE_73 \
     tools/lot72/check_scores.c src/nimml/backend/precision/ordered_attention.c \
     -lm -o "$out/check_scores"
   "$out/check_scores" | tee "$out/$name-guard.txt"

@@ -30,7 +30,7 @@ publish71() {
 }
 trap publish71 EXIT
 if [[ "$mode" == tail && "$(uname -s)" == Linux ]]; then
-  "${CC:-cc}" -O3 -ffp-contract=off -fno-fast-math -DNML_COMPARE_TAIL71 \
+  "${CC:-cc}" -O3 -ffp-contract=off -fno-fast-math -DNML_FREEZE_72 -DNML_COMPARE_TAIL71 \
     tools/lot71/check_tails.c src/nimml/backend/precision/ordered_contract.c \
     -lm -o "$out/check_tails"
   "$out/check_tails" | tee "$out/$name-guard.txt"
