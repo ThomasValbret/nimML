@@ -2,7 +2,7 @@
 ## Layout [batch, head, token, feature]; no unbounded dense probability matrix.
 ## Intra-group backward stages only a capped wave of probabilities/adjoints.
 ## All arithmetic has the tensor dtype. Legacy AttentionLayer is unchanged.
-import std/[math, atomics, monotimes, times, hashes]
+import std/[math, atomics, monotimes, times, hashes, bitops]
 import ../core/[tensor, autograd, alloc]
 import ../parallel/pool
 import ../backend/precision/[ordered_attention,ordered_contract]
@@ -65,6 +65,8 @@ type
   TypedAttentionStats* = object
     isa*: CpuIsa
     scoreVectorKeys*, scoreScalarKeys*, scoreReplayKeys*: int
+    scoreHalfKeys*:int ## successful AVX2 keys after complete AVX-512 groups, included in vector keys
+    scoreTailKeys*:int ## successful bounded 128-bit remainder keys, included in vector keys
     valueVectorTiles*, valueScalarTiles*: int
     workerChunks*:int ## actual closure invocations, not hardware core count
     estimatedWork*:float64 ## heuristic used by parallelForWork
@@ -230,8 +232,35 @@ proc rowDot[F:SomeFloat](a,b:ptr UncheckedArray[F]; ai,bi,astride,bstride,width:
   for j in 0..<width: acc.add((a[ai+j*astride]*scale)*b[bi+j*bstride])
   result=acc.value
 
+when defined(nimmlLot72Bench):
+  # Read once on the submitting thread. No per-worker or public policy.
+  var disableHalf72*,disableTail72*,disableWidths72* {.threadvar.}:bool
+
+proc scoreWidth(dk:int;cachedDecode:bool):bool {.inline.} =
+  if dk in [64,128]:return true
+  when not defined(nimmlGemvComparison) or defined(nimmlLot72Bench):
+    when defined(nimmlLot72Bench):
+      if disableWidths72:return false
+    return cachedDecode and dk in 16..256
+
+proc decodeTailKernel(primary:OrderedAttentionDispatch;cachedDecode:bool):AttentionScoreKernel =
+  when not defined(nimmlGemvComparison) or defined(nimmlLot72Bench):
+    when defined(nimmlLot72Bench):
+      if disableTail72:return
+    if cachedDecode and primary.scores!=nil:return primary.tailScores
+
+proc decodeHalfKernel(primary:OrderedAttentionDispatch;cachedDecode,wide:bool):AttentionScoreKernel =
+  # Keep older comparison executables on their original attention path.
+  when defined(amd64) and (not defined(nimmlGemvComparison) or defined(nimmlLot72Bench)):
+    when defined(nimmlLot72Bench):
+      if disableHalf72:return
+    if cachedDecode and primary.scores!=nil and primary.isa==isaAvx512Fma:
+      let narrow=orderedAttentionDispatch(wide,isaAvx2Fma)
+      if narrow.isa==isaAvx2Fma and narrow.lanes*2==primary.lanes:
+        return narrow.scores
+
 proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
-    pageSize:int; s:AttentionShape[F]; capture:bool):tuple[y,stats:TensorOf[F]] =
+    pageSize:int; s:AttentionShape[F]; capture:bool;cachedDecode=false):tuple[y,stats:TensorOf[F]] =
   # At most 64 scores per worker, no per-query key-length scratch. Each
   # worker owns complete rows; the user context controls concurrency.
   result.y=zerosOf[F]([s.batch,s.heads,s.queries,s.dv])
@@ -251,6 +280,11 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
   if s.kernel==takScoreOnly:resolved.values=nil
   if s.kernel==takValuesOnly:resolved.scores=nil
   let dispatch=resolved
+  # Narrow score groups change neither the page reduction order nor the
+  # scheduling estimate. In particular pageSize=8 keeps the same budget.
+  let halfKernel=decodeHalfKernel(dispatch,cachedDecode,F is float64)
+  let tailKernel=decodeTailKernel(dispatch,cachedDecode)
+  let scoreEligible=dispatch.scores!=nil and qs==1 and scoreWidth(s.dk,cachedDecode)
   # Estimate work after dispatch rather than charging accelerated lanes as
   # scalar compensated products. Keep the old budget for takScalar. The
   # window bound is an upper bound on visible keys, not a change to the mask.
@@ -273,11 +307,11 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
                   elif dispatch.lanes>=4:0.75 else:1.0
     if scoreFast or valueFast:
       work=float64(rows)*float64(visible)*(scoreCost*float64(s.dk)+valueCost*float64(s.dv))
-  var vectorKeys,scalarKeys,replayKeys,vectorTiles,scalarTiles,chunks:Atomic[int]
+  var vectorKeys,scalarKeys,replayKeys,halfKeys,tailKeys,vectorTiles,scalarTiles,chunks:Atomic[int]
   parallelForWork(rows,work,
     proc(first,last:int) {.gcsafe.} =
       var scores:array[TypedAttentionTile,F]
-      var nVector,nScalar,nReplay,nValueVector,nValueScalar:int
+      var nVector,nScalar,nReplay,nHalf,nTail,nValueVector,nValueScalar:int
       for row in first..<last:
         let b=row div (s.heads*s.queries)
         let h=(row div s.queries) mod s.heads
@@ -298,14 +332,28 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
           var scoreMask=0'u64
           var attempted=0
           let kstep=page.k.strides[2]
-          if dispatch.scores!=nil and qs==1 and page.k.strides[3]==1 and
-              s.dk in [64,128] and kstep>=s.dk and
+          if scoreEligible and page.k.strides[3]==1 and kstep>=s.dk and
               kstep<=int(high(int32)) div (dispatch.lanes-1):
             attempted=(count div dispatch.lanes)*dispatch.lanes
+            let ki=rowBase(page.k,b,kh,off)
             if attempted>0:
-              let ki=rowBase(page.k,b,kh,off)
               scoreMask=dispatch.scores(addr scores[0],addr qp[qi],addr kp[ki],
                 int64(attempted),int64(s.dk),int64(kstep),float64(s.scale))
+            let half=dispatch.lanes div 2
+            if halfKernel!=nil and count-attempted>=half:
+              let mask=halfKernel(addr scores[attempted],addr qp[qi],addr kp[ki+attempted*kstep],
+                int64(half),int64(s.dk),int64(kstep),float64(s.scale))
+              scoreMask=scoreMask or (mask shl attempted)
+              nHalf+=countSetBits(mask)
+              attempted+=half
+            if tailKernel!=nil and attempted<count:
+              # Only the unattempted suffix. Failed lanes in earlier groups
+              # must still replay with the original scaled scalar product.
+              let mask=tailKernel(addr scores[attempted],addr qp[qi],addr kp[ki+attempted*kstep],
+                int64(count-attempted),int64(s.dk),int64(kstep),float64(s.scale))
+              scoreMask=scoreMask or (mask shl attempted)
+              nTail+=countSetBits(mask)
+              attempted=count
           for t in 0..<count:
             var score:F
             if (scoreMask and (1'u64 shl t))!=0:
@@ -313,7 +361,7 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
               inc nVector
             else:
               # Failed SIMD lanes use the original overflow-recovery replay,
-              # while incomplete groups and strided rows stay scalar.
+              # as do unsupported layouts and non-accelerated remainders.
               let ki=rowBase(page.k,b,kh,off+t)
               score=rowDot(qp,kp,qi,ki,qs,page.k.strides[3],s.dk,s.scale)
               inc nScalar
@@ -365,12 +413,15 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
       discard vectorKeys.fetchAdd(nVector,moRelaxed)
       discard scalarKeys.fetchAdd(nScalar,moRelaxed)
       discard replayKeys.fetchAdd(nReplay,moRelaxed)
+      if nHalf!=0:discard halfKeys.fetchAdd(nHalf,moRelaxed)
+      if nTail!=0:discard tailKeys.fetchAdd(nTail,moRelaxed)
       discard vectorTiles.fetchAdd(nValueVector,moRelaxed)
       discard scalarTiles.fetchAdd(nValueScalar,moRelaxed)
   )
   let vk=vectorKeys.load(moRelaxed);let vt=vectorTiles.load(moRelaxed)
   lastAttentionStats=TypedAttentionStats(isa:(if vk>0 or vt>0:dispatch.isa else:isaScalar),
     scoreVectorKeys:vk,scoreScalarKeys:scalarKeys.load(moRelaxed),scoreReplayKeys:replayKeys.load(moRelaxed),
+    scoreHalfKeys:halfKeys.load(moRelaxed),scoreTailKeys:tailKeys.load(moRelaxed),
     valueVectorTiles:vt,valueScalarTiles:scalarTiles.load(moRelaxed),
     workerChunks:chunks.load(moRelaxed),estimatedWork:work)
   for flag in failed:
@@ -1373,7 +1424,7 @@ proc typedAttentionCached*[F:SomeFloat](q:TensorOf[F]; cache:TypedKvCache[F];
   validCache(cache)
   let s=shapeFor(q,cache.batch,cache.groups,cache.used,cache.keyWidth,cache.valueWidth,config)
   checkFinite(q)
-  forwardRows(q,cache.pages,cache.pageSize,s,false).y
+  forwardRows(q,cache.pages,cache.pageSize,s,false,cachedDecode=s.queries==1).y
 
 
 when defined(nimmlOperatorTrace):

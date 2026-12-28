@@ -316,6 +316,16 @@ proc scheduleFamily():int {.inline.} =
   elif decodingGemv:8
   else:0
 
+proc decodeLocalPrior(k,n,ac,br,bc,budget:int;accurate,add:bool;gemv:TypedGemvPolicy):bool {.inline.} =
+  # Exactly the two FP32 geometries where switching from AVX-512 to
+  # AVX2 also changes the two-participant task incumbent.
+  decodingGemv and gemv==tgvAdaptive and budget==2 and not add and
+    ac==1 and bc==1 and br==n and k==512 and n==(if accurate:256 else:512)
+
+when defined(nimmlLot72Bench):
+  var previousVote72* {.threadvar.}:bool
+  var isaEvidence72* {.threadvar.}:array[13,OrderedTuneStats]
+
 when defined(nimmlLot71Bench):
   # Instrument complete contractions (including the scalar fallback).
   # Keep the overrides and their branches out of library builds.
@@ -331,6 +341,8 @@ when defined(nimmlLot71Bench):
   proc record71(k,n:int) =
     doAssert projectionCount71<probes71.len
     let s=lastContraction
+    when defined(nimmlLot72Bench):
+      isaEvidence72[projectionCount71]=s.tuning
     doAssert s.replayedCells==0 and s.nativeCells+s.scalarCells==n
     probes71[projectionCount71]=Projection71(k:k,n:n,tasks:s.tileTasks,isa:s.isa,
       phase:s.scheduling.phase,isaPhase:s.tuning.phase,initial:s.scheduling.initial,
@@ -430,9 +442,7 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
             # At d512 the square native product and the widened K/V
             # projection both stream 16384 AVX-512 vectors. Leave the
             # wider MLP projections and native K/V admission untouched.
-            if decodingGemv and gemv==tgvAdaptive and budget==2 and
-                dispatch.isa==isaAvx512Fma and not add and ac==1 and bc==1 and
-                br==n and k==512 and n==(if accurate:256 else:512):
+            if dispatch.isa==isaAvx512Fma and decodeLocalPrior(k,n,ac,br,bc,budget,accurate,add,gemv):
               cap=1
           let key:OrderedTuneKey=[3+scheduleFamily(),ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
             ord(add),budget,ord(gemv),ord(dispatch.isa),limit,units,lanes]
@@ -593,16 +603,22 @@ proc tunedStrictTiles[F:SomeFloat](ap,bp,cp:ptr UncheckedArray[F];
         col+=count
       return
   var trial:OrderedTuneTicket
+  var unanimous=false
   if dispatch.isa==isaAvx512Fma and float64(m)*float64(k)*float64(n)>=65536.0:
+    let budget=parallelCapacity()
+    when F is float32 and (not defined(nimmlGemvComparison) or defined(nimmlLot72Bench)):
+      unanimous=decodeLocalPrior(k,n,ac,br,bc,budget,accurate,add,policy)
+      when defined(nimmlLot72Bench):
+        if previousVote72:unanimous=false
     let key:OrderedTuneKey=[2,ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
-      ord(add),parallelCapacity(),ord(policy),(if policy==tgvLegacy:0 else:scheduleFamily()),0,0,0]
+      ord(add),budget,ord(policy),(if policy==tgvLegacy:0 else:scheduleFamily()),ord(unanimous),0,0]
     trial=beginOrderedTune(key,dispatch.isa,orderedTuningAllowed())
     if trial.isa==isaAvx2Fma:dispatch=strictTileDispatch(F is float64,accurate,isaAvx2Fma)
   defer:cancelOrderedTune(trial)
   startOrderedTune(trial)
   result=strictTiles(ap,bp,cp,ao,bo,m,k,n,ar,ac,br,bc,add,dispatch,accurate,policy,
     trial.stats.phase in {otpWarmup,otpSample})
-  result.tuning=finishOrderedTune(trial,successful=result.replayedCells==0)
+  result.tuning=finishOrderedTune(trial,successful=result.replayedCells==0,unanimous=unanimous)
 
 proc contractionShape[A,B](a: TensorOf[A]; b: TensorOf[B]; vector: static bool): seq[int] =
   checkTensor(a)

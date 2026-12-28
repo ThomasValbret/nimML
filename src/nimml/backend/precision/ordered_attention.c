@@ -57,7 +57,8 @@ ATTR uint64_t NAME(T *out,const T *q,const T *k,int64_t count,int64_t width, \
     switch(width){ \
         case 64: SCORE_BODY(T,V,U,L,64,INDEX,GATHER); \
         case 128: SCORE_BODY(T,V,U,L,128,INDEX,GATHER); \
-        default: return 0; \
+        default: if(width<16 || width>256)return 0; \
+                 SCORE_BODY(T,V,U,L,width,INDEX,GATHER); \
     } \
 }
 
@@ -302,8 +303,9 @@ typedef uint64_t ud8 __attribute__((vector_size(64)));
 #define A5 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl")))
 /* Load complete contiguous feature stripes from each key and transpose
  * in register microtiles. This avoids one expensive gather per feature.
- * D=64/128 are divisible by both four and eight; no overread or packed K.
- * Each transposed column is still accumulated in original feature order.
+ * The last 0..C-1 features are read one column at a time. This covers
+ * e.g. widths 28, 30 and 34 without loading padding or the following key.
+ * Every column is accumulated in original feature order.
  */
 static inline A2 __attribute__((always_inline)) void trans4d(const double *base,int64_t step,d4 *o) {
     __m256d a=_mm256_loadu_pd(base),b=_mm256_loadu_pd(base+step),
@@ -347,12 +349,17 @@ static inline A5 __attribute__((always_inline)) void trans16f(const float *base,
 }
 #define TRANS_SCORE(A,NAME,T,V,U,L,C,TRANS) \
 A uint64_t NAME(T *out,const T*q,const T*k,int64_t count,int64_t width,int64_t step,double scale){ \
- if(count<0||count>64||step<width||step>INT32_MAX/(L-1)||(width!=64&&width!=128))return 0; \
+ if(count<0||count>64||width<16||width>256||step<width||step>INT32_MAX/(L-1))return 0; \
  uint64_t valid=0; \
  for(int64_t at=0;at+L<=count;at+=L){ V sum={0},corr={0}; \
   const T *base=k+at*step; \
-  for(int64_t p=0;p<width;p+=C){ V cols[C]; TRANS(base+p,step,cols); \
+  int64_t p=0; \
+  for(;p+C<=width;p+=C){ V cols[C]; TRANS(base+p,step,cols); \
     for(int j=0;j<C;j++){ V prod=cols[j]*q[p+j];STEP(V,U,sum,corr,prod); } \
+  } \
+  for(;p<width;p++){ V col; \
+    for(int l=0;l<L;l++) col[l]=base[l*step+p]; \
+    V prod=col*q[p];STEP(V,U,sum,corr,prod); \
   } \
   V res=(sum+corr)*(T)scale; \
   for(int l=0;l<L;l++)if(isfinite(res[l])){out[at+l]=res[l];valid|=UINT64_C(1)<<(at+l);} \
@@ -449,7 +456,32 @@ static inline void tailtransd(const double *a,const double *b,taild *o) {
     for(int j=0;j<2;j++)o[j]=(taild){a[j],b[j]};
 }
 #endif
-#define TAIL_SCORE(NAME,T,V,U,L,TRANS) uint64_t NAME(T *out,const T *q,const T *k,int64_t count,int64_t width,int64_t step,double scale) {     if(count<=0||count>64||step<width||step>INT32_MAX/(L-1)||(width!=64&&width!=128))return 0;     uint64_t valid=0;     for(int64_t at=0;at<count;at+=L){         int live=(int)(count-at);if(live>L)live=L;         const T *row[L];for(int l=0;l<L;l++)row[l]=k+(at+(l<live?l:live-1))*step;         V sum={0},corr={0};         for(int p=0;p<width;p+=L){ V cols[L];TRANS;             for(int j=0;j<L;j++){V prod=cols[j]*q[p+j];STEP(V,U,sum,corr,prod);}         }         V res=(sum+corr)*(T)scale;         for(int l=0;l<live;l++)if(isfinite(res[l])){out[at+l]=res[l];valid|=UINT64_C(1)<<(at+l);}     }return valid; }
+#define TAIL_SCORE(NAME,T,V,U,L,TRANS) \
+uint64_t NAME(T *out,const T *q,const T *k,int64_t count,int64_t width,int64_t step,double scale) { \
+    if(count<=0||count>64||width<16||width>256||step<width||step>INT32_MAX/(L-1))return 0; \
+    uint64_t valid=0; \
+    for(int64_t at=0;at<count;at+=L){ \
+        int live=(int)(count-at);if(live>L)live=L; \
+        const T *row[L]; \
+        for(int l=0;l<L;l++)row[l]=k+(at+(l<live?l:live-1))*step; \
+        V sum={0},corr={0}; \
+        int p=0; \
+        for(;p+L<=width;p+=L){ \
+            V cols[L];TRANS; \
+            for(int j=0;j<L;j++){V prod=cols[j]*q[p+j];STEP(V,U,sum,corr,prod);} \
+        } \
+        for(;p<width;p++){ \
+            V col; \
+            for(int l=0;l<L;l++)col[l]=row[l][p]; \
+            V prod=col*q[p];STEP(V,U,sum,corr,prod); \
+        } \
+        V res=(sum+corr)*(T)scale; \
+        for(int l=0;l<live;l++)if(isfinite(res[l])){ \
+            out[at+l]=res[l];valid|=UINT64_C(1)<<(at+l); \
+        } \
+    } \
+    return valid; \
+}
 TAIL_SCORE(nml_attn_scores_tail_f32,float,tailf,tailu,4,tailtransf(row[0]+p,row[1]+p,row[2]+p,row[3]+p,cols))
 TAIL_SCORE(nml_attn_scores_tail_f64,double,taild,tailud,2,tailtransd(row[0]+p,row[1]+p,cols))
 #endif

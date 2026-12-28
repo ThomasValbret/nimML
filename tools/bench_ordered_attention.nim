@@ -378,6 +378,8 @@ when defined(nimmlLot70Bench):
 
 when defined(nimmlLot71Bench):
   include lot71/projections
+  when defined(nimmlLot72Bench):
+    include lot72/decode
 
 proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false;
     decodeSmall=false;decodeWidth=256;decodeSeed=17;compareNormIsa=false;compareNormRows=false;
@@ -414,6 +416,12 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
   var input,target:seq[int]
   for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
   let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
+  when defined(nimmlLot72Bench):
+    if paramStr(1)=="--lot72-model":
+      let m72=build(tgpAccurateResidual,accurateForward=gemvAccurate,
+        accurateNorm=true,gemv=tgvAdaptive)
+      model72(m72,decodeSeed,d,input)
+      return
   when defined(nimmlLot71Bench):
     if paramStr(1)=="--lot71-session":
       let m71=build(tgpAccurateResidual,accurateForward=gemvAccurate,
@@ -1322,7 +1330,28 @@ proc benchPool(seed:int) =
         if rep>=0:echo seed,",",threads,",",rep,",",iters,",",ns
     ctx.shutdown()
 
-when defined(nimmlLot71Bench):
+when defined(nimmlLot72Bench):
+  case paramStr(1)
+  of "--lot72-backends":
+    for be in pairedBackends():echo be
+  of "--lot72-pages":
+    doAssert paramCount()==3
+    pages72(paramStr(2),parseInt(paramStr(3)),float32)
+    pages72(paramStr(2),parseInt(paramStr(3)),float64)
+  of "--lot72-model":
+    doAssert paramCount()==11
+    let d=parseInt(paramStr(3))
+    let seed=parseInt(paramStr(2))
+    doAssert d in [112,120,128,136,512,768] and paramStr(5) in ["native","precise"]
+    if paramStr(4)=="f32":
+      benchLanguage(float32,decodeSmall=true,decodeWidth=d,decodeSeed=seed,
+        gemvAccurate=paramStr(5)=="precise")
+    else:
+      doAssert paramStr(4)=="f64" and paramStr(5)=="precise"
+      benchLanguage(float64,decodeSmall=true,decodeWidth=d,decodeSeed=seed,gemvAccurate=true)
+  else:quit("unknown lot 72 comparison",2)
+  if paramCount()>0:quit(0)
+elif defined(nimmlLot71Bench):
   case paramStr(1)
   of "--lot71-backends":
     for be in pairedBackends():echo be
