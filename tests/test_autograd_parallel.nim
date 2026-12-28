@@ -200,5 +200,44 @@ block realLayerWorkers:
     doAssert a.bwdRemote.load()+b.bwdRemote.load()>0
     close(x.grad,full(x.shape,2.0'f32),0)
   shutdown(ctx)
+template rejectGradient(body: untyped) =
+  block:
+    var rejected = false
+    try: body
+    except ValueError: rejected = true
+    doAssert rejected
+
+block gradientDestinationSafety:
+  let x = tracked([2,2])
+  let y = x+x
+  x.grad = ones([1])
+  rejectGradient: backward(y)
+  doAssert y.grad == nil and x.grad[0] == 1
+  x.grad = unsafeTranspose(ones([2,2]))
+  rejectGradient: addGrad(x,ones(x.shape))
+  x.grad = x.detach
+  rejectGradient: addGrad(x,ones(x.shape))
+  doAssert x[0,0] == 1
+  x.grad = ones(x.shape)
+  let g = x.grad
+  addGrad(x,g)
+  doAssert x.grad == g and g[0,0] == 2
+
+block overlappingGradientSource:
+  let x = tracked([4])
+  let storage = ones([5])
+  for i in 0..<5: storage[i] = Scalar(i+1)
+  x.grad = unsafeSlice(storage,0,1,5)
+  addGrad(x,unsafeSlice(storage,0,0,4))
+  for i in 0..<4: doAssert x.grad[i] == Scalar(2*i+3)
+
+block rejectFp32Cycle:
+  let x = tracked([1])
+  let y = x+x
+  attachOp(x,@[y],proc(g:Tensor) {.gcsafe.} = discard)
+  rejectGradient: backward(y)
+  doAssert x.grad == nil and y.grad == nil
+  attachOp(x,newSeq[Tensor](),nil)
+
 shutdownPool()
 echo "test_autograd_parallel: OK"
