@@ -66,6 +66,7 @@ type
     isa*: CpuIsa
     scoreVectorKeys*, scoreScalarKeys*, scoreReplayKeys*: int
     scoreHalfKeys*:int ## successful AVX2 keys after complete AVX-512 groups, included in vector keys
+    scoreTailKeys*:int ## successful bounded 128-bit remainder keys, included in vector keys
     valueVectorTiles*, valueScalarTiles*: int
     workerChunks*:int ## actual closure invocations, not hardware core count
     estimatedWork*:float64 ## heuristic used by parallelForWork
@@ -233,7 +234,13 @@ proc rowDot[F:SomeFloat](a,b:ptr UncheckedArray[F]; ai,bi,astride,bstride,width:
 
 when defined(nimmlLot72Bench):
   # Read once on the submitting thread. No per-worker or public policy.
-  var disableHalf72* {.threadvar.}:bool
+  var disableHalf72*,disableTail72* {.threadvar.}:bool
+
+proc decodeTailKernel(primary:OrderedAttentionDispatch;cachedDecode:bool):AttentionScoreKernel =
+  when not defined(nimmlGemvComparison) or defined(nimmlLot72Bench):
+    when defined(nimmlLot72Bench):
+      if disableTail72:return
+    if cachedDecode and primary.scores!=nil:return primary.tailScores
 
 proc decodeHalfKernel(primary:OrderedAttentionDispatch;cachedDecode,wide:bool):AttentionScoreKernel =
   # Keep older comparison executables on their original attention path.
@@ -269,6 +276,7 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
   # Narrow score groups change neither the page reduction order nor the
   # scheduling estimate. In particular pageSize=8 keeps the same budget.
   let halfKernel=decodeHalfKernel(dispatch,cachedDecode,F is float64)
+  let tailKernel=decodeTailKernel(dispatch,cachedDecode)
   # Estimate work after dispatch rather than charging accelerated lanes as
   # scalar compensated products. Keep the old budget for takScalar. The
   # window bound is an upper bound on visible keys, not a change to the mask.
@@ -291,11 +299,11 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
                   elif dispatch.lanes>=4:0.75 else:1.0
     if scoreFast or valueFast:
       work=float64(rows)*float64(visible)*(scoreCost*float64(s.dk)+valueCost*float64(s.dv))
-  var vectorKeys,scalarKeys,replayKeys,halfKeys,vectorTiles,scalarTiles,chunks:Atomic[int]
+  var vectorKeys,scalarKeys,replayKeys,halfKeys,tailKeys,vectorTiles,scalarTiles,chunks:Atomic[int]
   parallelForWork(rows,work,
     proc(first,last:int) {.gcsafe.} =
       var scores:array[TypedAttentionTile,F]
-      var nVector,nScalar,nReplay,nHalf,nValueVector,nValueScalar:int
+      var nVector,nScalar,nReplay,nHalf,nTail,nValueVector,nValueScalar:int
       for row in first..<last:
         let b=row div (s.heads*s.queries)
         let h=(row div s.queries) mod s.heads
@@ -331,6 +339,14 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
               scoreMask=scoreMask or (mask shl attempted)
               nHalf+=countSetBits(mask)
               attempted+=half
+            if tailKernel!=nil and attempted<count:
+              # Only the unattempted suffix. Failed lanes in earlier groups
+              # must still replay with the original scaled scalar product.
+              let mask=tailKernel(addr scores[attempted],addr qp[qi],addr kp[ki+attempted*kstep],
+                int64(count-attempted),int64(s.dk),int64(kstep),float64(s.scale))
+              scoreMask=scoreMask or (mask shl attempted)
+              nTail+=countSetBits(mask)
+              attempted=count
           for t in 0..<count:
             var score:F
             if (scoreMask and (1'u64 shl t))!=0:
@@ -338,7 +354,7 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
               inc nVector
             else:
               # Failed SIMD lanes use the original overflow-recovery replay,
-              # while incomplete groups and strided rows stay scalar.
+              # as do unsupported layouts and non-accelerated remainders.
               let ki=rowBase(page.k,b,kh,off+t)
               score=rowDot(qp,kp,qi,ki,qs,page.k.strides[3],s.dk,s.scale)
               inc nScalar
@@ -391,13 +407,14 @@ proc forwardRows[F:SomeFloat](q:TensorOf[F]; pages:seq[KvPage[F]];
       discard scalarKeys.fetchAdd(nScalar,moRelaxed)
       discard replayKeys.fetchAdd(nReplay,moRelaxed)
       if nHalf!=0:discard halfKeys.fetchAdd(nHalf,moRelaxed)
+      if nTail!=0:discard tailKeys.fetchAdd(nTail,moRelaxed)
       discard vectorTiles.fetchAdd(nValueVector,moRelaxed)
       discard scalarTiles.fetchAdd(nValueScalar,moRelaxed)
   )
   let vk=vectorKeys.load(moRelaxed);let vt=vectorTiles.load(moRelaxed)
   lastAttentionStats=TypedAttentionStats(isa:(if vk>0 or vt>0:dispatch.isa else:isaScalar),
     scoreVectorKeys:vk,scoreScalarKeys:scalarKeys.load(moRelaxed),scoreReplayKeys:replayKeys.load(moRelaxed),
-    scoreHalfKeys:halfKeys.load(moRelaxed),
+    scoreHalfKeys:halfKeys.load(moRelaxed),scoreTailKeys:tailKeys.load(moRelaxed),
     valueVectorTiles:vt,valueScalarTiles:scalarTiles.load(moRelaxed),
     workerChunks:chunks.load(moRelaxed),estimatedWork:work)
   for flag in failed:

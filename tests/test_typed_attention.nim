@@ -242,6 +242,54 @@ proc decodeHalfPages[F:SomeFloat](_:typedesc[F]) =
 decodeHalfPages(float32)
 decodeHalfPages(float64)
 
+proc decodeRemainders[F:SomeFloat](_:typedesc[F]) =
+  let q=patterned([1,4,1,64],6,F)
+  let k=patterned([1,2,257,64],7,F)
+  let v=patterned([1,2,257,65],9,F)
+  for be in [backendScalar,backendAuto,backendAvx2,backendAvx512,backendNeon]:
+    let ctx=newExecutionContext(threads=4,backend=be)
+    withContext(ctx):
+      let native=orderedAttentionDispatch(F is float64).scores!=nil
+      for size in [1,3,7,15,63,64,65]:
+        let cache=newTypedKvCache(1,2,64,65,257,F,pageSize=size)
+        cache.appendKv(k,v)
+        for window in [1,23,0]:
+          let n=if window==0:257 else:window
+          let expected=typedAttentionCached(q,cache,typedAttentionConfig(true,window=window,kernel=takScalar))
+          for budget in [1,2]:
+            withThreadBudget(budget):
+              let outp=typedAttentionCached(q,cache,typedAttentionConfig(true,window=window))
+              let st=lastTypedAttentionStats()
+              sameDecodeBits(outp,expected)
+              doAssert st.scoreVectorKeys==(if native:n*4 else:0)
+              doAssert st.scoreScalarKeys+st.scoreVectorKeys==n*4 and st.scoreReplayKeys==0
+              if window==1:doAssert st.scoreTailKeys==(if native:4 else:0)
+              doAssert st.workerChunks==(if st.estimatedWork>=65536.0:budget else:1)
+          let stridedOut=typedAttentionCached(strided(q),cache,typedAttentionConfig(true,window=window))
+          doAssert lastTypedAttentionStats().scoreVectorKeys==0
+          sameDecodeBits(stridedOut,expected)
+      # Force one nonfinite product at a time in each possible lane.
+      # A low scale permits fallback, scale 1 must still reject the input.
+      let huge=(when F is float64:F(1e200) else:F(1e20))
+      let tiny=(when F is float64:1e-200 else:1e-20)
+      let hq=fullOf[F]([1,1,1,64],huge)
+      for lane in 0..<31:
+        let hk=zerosOf[F]([1,1,31,64])
+        hk.basePtr[lane*64+63]=huge
+        let cache=newTypedKvCache(1,1,64,9,31,F,pageSize=31)
+        cache.appendKv(hk,patterned([1,1,31,9],lane,F))
+        let refY=typedAttentionCached(hq,cache,typedAttentionConfig(true,scale=tiny,kernel=takScalar))
+        let y=typedAttentionCached(hq,cache,typedAttentionConfig(true,scale=tiny))
+        sameDecodeBits(y,refY)
+        let st=lastTypedAttentionStats()
+        if native:doAssert st.scoreReplayKeys==1 and st.scoreScalarKeys==1 and st.scoreVectorKeys==30
+        reject:discard typedAttentionCached(hq,cache,typedAttentionConfig(true,scale=1))
+    ctx.shutdown()
+  echo "PASS cached decode remainders, windowed pages, exact overflow replay and budgets ",F
+
+decodeRemainders(float32)
+decodeRemainders(float64)
+
 proc tokenMajor[F:SomeFloat](x:TensorOf[F]):TensorOf[F] =
   let b=x.shape[0];let h=x.shape[1];let t=x.shape[2];let d=x.shape[3]
   let storage=emptyOf[F]([b*t*h*d+1])
