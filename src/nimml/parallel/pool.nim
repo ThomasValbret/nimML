@@ -45,6 +45,13 @@ type
 var inWorker {.threadvar.}: bool
 var tlBudget {.threadvar.}: int ## 0 = full configured pool, otherwise a ceiling.
 
+when defined(nimmlLot71Bench):
+  # Bench-only A/B. The caller still owns submitLock until all workers
+  # return. Job state and each generation are published under jobLock.
+  var unlockBeforeWake71* {.threadvar.}: bool
+else:
+  const unlockBeforeWake71 = false
+
 proc threadBudgetLimit*(): int {.inline.} =
   ## Scoped ceiling on total participating threads; 0 means no extra limit.
   tlBudget
@@ -250,8 +257,9 @@ proc parallelForChunks*(p: ThreadPool, nTasks: int, fn: JobFn) {.gcsafe.} =
       p.jobIsa = activeIsa()
       p.jobMemory = threadMemoryState()
       p.jobRuntime = runtimeThreadState
+      if unlockBeforeWake71: release(p.jobLock)
       for i in 0..<activeWorkers: signal(p.workReady[i])
-      release(p.jobLock)
+      if not unlockBeforeWake71: release(p.jobLock)
       inWorker = true
       var failed = false
       var failMsg = ""

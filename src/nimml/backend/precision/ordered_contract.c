@@ -318,7 +318,8 @@ ATTR uint64_t NAME(T *out,const T *x,const T *w) { \
 }
 
 /* Dense short rows: one mask per <=64 consecutive outputs. Full groups
- * share a broadcast, then one vector at a time. Only the last, partial
+ * share a broadcast. On four-vector kernels the remaining two or three
+ * full vectors can also share one traversal of K. Only the last, partial
  * vector uses fault-suppressing loads on x86 or one lane on AArch64.
  * The pitch remains that of the original matrix even on later strips. */
 #if defined(__x86_64__)
@@ -332,11 +333,16 @@ ATTR uint64_t NAME(T *out,const T *x,const T *w) { \
 #define PARTIAL_2_f32(p,r) vld1_lane_f32(p,vdup_n_f32(0),0)
 #define PARTIAL_2_f64(p,r) vld1q_lane_f64(p,vdupq_n_f64(0),0)
 #endif
-#define SMALL_KERNEL(ATTR,NAME,T,V,U,F,L,G,MODE,FMA) \
+#define SHORT_ROW(ATTR,NAME,T,V,U,F,L,G,MODE,FMA,GROUP_TAIL) \
 ATTR uint64_t NAME(T *out,const T *x,const T *w,int depth,int pitch,int count) { \
     uint64_t mask=0; \
     int col=0; \
     for(;col+L*G<=count;col+=L*G) KV_BLOCK(T,V,U,F,L,G,MODE,FMA); \
+    if(GROUP_TAIL && G==4 && col+3*L<=count){ \
+        KV_BLOCK(T,V,U,F,L,3,MODE,FMA); col+=3*L; \
+    }else if(GROUP_TAIL && G==4 && col+2*L<=count){ \
+        KV_BLOCK(T,V,U,F,L,2,MODE,FMA); col+=2*L; \
+    } \
     for(;col+L<=count;col+=L) KV_BLOCK(T,V,U,F,L,1,MODE,FMA); \
     const int rem=count-col; \
     if(rem){ \
@@ -355,6 +361,15 @@ ATTR uint64_t NAME(T *out,const T *x,const T *w,int depth,int pitch,int count) {
     } \
     return mask; \
 }
+#if defined(NML_COMPARE_TAIL71)
+#define SMALL_KERNEL(A,N,T,V,U,F,L,G,M,R) \
+    SHORT_ROW(A,N,T,V,U,F,L,G,M,R,1) \
+    SHORT_ROW(A,CAT2(N,_lot70),T,V,U,F,L,G,M,R,0)
+#elif defined(NML_FREEZE_TAIL70)
+#define SMALL_KERNEL(...) SHORT_ROW(__VA_ARGS__,0)
+#else
+#define SMALL_KERNEL(...) SHORT_ROW(__VA_ARGS__,1)
+#endif
 #if defined(__x86_64__)
 KV_KERNEL(ACC_A2,nml_kv_avx2_wide,float,d4,u4,f4,4,2,f32,FMA4)
 SMALL_KERNEL(ACC_A2,nml_small_avx2_wide,float,d4,u4,f4,4,2,f32,FMA4)

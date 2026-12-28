@@ -33,7 +33,10 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     (defined(gcc) or defined(clang)):
   import std/os
   const path = currentSourcePath().parentDir / "ordered_contract.c"
-  {.compile(path, "-ffp-contract=off -fno-fast-math").}
+  const tailFlags = when defined(nimmlLot71Bench): " -DNML_COMPARE_TAIL71"
+                    elif defined(nimmlLot70Bench): " -DNML_FREEZE_TAIL70"
+                    else: ""
+  {.compile(path, "-ffp-contract=off -fno-fast-math" & tailFlags).}
   template declaration(name: untyped) =
     proc name(dst, broadcast, lanes: pointer;
         k, broadcastStep, kStep, laneStep, dstStep: int64;
@@ -202,6 +205,9 @@ proc kv64Dispatch*(wide:bool; requested:CpuIsa):Kv64Kernel =
 
 type SmallGemvKernel* = proc(dst,x,w:pointer;depth,pitch,count:cint):uint64 {.cdecl,gcsafe,raises:[].}
 
+when defined(nimmlLot71Bench):
+  var singleVectorTail71* {.threadvar.}:bool
+
 when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
   template smallDeclaration(name:untyped) =
     proc name(dst,x,w:pointer;depth,pitch,count:cint):uint64 {.importc,cdecl,gcsafe,raises:[].}
@@ -210,20 +216,33 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or
     smallDeclaration(nml_small_avx2_residual)
     smallDeclaration(nml_small_avx512_wide)
     smallDeclaration(nml_small_avx512_residual)
+    when defined(nimmlLot71Bench):
+      smallDeclaration(nml_small_avx512_wide_lot70)
+      smallDeclaration(nml_small_avx512_residual_lot70)
   else:
     smallDeclaration(nml_small_neon_wide)
     smallDeclaration(nml_small_neon_residual)
+    when defined(nimmlLot71Bench):
+      smallDeclaration(nml_small_neon_wide_lot70)
+      smallDeclaration(nml_small_neon_residual_lot70)
 
 proc smallGemvDispatch*(wide:bool; requested:CpuIsa):SmallGemvKernel =
   ## One dense strip of 1..64 outputs. Caller bounds depth * pitch below 16,384.
   when not defined(nimmlForceScalar) and (defined(gcc) or defined(clang)):
     when defined(amd64):
       case cachedKernelIsa(requested)
-      of isaAvx512Fma: return (if wide:nml_small_avx512_residual else:nml_small_avx512_wide)
+      of isaAvx512Fma:
+        when defined(nimmlLot71Bench):
+          if singleVectorTail71:
+            return (if wide:nml_small_avx512_residual_lot70 else:nml_small_avx512_wide_lot70)
+        return (if wide:nml_small_avx512_residual else:nml_small_avx512_wide)
       of isaAvx2Fma: return (if wide:nml_small_avx2_residual else:nml_small_avx2_wide)
       else: discard
     elif defined(arm64) or defined(aarch64):
       if cachedKernelIsa(requested)==isaNeon:
+        when defined(nimmlLot71Bench):
+          if singleVectorTail71:
+            return (if wide:nml_small_neon_residual_lot70 else:nml_small_neon_wide_lot70)
         return (if wide:nml_small_neon_residual else:nml_small_neon_wide)
   nil
 
@@ -353,6 +372,7 @@ type
   GemvTaskStats* = object
     phase*: OrderedTunePhase
     limit*, completed*, chosen*: int
+    initial*:int ## incumbent before voting, zero if tuning is bypassed
     elapsedNs*:int64 ## warmup/sample round trip only
   TaskEntry = object
     used,busy:bool
@@ -393,6 +413,7 @@ proc beginGemvTasks*(key:OrderedTuneKey; limit,initial:int; stable=true):GemvTas
   result.tasks=initial
   result.stats.limit=limit
   if limit<=1:return
+  result.stats.initial=initial
   let h=cast[uint](hash(key))
   let start=int(h mod uint(taskSlots))
   # A key-specific odd stride visits distinct slots in the power-of-two
