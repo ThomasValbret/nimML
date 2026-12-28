@@ -23,6 +23,30 @@
 
 #define CAT2_(a,b) a##b
 #define CAT2(a,b) CAT2_(a,b)
+
+/* A lane-fill loop can turn into a chain of inserts or masked broadcasts
+ * in every iteration of K. Request a single splat in the operand dtype.
+ * The caller still owns the scalar load, including its stride and offset. */
+#if defined(__x86_64__)
+#include <immintrin.h>
+#define SPLAT_f4(x)   _mm_set1_ps(x)
+#define SPLAT_f8(x)   _mm256_set1_ps(x)
+#define SPLAT_sf8(x)  _mm256_set1_ps(x)
+#define SPLAT_sf16(x) _mm512_set1_ps(x)
+#define SPLAT_d4(x)   _mm256_set1_pd(x)
+#define SPLAT_d8(x)   _mm512_set1_pd(x)
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define SPLAT_f2(x)  vdup_n_f32(x)
+#define SPLAT_sf4(x) vdupq_n_f32(x)
+#define SPLAT_d2(x)  vdupq_n_f64(x)
+#endif
+#if defined(NML_FREEZE_72) || defined(NML_OLD_SPLAT)
+#define BROADCAST(F,L,v,x) do { for(int l=0;l<L;l++) (v)[l]=(x); } while(0)
+#else
+#define BROADCAST(F,L,v,x) ((v)=CAT2(SPLAT_,F)(x))
+#endif
+
 #define SELECT(V,U,mask,a,b) ((V)(((U)(a)&(mask))|((U)(b)&~(mask))))
 #define STEP(V,U,sum,corr,x) do { \
     V t = (sum) + (x); \
@@ -52,7 +76,7 @@ ATTR uint32_t NAME(double *out, const T *broadcast, const T *lanes, \
     for (int64_t p=0;p<k;p++) { \
         F va, vb; \
         T scalar = broadcast[p*bs]; \
-        for (int l=0;l<L;l++) va[l] = scalar; \
+        BROADCAST(F,L,va,scalar); \
         if (ls==1) memcpy(&vb,lanes+p*ks,sizeof(vb)); \
         else for (int l=0;l<L;l++) vb[l] = lanes[p*ks+l*ls]; \
         V product = CAT2(PRODUCT_,MODE)(V,F,va,vb); \
@@ -104,7 +128,7 @@ FAMILY(,nml_ordered_neon,d2,u2,f2,2)
         else for(int l=0;l<L;l++) vb[l]=lp[l*ls]; \
         for(int r=0;r<ROWS;r++){ \
             V va; T x=broadcast[r*rs+p*bs]; \
-            for(int l=0;l<L;l++) va[l]=x; \
+            BROADCAST(V,L,va,x); \
             V prod=va*vb; \
             STEP(V,U,sum[r],corr[r],prod); \
         } \
@@ -168,7 +192,7 @@ STRICT_KERNEL(,nml_strict_neon_f64,double,d2,u2,2)
         else for(int l=0;l<L;l++) vb[l]=lp[l*ls]; \
         for(int r=0;r<R;r++){ \
             F va; T x=broadcast[r*rs+p*bs]; \
-            for(int l=0;l<L;l++) va[l]=x; \
+            BROADCAST(F,L,va,x); \
             V prod; CAT2(ACC_PRODUCT_,MODE)(V,va,vb,prod,corr[r]); \
             STEP(V,U,sum[r],corr[r],prod); \
             CAT2(RESIDUAL_,MODE)(V,va,vb,prod,corr[r],FMA); \
@@ -193,7 +217,6 @@ ATTR uint64_t NAME(T *out,const T *broadcast,const T *lanes, \
     } \
 }
 #if defined(__x86_64__)
-#include <immintrin.h>
 #define ACC_A2 __attribute__((target("avx2,fma")))
 #define ACC_A5 __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
 #define FMA4(a,b,c) ((d4)_mm256_fmadd_pd((__m256d)(a),(__m256d)(b),(__m256d)(c)))
@@ -203,7 +226,6 @@ ACC_KERNEL(ACC_A2,nml_accurate_avx2_f64,double,d4,u4,d4,4,f64,FMA4)
 ACC_KERNEL(ACC_A5,nml_accurate_avx512_f32,float,d8,u8,f8,8,f32,FMA8)
 ACC_KERNEL(ACC_A5,nml_accurate_avx512_f64,double,d8,u8,d8,8,f64,FMA8)
 #elif defined(__aarch64__)
-#include <arm_neon.h>
 #define FMA2(a,b,c) ((d2)vfmaq_f64((float64x2_t)(c),(float64x2_t)(a),(float64x2_t)(b)))
 ACC_KERNEL(,nml_accurate_neon_f32,float,d2,u2,f2,2,f32,FMA2)
 ACC_KERNEL(,nml_accurate_neon_f64,double,d2,u2,d2,2,f64,FMA2)
@@ -231,7 +253,7 @@ ATTR uint64_t NAME(T *out,const T *x,const T *w,int64_t k,int64_t xs,int64_t ws,
         STEP(V,U,sum[g],corr[g],init); \
     } \
     for(int64_t p=0;p<k;p++){ \
-        F va; for(int l=0;l<L;l++) va[l]=x[p*xs]; \
+        F va; BROADCAST(F,L,va,x[p*xs]); \
         const T *row=w+p*ws; \
         GEMV_UNROLL \
         for(int g=0;g<G;g++){ \
