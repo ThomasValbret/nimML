@@ -30,16 +30,24 @@ static inline int nml_short_rows(const float *matrix,const float *bias,
   return cols<=4*W && nml_disjoint_rows(matrix,bias,rows,cols);
 }
 
-#if !defined(NML_FREEZE_73) && !defined(NML_FREEZE_74)
-/* The benchmark alone forces a VADDPS memory operand. On complete
- * vectors production lets the compiler choose loads and registers. */
-static inline NmlVec nml_wide_add(NmlVec sum, const float *p) {
-#if defined(NML_COMPARE_ASM75)
+#if defined(__x86_64__) && !defined(NML_FREEZE_73) && !defined(NML_FREEZE_74)
+#define NML_WIDE_ROWS 1
+/* On Clang the paired row loop benefits from folding both inputs into
+ * VADDPS memory operands. GCC and the ordered reduction prefer intrinsics.
+ * The benchmark flips just this instruction choice for each operation. */
+#if defined(__clang__) || defined(NML_ALTERNATE_75)
+static inline NmlVec nml_memory_add(NmlVec sum, const float *p) {
   __asm__("vaddps {%1, %0, %0|%0, %0, %1}"
           : "+x"(sum) : "m"(*(const float (*)[W])p));
   return sum;
+}
+#endif
+
+static inline NmlVec nml_bias_add(NmlVec bias, const float *p) {
+#if defined(__clang__) != defined(NML_ALTERNATE_75)
+  return nml_memory_add(bias,p);
 #else
-  return FULL_ADD(sum,FULL_LOAD(p));
+  return FULL_ADD(FULL_LOAD(p),bias);
 #endif
 }
 
@@ -52,7 +60,13 @@ static inline __attribute__((always_inline)) void nml_grad_block(
   for(int j=0;j<vectors;j++) acc[j]=FULL_LOAD(dst+j*W);
   for(long long r=0;r<rows;r++) {
     const float *row=src+r*stride;
-    for(int j=0;j<vectors;j++) acc[j]=nml_wide_add(acc[j],row+j*W);
+    for(int j=0;j<vectors;j++) {
+#if defined(NML_ALTERNATE_75)
+      acc[j]=nml_memory_add(acc[j],row+j*W);
+#else
+      acc[j]=FULL_ADD(acc[j],FULL_LOAD(row+j*W));
+#endif
+    }
   }
   for(int j=0;j<vectors;j++) FULL_STORE(dst+j*W,acc[j]);
 }
@@ -93,8 +107,8 @@ static __attribute__((noinline)) void nml_bias_wide(
     NmlVec y=FULL_ADD(FULL_LOAD(b+edge),last);
     for(long long j=0;j<edge;j+=W) {
       NmlVec v=FULL_LOAD(bias+j);
-      FULL_STORE(a+j,nml_wide_add(v,a+j));
-      FULL_STORE(b+j,nml_wide_add(v,b+j));
+      FULL_STORE(a+j,nml_bias_add(v,a+j));
+      FULL_STORE(b+j,nml_bias_add(v,b+j));
     }
     FULL_STORE(a+edge,x);
     FULL_STORE(b+edge,y);
