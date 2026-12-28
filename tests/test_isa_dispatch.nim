@@ -159,6 +159,40 @@ proc pointwiseTails(isa: CpuIsa; lanes:int) =
     for j in 1..n:expected[j+1]=expected[j]+b[j]
     addPS(ptrAt(actual,2),ptrAt(actual),ptrAt(b),n)
     doAssert equalMem(addr actual,addr expected,sizeof(Storage))
+  # Include every right-edge offset and both sides of the height gate.
+  # A nonzero starting gradient and cancellation expose reassociation.
+  type Rows = array[6*65+2,Scalar]
+  var src,dst,want:Rows
+  for j in 0..<src.len:src[j]=Scalar(j mod 17-8)/Scalar(9)
+  for n in 1..4*lanes+1:
+    for height in [0,1,2,3,4,5,6]:
+      for j in 0..<dst.len:dst[j]=Scalar(j mod 19-9)/Scalar(5)
+      want=dst
+      for r in 0..<height:
+        for j in 0..<n:want[1+r*n+j]+=src[1+j]
+      addBiasRowsPS(ptrAt(dst),ptrAt(src),height,n)
+      doAssert equalMem(addr dst,addr want,sizeof(Rows))
+      var gy=src
+      if height>=3:
+        for j in 1..n:
+          gy[j]=Scalar(1e20)
+          gy[j+n]=Scalar(-1e20)
+          gy[j+2*n]=Scalar(j)
+      for r in 0..<height:
+        for j in 0..<n:want[1+j]+=gy[1+r*n+j]
+      addBiasRowsGradPS(ptrAt(dst),ptrAt(gy),height,n)
+      doAssert equalMem(addr dst,addr want,sizeof(Rows))
+    # Exact raw aliases must retain the old sequential row semantics.
+    dst=src
+    want=src
+    for r in 0..<4:
+      for j in 1..n:want[r*n+j]+=want[j]
+    addBiasRowsPS(ptrAt(dst),ptrAt(dst),4,n)
+    doAssert equalMem(addr dst,addr want,sizeof(Rows))
+    for r in 0..<4:
+      for j in 1..n:want[j]+=want[r*n+j]
+    addBiasRowsGradPS(ptrAt(dst),ptrAt(dst),4,n)
+    doAssert equalMem(addr dst,addr want,sizeof(Rows))
   echo "✔ pointwise tails, aliases, bias and gradients ",isa
 
 if hardwareAvx2Fma():pointwiseTails(isaAvx2Fma,8)

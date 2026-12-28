@@ -32,7 +32,7 @@ static inline int nml_tail_independent(const float *out, const float *src) {
 #error "Unsupported SIMD tail width"
 #endif
 
-#if defined(NML_SCALAR_TAIL74)
+#if defined(NML_SCALAR_TAIL74) || defined(NML_FREEZE_73)
 #define NML_BINARY_TAIL(op,symbol,d,a,b,i,n) \
   for (;(i)<(n);++(i)) (d)[i]=(a)[i] symbol (b)[i]
 #define NML_SCALE_TAIL(d,a,vs,s,i,n) \

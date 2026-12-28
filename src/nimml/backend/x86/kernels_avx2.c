@@ -199,7 +199,15 @@ void nml_avx2_relu_ps(float* d, const float* a, long long n) {
   for (; i < n; ++i) d[i] = fmaxf(a[i], 0.f);
 }
 
+#include "bias_rows.h"
+
 void nml_avx2_add_bias_rows_ps(float* y, const float* bias, long long rows, long long cols) {
+#if !defined(NML_FREEZE_73)
+  if(nml_short_rows(y,bias,rows,cols)) {
+    nml_bias_tile(y,bias,rows,cols);
+    return;
+  }
+#endif
   for (long long r = 0; r < rows; ++r) {
     float* row = y + r * cols;
     long long j = 0;
@@ -211,6 +219,12 @@ void nml_avx2_add_bias_rows_ps(float* y, const float* bias, long long rows, long
 }
 
 void nml_avx2_add_bias_rows_grad_ps(float* gb, const float* gy, long long rows, long long cols) {
+#if !defined(NML_FREEZE_73)
+  if(nml_short_rows(gy,gb,rows,cols)) {
+    nml_grad_tile(gb,gy,rows,cols);
+    return;
+  }
+#endif
   for (long long r = 0; r < rows; ++r) {
     const float* row = gy + r * cols;
     long long j = 0;
