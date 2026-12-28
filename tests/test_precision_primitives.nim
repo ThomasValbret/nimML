@@ -991,6 +991,16 @@ block stableDecodeIsaVote:
 block stableTaskVote:
   const base=[100'i64,100,100,100,100,100]
   doAssert sustainedTaskGain([80'i64,80,900,80,80,80],base)
+  doAssert sustainedTaskGain([93'i64,93,93,93,93,93],base,true)
+  for i in 0..5:
+    var challenger=[80'i64,80,80,80,80,80]
+    challenger[i]=94
+    doAssert sustainedTaskGain(challenger,base)
+    doAssert not sustainedTaskGain(challenger,base,true)
+    challenger[i]=0
+    doAssert not sustainedTaskGain(challenger,base,true)
+  doAssert not sustainedTaskGain([100'i64,100,100,100,100,100],
+                                [107'i64,107,107,107,107,107],true)
   doAssert not sustainedTaskGain([80'i64,80,80,99,99,99],base)
   doAssert not sustainedTaskGain([80'i64,80,99,80,80,99],base)
   doAssert not sustainedTaskGain([94'i64,94,94,94,94,94],base)
@@ -1061,6 +1071,10 @@ proc checkDecodePrior[F:SomeFloat](be:BackendKind; width,budget:int;
           doAssert st.tileTasks<=1
         else:
           doAssert st.scheduling.initial==expected and st.scheduling.limit==2
+          let unanimous=ctx.isa==isaAvx512Fma and F is float32 and budget==2 and
+            ((depth,width)==(512,512) or (not accurate and
+              (depth,width) in [(768,512),(512,768)]))
+          doAssert st.scheduling.unanimous==unanimous
           doAssert st.tileTasks in 1..2
           if i>=14:doAssert st.scheduling.phase==otpSettled
   ctx.shutdown()

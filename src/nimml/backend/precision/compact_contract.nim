@@ -23,7 +23,11 @@ when (defined(amd64) or defined(arm64) or defined(aarch64)) and
     (defined(gcc) or defined(clang)):
   import std/os
   const path = currentSourcePath().parentDir / "compact_contract.c"
-  {.compile: path.}
+  const flags = when defined(nimmlGemvComparison) and not defined(nimmlLot74Bench):
+      "-ffp-contract=off -fno-fast-math -DNML_FREEZE_73"
+    else:
+      "-ffp-contract=off -fno-fast-math"
+  {.compile(path, flags).}
   template declaration(name, decoder: untyped) =
     proc name(dst, broadcast, lanes: pointer;
         k, rs, bs, ks, ls, os, ol: int64;

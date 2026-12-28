@@ -5,7 +5,10 @@ import ../../core/alloc
 
 when defined(amd64) or defined(i386):
   const kernelPath = currentSourcePath().parentDir / "kernels_avx2.c"
-  {.compile: kernelPath.}
+  when defined(nimmlGemvComparison) and not defined(nimmlLot74Bench):
+    {.compile(kernelPath, "-DNML_FREEZE_73").}
+  else:
+    {.compile: kernelPath.}
 
   proc nml_avx2_add_ps*(d, a, b: ptr UncheckedArray[Scalar]; n: int64) {.
     importc, cdecl.}

@@ -320,6 +320,9 @@ when defined(nimmlLot73Bench):
   # One configuration per fresh process, before any tuning.
   var skipUp73*,skipDown73* {.threadvar.}:bool
 
+when defined(nimmlLot74Bench):
+  var priorTaskVote74* {.threadvar.}:bool
+
 proc decodeLocalPrior(k,n,ac,br,bc,budget:int;accurate,add:bool;gemv:TypedGemvPolicy):bool {.inline.} =
   # Dense FP32 geometries where a change of ISA also changes the
   # two-participant incumbent. The ISA vote and task vote share this gate.
@@ -459,9 +462,19 @@ proc strictTiles[F: SomeFloat](ap,bp,cp: ptr UncheckedArray[F];
             # the task limit nor the number of real-call samples changes.
             if dispatch.isa==isaAvx512Fma and decodeLocalPrior(k,n,ac,br,bc,budget,accurate,add,gemv):
               cap=1
-          let key:OrderedTuneKey=[3+scheduleFamily(),ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
+          # Q/output in either product mode and both native FFN directions
+          # oscillated on fresh starts. Keep both candidates and the sample count.
+          var unanimous=false
+          when F is float32 and (not defined(nimmlGemvComparison) or defined(nimmlLot74Bench)):
+            unanimous=decodingGemv and gemv==tgvAdaptive and budget==2 and
+              dispatch.isa==isaAvx512Fma and not add and ac==1 and bc==1 and
+              br==n and ((k==512 and n==512) or (not accurate and
+                ((k==512 and n==768) or (k==768 and n==512))))
+            when defined(nimmlLot74Bench):
+              if priorTaskVote74:unanimous=false
+          let key:OrderedTuneKey=[3+scheduleFamily()+16*ord(unanimous),ord(F is float64),ord(accurate),m,k,n,ar,ac,br,bc,
             ord(add),budget,ord(gemv),ord(dispatch.isa),limit,units,lanes]
-          trial=beginGemvTasks(key,limit,cap,stable=not oldRules)
+          trial=beginGemvTasks(key,limit,cap,stable=not oldRules,unanimous=unanimous)
           cap=trial.tasks
           when defined(nimmlLot71Bench):
             if decodingGemv and forceTasks71[projectionCount71]!=0:

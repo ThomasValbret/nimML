@@ -3,13 +3,17 @@
  * Commentaires en français (contrat backends). */
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC target("avx512f,avx512dq,avx512bw,avx512vl,fma")
 #endif
 
 #include <immintrin.h>
 #include <math.h>
 #include <stdint.h>
+
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma"))), apply_to=function)
+#endif
 
 static inline __m512 exp512_ps(__m512 x) {
   const __m512 hi = _mm512_set1_ps(88.3762626647949f);
@@ -88,25 +92,28 @@ static inline float hsum512_ps(__m512 v) {
   return _mm512_reduce_add_ps(v);
 }
 
+#define NML_POINTWISE_WIDTH 16
+#include "pointwise_tail.h"
+
 void nml_avx512_add_ps(float* d, const float* a, const float* b, long long n) {
   long long i = 0;
   for (; i + 16 <= n; i += 16)
     _mm512_storeu_ps(d + i, _mm512_add_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i)));
-  for (; i < n; ++i) d[i] = a[i] + b[i];
+  NML_BINARY_TAIL(add,+,d,a,b,i,n);
 }
 
 void nml_avx512_sub_ps(float* d, const float* a, const float* b, long long n) {
   long long i = 0;
   for (; i + 16 <= n; i += 16)
     _mm512_storeu_ps(d + i, _mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i)));
-  for (; i < n; ++i) d[i] = a[i] - b[i];
+  NML_BINARY_TAIL(sub,-,d,a,b,i,n);
 }
 
 void nml_avx512_mul_ps(float* d, const float* a, const float* b, long long n) {
   long long i = 0;
   for (; i + 16 <= n; i += 16)
     _mm512_storeu_ps(d + i, _mm512_mul_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i)));
-  for (; i < n; ++i) d[i] = a[i] * b[i];
+  NML_BINARY_TAIL(mul,*,d,a,b,i,n);
 }
 
 void nml_avx512_scale_ps(float* d, const float* a, float s, long long n) {
@@ -114,7 +121,7 @@ void nml_avx512_scale_ps(float* d, const float* a, float s, long long n) {
   __m512 vs = _mm512_set1_ps(s);
   for (; i + 16 <= n; i += 16)
     _mm512_storeu_ps(d + i, _mm512_mul_ps(_mm512_loadu_ps(a + i), vs));
-  for (; i < n; ++i) d[i] = s * a[i];
+  NML_SCALE_TAIL(d,a,vs,s,i,n);
 }
 
 void nml_avx512_axpy_ps(float* y, const float* x, float a, long long n) {
@@ -199,7 +206,15 @@ void nml_avx512_relu_ps(float* d, const float* a, long long n) {
   for (; i < n; ++i) d[i] = fmaxf(a[i], 0.f);
 }
 
+#include "bias_rows.h"
+
 void nml_avx512_add_bias_rows_ps(float* y, const float* bias, long long rows, long long cols) {
+#if !defined(NML_FREEZE_73)
+  if(nml_short_rows(y,bias,rows,cols)) {
+    nml_bias_tile(y,bias,rows,cols);
+    return;
+  }
+#endif
   for (long long r = 0; r < rows; ++r) {
     float* row = y + r * cols;
     long long j = 0;
@@ -211,6 +226,12 @@ void nml_avx512_add_bias_rows_ps(float* y, const float* bias, long long rows, lo
 }
 
 void nml_avx512_add_bias_rows_grad_ps(float* gb, const float* gy, long long rows, long long cols) {
+#if !defined(NML_FREEZE_73)
+  if(nml_short_rows(gy,gb,rows,cols)) {
+    nml_grad_tile(gb,gy,rows,cols);
+    return;
+  }
+#endif
   for (long long r = 0; r < rows; ++r) {
     const float* row = gy + r * cols;
     long long j = 0;
@@ -332,4 +353,7 @@ void nml_avx512_micro8x8(float* c, long ldc, const float* ap, const float* b,
   for (int r = 0; r < 8; ++r) _mm256_storeu_ps(c + r * ldc, acc[r]);
 }
 
+#if defined(__clang__)
+#pragma clang attribute pop
+#endif
 #endif /* x86 */

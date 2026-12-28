@@ -382,6 +382,7 @@ proc finishOrderedTune*(t:var OrderedTuneTicket;successful=true;unanimous=false)
 type
   GemvTaskStats* = object
     phase*: OrderedTunePhase
+    unanimous*:bool ## All six paired calls must clear the margin.
     limit*, completed*, chosen*: int
     initial*:int ## incumbent before voting, zero if tuning is bypassed
     elapsedNs*:int64 ## warmup/sample round trip only
@@ -404,7 +405,7 @@ func candidate(index,limit:int):int {.inline.} =
   # Always try the actual cap, including non-power-of-two budgets.
   if index==3:limit else:min(1 shl index,limit)
 
-func sustainedTaskGain*(challenger,incumbent:array[6,int64]):bool =
+func sustainedTaskGain*(challenger,incumbent:array[6,int64]; unanimous=false):bool =
   ## Two independent time windows must agree. A single descheduled call
   ## cannot move the choice, nor can a burst of three fast calls.
   var votes=0
@@ -415,15 +416,17 @@ func sustainedTaskGain*(challenger,incumbent:array[6,int64]):bool =
     for i in start..start+2:
       if challenger[i]<=0 or incumbent[i]<=0:return false
       if float64(challenger[i])*1.07<float64(incumbent[i]):inc votes
-  votes>=5
+  votes >= (if unanimous:6 else:5)
 
-proc beginGemvTasks*(key:OrderedTuneKey; limit,initial:int; stable=true):GemvTaskTrial =
+proc beginGemvTasks*(key:OrderedTuneKey; limit,initial:int; stable=true;
+                     unanimous=false):GemvTaskTrial =
   # Caller separates the policy and workload in the cache key.
   result.stable=stable
   result.initial=initial
   result.tasks=initial
   result.stats.limit=limit
   if limit<=1:return
+  result.stats.unanimous=unanimous
   result.stats.initial=initial
   let h=cast[uint](hash(key))
   let start=int(h mod uint(taskSlots))
@@ -492,7 +495,8 @@ proc finishGemvTasks*(t:var GemvTaskTrial; successful:bool):GemvTaskStats =
       for i in 0..<t.count:
         if candidate(i,t.stats.limit)==t.initial:best=i
       for i in 0..<t.count:
-        if i!=best and sustainedTaskGain(e.samples[i],e.samples[best]):best=i
+        if i!=best and sustainedTaskGain(e.samples[i],e.samples[best],t.stats.unanimous):
+          best=i
     else:
       # Historical three-round vote, for paired benchmark builds only.
       template med(i:int):int64 =

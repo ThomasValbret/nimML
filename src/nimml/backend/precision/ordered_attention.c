@@ -21,13 +21,8 @@
 #pragma GCC optimize ("no-fast-math","fp-contract=off")
 #endif
 
-#define SELECT(V,U,m,a,b) ((V)(((U)(a)&(m))|((U)(b)&~(m))))
-#define STEP(V,U,sum,corr,x) do { \
-    V t=(sum)+(x); U absmask=(U){0}; absmask=~absmask>>1; \
-    V as=(V)((U)(sum)&absmask), ax=(V)((U)(x)&absmask); \
-    U m=(U)(as>=ax); V hi=SELECT(V,U,m,sum,x),lo=SELECT(V,U,m,x,sum); \
-    (corr)+=(hi-t)+lo; (sum)=t; \
-} while(0)
+#define NML_EXTENDED_ORDER
+#include "ordered_step.h"
 
 /* For each fixed-size complete key group compute a vector of independently
  * ordered compensated dots. A nonfinite product/intermediate cannot recover
@@ -98,7 +93,7 @@ ATTR void NAME(T *out,const T *values,const T *weights,int64_t count, \
             if(prob[t]==(T)0)continue; \
             V kv,b,e={0}; LOAD(kv,k+t*kw+z); LOAD(b,dk+t*kw+z); \
             V x=kv*ds[t],y=qv*ds[t]; \
-            if(COMP){ LOAD(e,ck+t*kw+z); STEP(V,U,a,c,x); STEP(V,U,b,e,y); STORE(ck+t*kw+z,e); } \
+            if(COMP){ LOAD(e,ck+t*kw+z); GRAD_STEP(V,U,a,c,x); GRAD_STEP(V,U,b,e,y); STORE(ck+t*kw+z,e); } \
             else { a+=x; b+=y; } \
             STORE(dk+t*kw+z,b); \
         } \
@@ -111,7 +106,7 @@ ATTR void NAME(T *out,const T *values,const T *weights,int64_t count, \
             T weight=prob[t]; if(weight==(T)0)continue; \
             for(int64_t z=0;z+L<=vw;z+=L){ \
                 V g,b,e={0}; LOAD(g,gy+z); LOAD(b,dv+t*vw+z); V x=g*weight; \
-                if(COMP){ LOAD(e,cv+t*vw+z); STEP(V,U,b,e,x); STORE(cv+t*vw+z,e); } \
+                if(COMP){ LOAD(e,cv+t*vw+z); GRAD_STEP(V,U,b,e,x); STORE(cv+t*vw+z,e); } \
                 else b+=x; \
                 STORE(dv+t*vw+z,b); \
             } \
@@ -122,7 +117,7 @@ ATTR void NAME(T *out,const T *values,const T *weights,int64_t count, \
             for(int64_t t=0;t<count;t++){ \
                 if(prob[t]==(T)0)continue; \
                 V b,e={0}; LOAD(b,dv+t*vw+z); V x=g*prob[t]; \
-                if(COMP){ LOAD(e,cv+t*vw+z); STEP(V,U,b,e,x); STORE(cv+t*vw+z,e); } \
+                if(COMP){ LOAD(e,cv+t*vw+z); GRAD_STEP(V,U,b,e,x); STORE(cv+t*vw+z,e); } \
                 else b+=x; \
                 STORE(dv+t*vw+z,b); \
             } \
@@ -155,7 +150,7 @@ A void NAME(T*dq,T*dk,T*dv,T*cq,T*ck,T*cv,const T*q,const T*k,const T*gy, \
         for(int64_t t=0;t<count;t++){ \
             if(prob[t]==(T)0)continue; \
             V b; LOAD(b,k+t*kw+z); V x=b*ds[t]; \
-            if(COMP){ STEP(V,U,a,c,x); }else a+=x; \
+            if(COMP){ GRAD_STEP(V,U,a,c,x); }else a+=x; \
         } \
         STORE(dq+z,a); if(COMP)STORE(cq+z,c); \
     } \
@@ -185,7 +180,7 @@ A void NAME(T*dq,T*cq,const T*k,const T*prob,const T*ds,int64_t count,int64_t kw
             for(int64_t r=h+first;r<h+last;r++){ \
                 if(prob[r*step]==(T)0)continue; \
                 V b; LOAD(b,SRC+(h/queries)*HEADSTEP+(r-h)*ROWSTEP+z); V x=b*WEIGHT[r*step]; \
-                if(COMP){ STEP(V,U,a,c,x); }else a+=x; \
+                if(COMP){ ORDERED_STEP(ORDER_PORTABLE,V,U,a,c,x); }else a+=x; \
             } \
         if(COMP)a+=c; STORE(DEST+z,a); \
     } \
@@ -234,8 +229,8 @@ A void NAME(T*dk,T*dv,const T*q,const T*gy,const T*prob,const T*ds, \
                 int64_t at=r*2; T p0=prob[at],p1=prob[at+1]; \
                 if(p0==(T)0 && p1==(T)0)continue; \
                 V x; LOAD(x,src+(r-h)*ROWSTEP); \
-                if(p0!=(T)0){ V y=x*WEIGHT[at]; if(COMP){ STEP(V,U,a,ca,y); }else a+=y; } \
-                if(p1!=(T)0){ V y=x*WEIGHT[at+1]; if(COMP){ STEP(V,U,b,cb,y); }else b+=y; } \
+                if(p0!=(T)0){ V y=x*WEIGHT[at]; if(COMP){ GRAD_STEP(V,U,a,ca,y); }else a+=y; } \
+                if(p1!=(T)0){ V y=x*WEIGHT[at+1]; if(COMP){ GRAD_STEP(V,U,b,cb,y); }else b+=y; } \
             } \
         } \
         if(COMP){a+=ca;b+=cb;} STORE(DEST+z,a); STORE(DEST+WIDTH+z,b); \
@@ -275,18 +270,29 @@ A void NAME(T*dk,T*dv,const T*q,const T*gy,const T*prob,const T*ds, \
  * scatter. Each feature is independent; indices == NULL means dense
  * source rows. Caller validates every index and handles scalar tails,
  * strided features and overflow replay for bias reductions.
- */
+ * Reuse each row index across up to four adjacent feature vectors.
+ * Each accumulator still visits every row in the original order. */
+#define ROW_TILE(T,V,U,L,N) \
+    for(;width-z>=(N)*L;z+=(N)*L){ \
+        V sum[N]={{0}},corr[N]={{0}}; \
+        if(add)for(int j=0;j<N;j++)LOAD(sum[j],out+z+j*L); \
+        for(int64_t i=0;i<count;i++){ \
+            const T *p=src+(indices?indices[i]:i)*step+z; \
+            for(int j=0;j<N;j++){ V x; LOAD(x,p+j*L); STEP(V,U,sum[j],corr[j],x); } \
+        } \
+        for(int j=0;j<N;j++){ V res=sum[j]+corr[j]; STORE(out+z+j*L,res); } \
+    }
+#if defined(NML_FREEZE_73) || defined(NML_OLD_ROWS74)
+#define ROW_WIDE(T,V,U,L)
+#else
+#define ROW_WIDE(T,V,U,L) if(sizeof(V)==64){ ROW_TILE(T,V,U,L,4) ROW_TILE(T,V,U,L,2) }
+#endif
 #define ROWS(A,NAME,T,V,U,L) \
 A void NAME(T*out,const T*src,const int64_t*indices,int64_t count, \
             int64_t width,int64_t step,int add){ \
-    for(int64_t z=0;z+L<=width;z+=L){ \
-        V sum={0},corr={0}; if(add) LOAD(sum,out+z); \
-        for(int64_t i=0;i<count;i++){ \
-            V x; LOAD(x,src+(indices?indices[i]:i)*step+z); \
-            STEP(V,U,sum,corr,x); \
-        } \
-        V res=sum+corr; STORE(out+z,res); \
-    } \
+    int64_t z=0; \
+    ROW_WIDE(T,V,U,L) \
+    ROW_TILE(T,V,U,L,1) \
 }
 
 #if defined(__x86_64__)

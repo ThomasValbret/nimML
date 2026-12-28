@@ -104,6 +104,102 @@ block gemm_dispatch_parity:
     gemmParity("NEON", isaNeon)
   forceIsaForTests(detectCpuIsa())
 
+proc pointwiseTails(isa: CpuIsa; lanes:int) =
+  # Include lengths on either side of two vector boundaries. Check the
+  # entire backing array after each call, including exact input aliases.
+  type Storage = array[106,Scalar]
+  template ptrAt(a:untyped; i=1):untyped =
+    cast[ptr UncheckedArray[Scalar]](addr a[i])
+  var a,b,initial:Storage
+  for j in 0..<a.len:
+    a[j]=Scalar(j mod 31-15)/Scalar(13)
+    b[j]=Scalar(j mod 11-5)/Scalar(7)
+    initial[j]=Scalar(j mod 13-6)/Scalar(11)
+  a[1]=Scalar(-0.0)
+  a[3]=cast[float32](1'u32)
+  b[2]=Scalar(-0.0)
+  forceIsaForTests(isa)
+  defer:forceIsaForTests(detectCpuIsa())
+  for n in 0..2*lanes+1:
+    for mode in 0..3:
+      for alias in 0..2:
+        var actual=case alias
+          of 0:initial
+          of 1:a
+          else:b
+        var expected=actual
+        for i in 1..n:
+          expected[i]=case mode
+            of 0:a[i]+b[i]
+            of 1:a[i]-b[i]
+            of 2:a[i]*b[i]
+            else:Scalar(-0.75)*a[i]
+        let pa=if alias==1:ptrAt(actual) else:ptrAt(a)
+        let pb=if alias==2:ptrAt(actual) else:ptrAt(b)
+        case mode
+        of 0:addPS(ptrAt(actual),pa,pb,n)
+        of 1:subPS(ptrAt(actual),pa,pb,n)
+        of 2:mulPS(ptrAt(actual),pa,pb,n)
+        else:scalePS(ptrAt(actual),pa,Scalar(-0.75),n)
+        doAssert equalMem(addr actual,addr expected,sizeof(Storage))
+    var actual=initial
+    var expected=initial
+    for r in 0..<3:
+      for j in 0..<n:expected[1+r*n+j]+=b[1+j]
+    addBiasRowsPS(ptrAt(actual),ptrAt(b),3,n)
+    doAssert equalMem(addr actual,addr expected,sizeof(Storage))
+    for r in 0..<3:
+      for j in 0..<n:expected[1+j]+=a[1+r*n+j]
+    addBiasRowsGradPS(ptrAt(actual),ptrAt(a),3,n)
+    doAssert equalMem(addr actual,addr expected,sizeof(Storage))
+  # Partial overlap of a raw tail uses the forward scalar semantics.
+  for n in 2..<lanes:
+    var actual=initial
+    var expected=initial
+    for j in 1..n:expected[j+1]=expected[j]+b[j]
+    addPS(ptrAt(actual,2),ptrAt(actual),ptrAt(b),n)
+    doAssert equalMem(addr actual,addr expected,sizeof(Storage))
+  # Include every right-edge offset and both sides of the height gate.
+  # A nonzero starting gradient and cancellation expose reassociation.
+  type Rows = array[6*65+2,Scalar]
+  var src,dst,want:Rows
+  for j in 0..<src.len:src[j]=Scalar(j mod 17-8)/Scalar(9)
+  for n in 1..4*lanes+1:
+    for height in [0,1,2,3,4,5,6]:
+      for j in 0..<dst.len:dst[j]=Scalar(j mod 19-9)/Scalar(5)
+      want=dst
+      for r in 0..<height:
+        for j in 0..<n:want[1+r*n+j]+=src[1+j]
+      addBiasRowsPS(ptrAt(dst),ptrAt(src),height,n)
+      doAssert equalMem(addr dst,addr want,sizeof(Rows))
+      var gy=src
+      if height>=3:
+        for j in 1..n:
+          gy[j]=Scalar(1e20)
+          gy[j+n]=Scalar(-1e20)
+          gy[j+2*n]=Scalar(j)
+      for r in 0..<height:
+        for j in 0..<n:want[1+j]+=gy[1+r*n+j]
+      addBiasRowsGradPS(ptrAt(dst),ptrAt(gy),height,n)
+      doAssert equalMem(addr dst,addr want,sizeof(Rows))
+    # Exact raw aliases must retain the old sequential row semantics.
+    dst=src
+    want=src
+    for r in 0..<4:
+      for j in 1..n:want[r*n+j]+=want[j]
+    addBiasRowsPS(ptrAt(dst),ptrAt(dst),4,n)
+    doAssert equalMem(addr dst,addr want,sizeof(Rows))
+    for r in 0..<4:
+      for j in 1..n:want[j]+=want[r*n+j]
+    addBiasRowsGradPS(ptrAt(dst),ptrAt(dst),4,n)
+    doAssert equalMem(addr dst,addr want,sizeof(Rows))
+  echo "✔ pointwise tails, aliases, bias and gradients ",isa
+
+if hardwareAvx2Fma():pointwiseTails(isaAvx2Fma,8)
+if hardwareAvx512Fma():pointwiseTails(isaAvx512Fma,16)
+if hardwareNeon():pointwiseTails(isaNeon,4)
+pointwiseTails(isaScalar,4)
+
 block portable_binary_note:
   when defined(avx2):
     echo "note: -d:avx2 set (bench profile); ISA still runtime-dispatched"

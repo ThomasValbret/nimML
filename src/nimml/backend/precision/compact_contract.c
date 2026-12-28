@@ -34,14 +34,9 @@ static inline float scalar_load(const void *src, int kind, int64_t i) {
 }
 #define CAT_(a,b) a##b
 #define CAT(a,b) CAT_(a,b)
-#define SELECT(V,U,m,a,b) ((V)(((U)(a)&(m))|((U)(b)&~(m))))
-#define STEP(V,U,sum,corr,x) do { \
-    V t = (sum)+(x); \
-    U absmask = {0}; absmask = ~absmask >> 1; \
-    U mask = (U)(((V)((U)(sum)&absmask)) >= ((V)((U)(x)&absmask))); \
-    V hi = SELECT(V,U,mask,sum,x), lo = SELECT(V,U,mask,x,sum); \
-    (corr) += (hi-t)+lo; (sum) = t; \
-} while(0)
+#define NML_EXTENDED_ORDER
+#include "ordered_step.h"
+
 #define PORTABLE(V,U,h) do { \
     U w = __builtin_convertvector(h,U); \
     U e = w & 0x7c00, f = w & 0x3ff; \
@@ -66,6 +61,13 @@ ATTR static inline __attribute__((always_inline)) V CAT(NAME,_load)(const void *
 ATTR void CAT(NAME,_decode)(float *dst,const void *src,int kind) { \
     V v=CAT(NAME,_load)(src,kind,0,1); memcpy(dst,&v,sizeof(v)); \
 }
+/* One scalar times one independent output vector. Let the compiler
+ * broadcast directly from the packed panel. Keep K and operands ordered. */
+#if defined(NML_FREEZE_73) || defined(NML_OLD_PANEL74)
+#define PANEL_MUL(V,L,x,v,prod) V va; for(int l=0;l<L;l++) va[l]=(x); V prod=va*(v)
+#else
+#define PANEL_MUL(V,L,x,v,prod) V prod=(x)*(v)
+#endif
 #define KERNEL(ATTR,NAME,V,U,H,L,F16) \
 LOAD(ATTR,NAME,V,U,H,L,F16) \
 ATTR uint64_t NAME(float *out,const void *broadcast,const void *lanes, \
@@ -87,7 +89,7 @@ ATTR uint64_t NAME(float *out,const void *broadcast,const void *lanes, \
         for(int p=0;p<panel;p++){ \
             V vb=CAT(NAME,_load)(lanes,lk,(p0+p)*ks,ls); \
             for(int r=0;r<rows;r++){ \
-                V va; for(int l=0;l<L;l++) va[l]=packed[r][p]; V prod=va*vb; \
+                PANEL_MUL(V,L,packed[r][p],vb,prod); \
                 if(compensated) STEP(V,U,sum[r],corr[r],prod); else sum[r]+=prod; \
             } \
         } \
