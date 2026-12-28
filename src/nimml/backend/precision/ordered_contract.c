@@ -3,8 +3,8 @@
  * K order never changes. Separate multiply, no contraction/reassociation.
  * A lane with nonfinite final state is deliberately NOT written: the Nim
  * scalar oracle replays that lane with its exact IEEE/scaling semantics.
- * All memory accesses are supplied by validated tensor views; complete
- * vector groups only, no speculative/tail loads or heap scratch.
+ * All memory accesses are supplied by validated tensor views; no loads beyond
+ * the row, no speculative reads or heap scratch.
  */
 #include <stdint.h>
 #include <string.h>
@@ -285,43 +285,90 @@ GEMV_FAMILY(,nml_gemv_neon,sf4,su4,d2,u2,f2,2,4,FMA2)
 #define KV_ROUND_f64(F,v) (v)
 #define KV_TEST_f32(V,v) __builtin_convertvector(v,V)
 #define KV_TEST_f64(V,v) (v)
+#define KV_BLOCK(T,V,U,F,L,G,MODE,FMA) do { \
+    V sum[G]={{0}},corr[G]={{0}}; \
+    for(int p=0;p<depth;p++){ \
+        V va=CAT2(KV_SPLAT_,L)(x[p]); \
+        GEMV_UNROLL \
+        for(int g=0;g<G;g++){ \
+            F vb; memcpy(&vb,w+pitch*p+col+g*L,sizeof(vb)); \
+            V prod=va*CAT2(KV_WEIGHT_,MODE)(L,vb); \
+            STEP(V,U,sum[g],corr[g],prod); \
+            CAT2(RESIDUAL_,MODE)(V,va,vb,prod,corr[g],FMA); \
+        } \
+    } \
+    GEMV_UNROLL \
+    for(int g=0;g<G;g++){ \
+        int base=col+g*L; \
+        F value=CAT2(KV_ROUND_,MODE)(F,sum[g]+corr[g]); \
+        if(CAT2(KV_FINITE_,L)(CAT2(KV_TEST_,MODE)(V,value))){ \
+            memcpy(out+base,&value,sizeof(value)); \
+            mask|=((UINT64_C(1)<<L)-1)<<base; \
+        }else for(int l=0;l<L;l++) if(isfinite(value[l])){ \
+            out[base+l]=value[l]; mask|=UINT64_C(1)<<(base+l); \
+        } \
+    } \
+} while (0)
 #define KV_KERNEL(ATTR,NAME,T,V,U,F,L,G,MODE,FMA) \
 ATTR uint64_t NAME(T *out,const T *x,const T *w) { \
     uint64_t mask=0; \
-    for(int col=0;col<64;col+=L*G){ \
-        V sum[G]={{0}},corr[G]={{0}}; \
-        for(int p=0;p<128;p++){ \
+    const int depth=128, pitch=64; \
+    for(int col=0;col<64;col+=L*G) KV_BLOCK(T,V,U,F,L,G,MODE,FMA); \
+    return mask; \
+}
+
+/* Dense short rows: one mask per <=64 consecutive outputs. Full groups
+ * share a broadcast, then one vector at a time. Only the last, partial
+ * vector uses fault-suppressing loads on x86 or one lane on AArch64.
+ * The pitch remains that of the original matrix even on later strips. */
+#if defined(__x86_64__)
+#define PARTIAL_8_f32(p,r) _mm256_maskz_loadu_ps((__mmask8)((1u<<(r))-1),p)
+#define PARTIAL_8_f64(p,r) _mm512_maskz_loadu_pd((__mmask8)((1u<<(r))-1),p)
+#define PARTIAL_4_f32(p,r) _mm_maskload_ps(p, _mm_cmpgt_epi32( \
+    _mm_set1_epi32(r), _mm_setr_epi32(0,1,2,3)))
+#define PARTIAL_4_f64(p,r) _mm256_maskload_pd(p, _mm256_cmpgt_epi64( \
+    _mm256_set1_epi64x(r), _mm256_setr_epi64x(0,1,2,3)))
+#elif defined(__aarch64__)
+#define PARTIAL_2_f32(p,r) vld1_lane_f32(p,vdup_n_f32(0),0)
+#define PARTIAL_2_f64(p,r) vld1q_lane_f64(p,vdupq_n_f64(0),0)
+#endif
+#define SMALL_KERNEL(ATTR,NAME,T,V,U,F,L,G,MODE,FMA) \
+ATTR uint64_t NAME(T *out,const T *x,const T *w,int depth,int pitch,int count) { \
+    uint64_t mask=0; \
+    int col=0; \
+    for(;col+L*G<=count;col+=L*G) KV_BLOCK(T,V,U,F,L,G,MODE,FMA); \
+    for(;col+L<=count;col+=L) KV_BLOCK(T,V,U,F,L,1,MODE,FMA); \
+    const int rem=count-col; \
+    if(rem){ \
+        V sum={0},corr={0}; \
+        for(int p=0;p<depth;p++){ \
             V va=CAT2(KV_SPLAT_,L)(x[p]); \
-            GEMV_UNROLL \
-            for(int g=0;g<G;g++){ \
-                F vb; memcpy(&vb,w+64*p+col+g*L,sizeof(vb)); \
-                V prod=va*CAT2(KV_WEIGHT_,MODE)(L,vb); \
-                STEP(V,U,sum[g],corr[g],prod); \
-                CAT2(RESIDUAL_,MODE)(V,va,vb,prod,corr[g],FMA); \
-            } \
+            F vb=PARTIAL_##L##_##MODE(w+p*pitch+col,rem); \
+            V prod=va*CAT2(KV_WEIGHT_,MODE)(L,vb); \
+            STEP(V,U,sum,corr,prod); \
+            CAT2(RESIDUAL_,MODE)(V,va,vb,prod,corr,FMA); \
         } \
-        GEMV_UNROLL \
-        for(int g=0;g<G;g++){ \
-            int base=col+g*L; \
-            F value=CAT2(KV_ROUND_,MODE)(F,sum[g]+corr[g]); \
-            if(CAT2(KV_FINITE_,L)(CAT2(KV_TEST_,MODE)(V,value))){ \
-                memcpy(out+base,&value,sizeof(value)); \
-                mask|=((UINT64_C(1)<<L)-1)<<base; \
-            }else for(int l=0;l<L;l++) if(isfinite(value[l])){ \
-                out[base+l]=value[l]; mask|=UINT64_C(1)<<(base+l); \
-            } \
+        F value=CAT2(KV_ROUND_,MODE)(F,sum+corr); \
+        for(int l=0;l<rem;l++) if(isfinite(value[l])){ \
+            out[col+l]=value[l]; mask|=UINT64_C(1)<<(col+l); \
         } \
     } \
     return mask; \
 }
 #if defined(__x86_64__)
 KV_KERNEL(ACC_A2,nml_kv_avx2_wide,float,d4,u4,f4,4,2,f32,FMA4)
+SMALL_KERNEL(ACC_A2,nml_small_avx2_wide,float,d4,u4,f4,4,2,f32,FMA4)
 KV_KERNEL(ACC_A2,nml_kv_avx2_residual,double,d4,u4,d4,4,2,f64,FMA4)
+SMALL_KERNEL(ACC_A2,nml_small_avx2_residual,double,d4,u4,d4,4,2,f64,FMA4)
 KV_KERNEL(ACC_A5,nml_kv_avx512_wide,float,d8,u8,f8,8,4,f32,FMA8)
+SMALL_KERNEL(ACC_A5,nml_small_avx512_wide,float,d8,u8,f8,8,4,f32,FMA8)
 KV_KERNEL(ACC_A5,nml_kv_avx512_residual,double,d8,u8,d8,8,4,f64,FMA8)
+SMALL_KERNEL(ACC_A5,nml_small_avx512_residual,double,d8,u8,d8,8,4,f64,FMA8)
 #elif defined(__aarch64__)
 KV_KERNEL(,nml_kv_neon_wide,float,d2,u2,f2,2,4,f32,FMA2)
+SMALL_KERNEL(,nml_small_neon_wide,float,d2,u2,f2,2,4,f32,FMA2)
 KV_KERNEL(,nml_kv_neon_residual,double,d2,u2,d2,2,4,f64,FMA2)
+SMALL_KERNEL(,nml_small_neon_residual,double,d2,u2,d2,2,4,f64,FMA2)
 #endif
 
 /* Row-local LayerNorm: two-component binary64 arithmetic, no heap scratch.

@@ -1626,7 +1626,7 @@ def summarize_pool(path):
 
 ARMS69=("tgvLegacy","adaptive68","tgvBlocked","tgvParallel","tgvAdaptive","tgvAdaptive")
 
-def validate_task_trials(row):
+def validate_task_trials(row,stable=False):
     """Replay the bounded vote from actual, unsmoothed warm and sample times."""
     raw=row["trials"]
     if row["schedule"]!="otpSettled":
@@ -1635,14 +1635,19 @@ def validate_task_trials(row):
     limit=int(row["limit"])
     budget=list(dict.fromkeys([1,2,min(4,limit),limit]))
     observed=[tuple(map(int,item.split("/"))) for item in raw.split("|")]
-    assert len(observed)==int(row["completed"])==4*len(budget)
-    expected=budget+budget[::-1]+budget+budget[::-1]
+    rounds=7 if stable else 4
+    assert len(observed)==int(row["completed"])==rounds*len(budget)
+    expected=[t for i in range(rounds) for t in (budget if i%2==0 else budget[::-1])]
     assert [t for t,_ in observed]==expected and all(ns>0 for _,ns in observed)
     samples={t:[ns for tasks,ns in observed[len(budget):] if tasks==t] for t in budget}
-    best=1
-    for t in budget[1:]:
+    work=int(row["k"])*int(row["n"])
+    best=min(limit,1 if work<393216 else 2 if work<786432 else 4) if stable else 1
+    for t in budget:
+        if t==best:continue
         votes=sum(a*1.07<b for a,b in zip(samples[t],samples[best]))
-        if votes>=2 and statistics.median(samples[t])*1.07<statistics.median(samples[best]):
+        if votes>=(5 if stable else 2) and all(
+            statistics.median(samples[t][j:j+3])*1.07<statistics.median(samples[best][j:j+3])
+            for j in range(0,rounds-1,3)):
             best=t
     assert best==int(row["tile_tasks"])
     return [dict(tasks=t,warmup_ns=observed[i][1],samples_ns=samples[t]) for i,t in enumerate(budget)]
@@ -1943,9 +1948,206 @@ def summarize_lot67(path, mode, gemv=False, lot69=False):
                     samples=sum(map(len,groups.values())),scope=scope,geometries=rows)
     return dict(schema=1,mode=mode,seed=int(seed),samples=len(rows)*4*reps,scope=scope,geometries=rows)
 
+def summarize70(path, mode, backend_path, seed):
+    """Treat the executable's ISA inventory as part of the expected grid."""
+    backends=Path(backend_path).read_text().splitlines()
+    assert backends and backends[0]=="backendAuto" and len(set(backends))==len(backends)
+    assert set(backends)<=set(["backendAuto","backendAvx2","backendAvx512","backendNeon"])
+    with Path(path).open(newline="") as src:
+        data=list(csv.DictReader(src))
+    assert data and all(int(r["seed"])==seed and None not in r and None not in r.values() for r in data)
+    if mode=="micro":
+        groups=micro70(data,backends[1:] or backends)
+    else:
+        groups=sessions70(data,backends,mode=="stability")
+    result=dict(schema=1,mode=mode,seed=seed,backends=backends,samples=len(data),
+                scope="Median paired lot 69 time divided by stable time. Cold means first use of the policy key in this process. No timer for validation or output serialization.",
+                geometries=groups)
+    if mode=="stability":
+        result["restarts"]=restart_summary70(groups)
+    return result
+
+
+def restart_summary70(groups):
+    # Repetitions within one process reuse the decision. Compare only
+    # independent process starts, separating ISA changes from task changes.
+    fields=("backend","dtype","accurate","prefix")
+    by_key=defaultdict(list)
+    for group in groups:
+        by_key[tuple(group[k] for k in fields)].append(group)
+    rows=[]
+    for key,starts in sorted(by_key.items()):
+        assert sorted(x["restart"] for x in starts)==[0,1,2]
+        row=dict(zip(fields,key))
+        for arm,label in enumerate(("lot69","stable")):
+            choices=[[tuple(map(int,c.split("/")[:2])) for c in x["last"][arm].split("|")]
+                     for x in starts]
+            tasks={tuple(t for _,t in choice) for choice in choices}
+            isas={tuple(i for i,_ in choice) for choice in choices}
+            pairs=[(x,y) for i,a in enumerate(choices) for b in choices[i+1:]
+                   for x,y in zip(a,b) if x[0]==y[0]]
+            row[label]=dict(task_patterns=len(tasks),isa_patterns=len(isas),
+                            matched_isa_calls=len(pairs),
+                            changed_tasks=sum(x[1]!=y[1] for x,y in pairs))
+        for name in ("first","decode_per_token","total"):
+            ms=[x["metrics"][name] for x in starts]
+            row[name]=dict(median_warm_over_lot69=statistics.median(m["over_lot69"] for m in ms),
+                           median_cold_over_lot69=statistics.median(
+                               m["first_pass_ms"][0]/m["first_pass_ms"][1] for m in ms))
+        rows.append(row)
+    return rows
+
+
+def micro70(rows,backends):
+    small=[(7,64),(8,7),(8,8),(9,9),(16,15),(16,16),(31,17),(32,32),(63,31),
+           (64,32),(64,63),(64,64),(96,63),(127,64),(128,63),(128,64),(128,65),
+           (129,64),(63,129),(15,257),(127,129),(128,128)]
+    large=[(512,256),(512,512),(512,768),(768,512),(768,768),(1024,1024),(2048,2048)]
+    keys=("dtype","threads","backend","k","n","accurate")
+    groups=defaultdict(dict)
+    for r in rows:
+        t,k,n,acc,arm,rep,pos,iters,ns,native,scalar,dense,kv,tasks,limit,steps=(
+            int(r[x]) for x in ("threads","k","n","accurate","arm","rep","position","iters",
+            "elapsed_ns","native_cells","scalar_cells","small_cells","kv64_cells","tile_tasks","limit","completed"))
+        tag=(r["dtype"],t,r["backend"],k,n,acc)
+        assert (arm,rep) not in groups[tag] and pos in (0,1)
+        assert arm==(pos+int(r["seed"])+rep)%2 and ns>0
+        assert iters==(min(128,max(1,32768//(k*n))) if t==1 else 1)
+        assert 0<=native<=n and native+scalar==n and 0<=tasks<=t
+        isa={"backendAvx2":"isaAvx2Fma","backendAvx512":"isaAvx512Fma","backendNeon":"isaNeon"}.get(r["backend"])
+        eligible=bool(isa and acc and k>=8 and n>=8 and k*n<16384)
+        assert dense==(n if arm==1 and eligible and (k,n)!=(128,64) else 0)
+        assert kv==(64 if eligible and (k,n)==(128,64) else 0)
+        if dense or kv or (isa and k*n>=16384):
+            assert r["isa"]==isa and native==n and tasks>=1
+        if acc and k*n<8192 and not dense:assert native==tasks==0
+        if k*n<=131072 or t==1:assert tasks<=1
+        if isa and t>1 and k*n>131072:
+            assert r["schedule"]=="otpSettled" and 1<=tasks<=limit<=t
+        else:
+            assert r["schedule"]=="otpBypass" and steps==limit==0
+        if rep!=0:assert not r["trials"]
+        groups[tag][arm,rep]=r
+    expected={(dt,t,be,k,n,acc) for dt in ("f32","f64") for t in (1,2,4,8)
+              for be in backends for k,n in (small if t==1 else large) for acc in (0,1)}
+    assert set(groups)==expected
+    result=[]
+    for tag,group in sorted(groups.items()):
+        assert set(group)=={(a,r) for a in range(2) for r in range(8)}
+        receipts=[]
+        for a in range(2):
+            cols=("isa","tile_tasks","native_cells","scalar_cells","small_cells","kv64_cells","schedule","limit","completed")
+            states={tuple(group[a,r][c] for c in cols) for r in range(8)}
+            assert len(states)==1
+            receipt=dict(zip(cols,states.pop()))
+            receipt["trials"]=validate_task_trials(group[a,0],stable=bool(a))
+            receipts.append(receipt)
+        def ns(a,r):
+            row=group[a,r]
+            return int(row["elapsed_ns"])/int(row["iters"])
+        ratios=[ns(0,r)/ns(1,r) for r in range(8)]
+        result.append(dict(zip(keys,tag),receipts=receipts,
+            median_ns=[statistics.median(ns(a,r) for r in range(8)) for a in range(2)],
+            over_lot69=statistics.median(ratios),wins=sum(x>1 for x in ratios)))
+    return result
+
+
+def sessions70(rows,backends,focus):
+    keys=("dtype","width","accurate","prefill_threads","decode_threads","prefix","tokens","backend","restart")
+    policies=["geLot69","geStable","geLocalFixed","geSplitFixed","geSplitTuned","geStable"]
+    order=[0,1,5,2,4,3] if focus else [0,1]
+    groups=defaultdict(dict)
+    for row in rows:
+        def v(key):return int(row[key])
+        tag=tuple(row[k] if k in ("dtype","backend") else v(k) for k in keys)
+        arm,rep,pos=v("arm"),v("rep"),v("position")
+        assert (arm,rep) not in groups[tag] and 0<=pos<len(order)
+        expected=((order[pos]+rep+v("restart")+v("seed"))%len(order) if rep else
+                  (pos+v("restart")+v("seed")//2)%2 if pos<2 else pos)
+        assert arm==expected and row["policy"]==policies[arm]
+        assert all(v(k)>0 for k in ("prefill_ns","first_ns","next19_ns","tail_ns","prefill_allocs","decode_allocs"))
+        for stage in ("first","twentieth","last"):
+            raw=row[stage].split("|")
+            assert len(raw)==13
+            for j,item in enumerate(raw):
+                isa,tasks,ip,phase,steps=map(int,item.split("/"))
+                assert 0<=isa<=4 and 0<=tasks<=v("decode_threads") and 0<=steps<=28
+                assert ip in range(4) and phase in range(4)
+                if stage!="first" or rep:
+                    assert ip in (0,3) and phase in (0,3)
+                    assert (steps==0 if phase==0 else steps in
+                            ((14,21,28) if arm in (1,5) else (8,12,16)))
+                fixed={"backendAvx2":1,"backendAvx512":2,"backendNeon":3}.get(row["backend"])
+                if fixed:assert isa==fixed and ip==0
+                if isa and focus:
+                    if j in (1,2,7,8):
+                        if arm in (1,5):
+                            assert tasks in (1,2)
+                            if rep or stage!="first":assert phase==3 and steps==14
+                        else:assert tasks==(2 if arm in (3,4) else 1)
+                    elif arm in (2,3) and j!=12:
+                        assert tasks==2
+        assert row["twentieth"]==row["last"]
+        if rep:assert row["first"]==row["last"]
+        groups[tag][arm,rep]=row
+    if focus:
+        expected={(dt,512,acc,2,2,prefix,24,be,start) for dt,acc in (("f32",1),("f64",0))
+                  for prefix in (8,32) for be in backends for start in range(3)}
+    else:
+        expected={(dt,w,acc,p,d,32,96,"backendAuto",0) for dt in ("f32","f64")
+                  for w in (128,256,512,768) for acc in (0,1)
+                  for p,d in ((1,1),(2,2),(4,4),(8,2),(8,4),(8,8))}
+    assert set(groups)==expected
+    result=[]
+    for tag,g in sorted(groups.items()):
+        reps=range(1,7 if focus else 5)
+        arms=range(len(order))
+        assert set(g)=={(a,r) for a in arms for r in [0,*reps] if (a,r)!=(5,0)}
+        assert len({(r["prefill_allocs"],r["decode_allocs"]) for r in g.values()})==1
+        for a in arms:
+            assert len({g[a,r]["last"] for r in reps})==1
+            if a!=5:assert g[a,0]["last"]==g[a,1]["last"]
+        if focus:
+            assert g[5,1]["last"]==g[1,1]["last"]
+            # Matched Q, output, up/down and head choices for each K/V ablation.
+            for local,split in [(0,4),(2,3)]:
+                x,y=[g[a,1]["last"].split("|") for a in (local,split)]
+                for j in range(13):
+                    if j not in (1,2,7,8):assert x[j]==y[j]
+                    else:assert x[j].split("/")[0]==y[j].split("/")[0]
+        def duration(a,r,metric):
+            row=g[a,r]
+            pre,first,next19,tail=(int(row[k]) for k in ("prefill_ns","first_ns","next19_ns","tail_ns"))
+            count=int(row["tokens"])
+            return dict(prefill=pre,first=first,first20=first+next19,tail_per_token=tail/(count-20),
+                        decode_per_token=(first+next19+tail)/count,
+                        total=pre+first+next19+tail)[metric]/1e6
+        metrics={}
+        for metric in ("prefill","first","first20","tail_per_token","decode_per_token","total"):
+            def ms(a,r):return duration(a,r,metric)
+            def stable(r):return (ms(1,r)+ms(5,r))/2 if focus else ms(1,r)
+            ratios=[ms(0,r)/stable(r) for r in reps]
+            values=dict(first_pass_ms=[ms(a,0) for a in (0,1)],
+                        warm_ms=[statistics.median(ms(a,r) for r in reps) for a in arms],
+                        over_lot69=statistics.median(ratios),wins=sum(x>1 for x in ratios))
+            if focus:
+                values.update(replica_abs_log=statistics.median(abs(math.log(ms(1,r)/ms(5,r))) for r in reps),
+                              split_over_local_fixed=statistics.median(ms(2,r)/ms(3,r) for r in reps),
+                              split_over_local_tuned=statistics.median(ms(0,r)/ms(4,r) for r in reps))
+            metrics[metric]=values
+        result.append(dict(zip(keys,tag),repetitions=len(reps),metrics=metrics,
+                     policies=policies[:len(order)],last=[g[a,1]["last"] for a in arms]))
+    return result
+
+
 if __name__=="__main__":
-    if not __debug__ and any(arg.startswith(("--lot68-","--lot69-","--lot64-lm")) for arg in sys.argv):
+    if not __debug__ and any(arg.startswith(("--lot68-","--lot69-","--lot70-","--lot64-lm")) for arg in sys.argv):
         raise RuntimeError("Enable Python assertions for receipt validation")
+    if len(sys.argv)>3 and sys.argv[3].startswith("--lot70-"):
+        assert len(sys.argv)==6 and sys.argv[3] in ("--lot70-micro","--lot70-stability","--lot70-long")
+        summary=summarize70(sys.argv[1],sys.argv[3][8:],sys.argv[4],int(sys.argv[5]))
+        Path(sys.argv[2]).write_text(json.dumps(summary,indent=2)+"\n")
+        sys.exit(0)
     report=((lambda path:summarize_lot64(path,"loss69")) if sys.argv[3:]==["--lot69-loss"] else
             summarize_pool if sys.argv[3:] in (["--lot68-pool"],["--lot69-pool"]) else
             (lambda path:summarize_gemv(path,lot69=True)) if sys.argv[3:]==["--lot69-gemv"] else

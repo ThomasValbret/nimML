@@ -1,5 +1,5 @@
 ## Isolated ISA-specific ordered contraction kernels. No global ISA flags.
-## Contract: validated complete groups; writes finite lanes only; return
+## Contract: validated complete groups or bounded masked tails; writes finite lanes only; return
 ## successful lane bitset so caller can replay exceptional lanes exactly.
 import ../dispatch
 import std/[monotimes,times,hashes]
@@ -200,6 +200,33 @@ proc kv64Dispatch*(wide:bool; requested:CpuIsa):Kv64Kernel =
         return (if wide:nml_kv_neon_residual else:nml_kv_neon_wide)
   nil
 
+type SmallGemvKernel* = proc(dst,x,w:pointer;depth,pitch,count:cint):uint64 {.cdecl,gcsafe,raises:[].}
+
+when (defined(amd64) or defined(arm64) or defined(aarch64)) and (defined(gcc) or defined(clang)):
+  template smallDeclaration(name:untyped) =
+    proc name(dst,x,w:pointer;depth,pitch,count:cint):uint64 {.importc,cdecl,gcsafe,raises:[].}
+  when defined(amd64):
+    smallDeclaration(nml_small_avx2_wide)
+    smallDeclaration(nml_small_avx2_residual)
+    smallDeclaration(nml_small_avx512_wide)
+    smallDeclaration(nml_small_avx512_residual)
+  else:
+    smallDeclaration(nml_small_neon_wide)
+    smallDeclaration(nml_small_neon_residual)
+
+proc smallGemvDispatch*(wide:bool; requested:CpuIsa):SmallGemvKernel =
+  ## One dense strip of 1..64 outputs. Caller bounds depth * pitch below 16,384.
+  when not defined(nimmlForceScalar) and (defined(gcc) or defined(clang)):
+    when defined(amd64):
+      case cachedKernelIsa(requested)
+      of isaAvx512Fma: return (if wide:nml_small_avx512_residual else:nml_small_avx512_wide)
+      of isaAvx2Fma: return (if wide:nml_small_avx2_residual else:nml_small_avx2_wide)
+      else: discard
+    elif defined(arm64) or defined(aarch64):
+      if cachedKernelIsa(requested)==isaNeon:
+        return (if wide:nml_small_neon_residual else:nml_small_neon_wide)
+  nil
+
 # Online tuning of real calls. Each initiating thread owns a bounded cache;
 # no allocation, locks, synthetic work, user-data inspection or extra VJP.
 # Exact keys avoid conflating different tails, masks or scheduling policies.
@@ -331,11 +358,12 @@ type
     used,busy:bool
     key:OrderedTuneKey
     step,failures,chosen:int
-    samples:array[4,array[3,int64]]
+    samples:array[4,array[6,int64]]
   GemvTaskTrial* = object
     tasks*:int
     stats*:GemvTaskStats
-    slot,index,count:int
+    slot,index,count,initial:int
+    stable:bool
     started:MonoTime
 
 const taskSlots=256
@@ -345,7 +373,23 @@ func candidate(index,limit:int):int {.inline.} =
   # Always try the actual cap, including non-power-of-two budgets.
   if index==3:limit else:min(1 shl index,limit)
 
-proc beginGemvTasks*(key:OrderedTuneKey; limit,initial:int):GemvTaskTrial =
+func sustainedTaskGain*(challenger,incumbent:array[6,int64]):bool =
+  ## Two independent time windows must agree. A single descheduled call
+  ## cannot move the choice, nor can a burst of three fast calls.
+  var votes=0
+  for start in [0,3]:
+    let test=median3([challenger[start],challenger[start+1],challenger[start+2]])
+    let base=median3([incumbent[start],incumbent[start+1],incumbent[start+2]])
+    if float64(test)*1.07>=float64(base):return false
+    for i in start..start+2:
+      if challenger[i]<=0 or incumbent[i]<=0:return false
+      if float64(challenger[i])*1.07<float64(incumbent[i]):inc votes
+  votes>=5
+
+proc beginGemvTasks*(key:OrderedTuneKey; limit,initial:int; stable=true):GemvTaskTrial =
+  # Caller separates the policy and workload in the cache key.
+  result.stable=stable
+  result.initial=initial
   result.tasks=initial
   result.stats.limit=limit
   if limit<=1:return
@@ -372,8 +416,8 @@ proc beginGemvTasks*(key:OrderedTuneKey; limit,initial:int):GemvTaskTrial =
       result.stats.phase=otpSettled
       return
     let count=if limit<=2:2 elif limit<=4:3 else:4
-    # Warm each candidate once. Alternate direction for the measured
-    # rounds, so the larger budget does not always run after the smaller.
+    # Six measured rounds in forward / reverse pairs. Each candidate
+    # sees both orders three times, even for an odd number of candidates.
     let turn=e.step div count
     let pos=e.step mod count
     result.index=if turn mod 2==0:pos else:count-1-pos
@@ -408,14 +452,24 @@ proc finishGemvTasks*(t:var GemvTaskTrial; successful:bool):GemvTaskStats =
   if turn>0:e.samples[t.index][turn-1]=ns
   inc e.step
   result.completed=e.step
-  if e.step==4*t.count:
+  if e.step==(if t.stable:7 else:4)*t.count:
     var best=0
-    for i in 1..<t.count:
-      var votes=0
-      for j in 0..2:
-        if float64(e.samples[i][j])*1.07<float64(e.samples[best][j]):inc votes
-      if votes>=2 and float64(median3(e.samples[i]))*1.07<float64(median3(e.samples[best])):
-        best=i
+    if t.stable:
+      # Start with the same prior used during ISA selection. Both a
+      # downshift and an upshift must justify replacing it.
+      for i in 0..<t.count:
+        if candidate(i,t.stats.limit)==t.initial:best=i
+      for i in 0..<t.count:
+        if i!=best and sustainedTaskGain(e.samples[i],e.samples[best]):best=i
+    else:
+      # Historical three-round vote, for paired benchmark builds only.
+      template med(i:int):int64 =
+        median3([e.samples[i][0],e.samples[i][1],e.samples[i][2]])
+      for i in 1..<t.count:
+        var votes=0
+        for j in 0..2:
+          if float64(e.samples[i][j])*1.07<float64(e.samples[best][j]):inc votes
+        if votes>=2 and float64(med(i))*1.07<float64(med(best)):best=i
     e.chosen=candidate(best,t.stats.limit)
     result.chosen=e.chosen
 

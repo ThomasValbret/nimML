@@ -4,6 +4,7 @@ import nimml/nn/typed_transformer
 import nimml/optim/typed_optimizer
 import nimml/runtime/execution_context
 import nimml/backend/dispatch
+import nimml/parallel/pool
 import nimml/backend/precision/[ordered_attention,ordered_contract]
 import nimml/ops/[typed_attention,typed_reduce]
 
@@ -627,7 +628,14 @@ proc gemvLanguageParity[F:SomeFloat](_:typedesc[F]) =
       let a=model(tgvLegacy,accurate)
       let b=model(tgvAdaptive,accurate)
       let x=newTypedGenerationSession(a,16,pageSize=2)
-      let y=newTypedGenerationSession(b,16,pageSize=2)
+      reject:discard newTypedGenerationSession(b,16,prefillThreads= -1)
+      reject:discard newTypedGenerationSession(b,16,decodeThreads= -1)
+      let y=newTypedGenerationSession(b,16,pageSize=2,prefillThreads=3,decodeThreads=1)
+      withThreadBudget(2):
+        reject:discard y.appendTypedTokens([vocab])
+        doAssert threadBudgetLimit()==2 and y.sessionStats.tokens==0
+        reject:discard y.appendTypedTokens([1,vocab])
+        doAssert threadBudgetLimit()==2 and y.sessionStats.tokens==0
       exact(x.appendTypedTokens([2,4,6]),y.appendTypedTokens([2,4,6]))
       for tok in [7,11,0,130]:
         let reference=x.appendTypedTokens([tok])
@@ -636,10 +644,11 @@ proc gemvLanguageParity[F:SomeFloat](_:typedesc[F]) =
         when defined(nimmlForwardProfile):
           let phases=lastTypedForwardProfile()
           if phases[pfFfIn].nativeCalls>0:
-            doAssert phases[pfFfIn].blockedCells>0 and phases[pfFfIn].tileTasks in 1..4
+            doAssert phases[pfFfIn].blockedCells>0 and phases[pfFfIn].tileTasks==1
             doAssert phases[pfQkv].blockedCells==2*d
             doAssert phases[pfQkv].kv64Cells==(if accurate:d else:0)
             doAssert phases[pfHead].blockedCells==0
+      doAssert threadBudgetLimit()==0
       doAssert x.sessionTokens==y.sessionTokens
       let ids=tokenIds([1,1],[9])
       let target=tokenIds([1,1],[3])

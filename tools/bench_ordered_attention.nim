@@ -240,6 +240,142 @@ proc budgets69(seed:int):seq[int] =
 proc label69(arm:int):string =
   if arm==1:"adaptive68" else: $arms69[arm]
 
+when defined(nimmlLot70Bench):
+  const micro70 = [(7,64),(8,7),(8,8),(9,9),(16,15),(16,16),(31,17),(32,32),
+    (63,31),(64,32),(64,63),(64,64),(96,63),(127,64),(128,63),(128,64),
+    (128,65),(129,64),(63,129),(15,257),(127,129),(128,128)]
+  const tasks70 = [(512,256),(512,512),(512,768),(768,512),(768,768),
+    (1024,1024),(2048,2048)]
+
+  proc benchMicro70[F:SomeFloat](seed,budget:int;_:typedesc[F]) =
+    const dtype=when F is float64:"f64" else:"f32"
+    var backends=pairedBackends()
+    if backends.len>1:backends.delete(0)
+    for be in backends:
+      let ctx=newExecutionContext(threads=budget,backend=be)
+      withContext(ctx):
+        let shapes=if budget==1: @micro70 else: @tasks70
+        for (k,n) in shapes:
+          let x=patterned([1,k],seed,F)
+          let w=patterned([k,n],seed+3,F)
+          for accurate in [false,true]:
+            template compute(policy:TypedGemvPolicy):untyped =
+              (if accurate:matmulProductAccurate(x,w,policy)
+               else:matmulAs(x,w,F,F,F,policy))
+            let refY=compute(tgvLegacy)
+            var traces:array[2,string]
+            # One warm call per candidate then 3 or 6 balanced rounds.
+            # Persist every timed candidate for an independent vote replay.
+            if budget>1 and k*n>131072:
+              for i in 0..<28:
+                for arm in 0..1:
+                  gemvExperiment=if arm==0:geLot69 else:geStable
+                  let y=compute(tgvAdaptive)
+                  exactNormBits(y,refY)
+                  let st=lastTypedContractionStats()
+                  if st.scheduling.phase in {otpWarmup,otpSample}:
+                    if traces[arm].len>0:traces[arm].add("|")
+                    traces[arm].add($st.tileTasks & "/" & $st.scheduling.elapsedNs)
+            let iters=if budget==1:min(128,max(1,32768 div (k*n))) else:1
+            for rep in -2..<8:
+              for pos in 0..1:
+                let arm=(pos+seed+rep+2) mod 2
+                gemvExperiment=if arm==0:geLot69 else:geStable
+                var y:TensorOf[F]
+                resetTensorAllocationCount()
+                let start=getMonoTime()
+                for it in 0..<iters:y=compute(tgvAdaptive)
+                let ns=(getMonoTime()-start).inNanoseconds
+                let st=lastTypedContractionStats()
+                doAssert tensorAllocationCount()==iters
+                doAssert st.replayedCells==0 and st.nativeCells+st.scalarCells==n
+                doAssert st.scheduling.phase in {otpBypass,otpSettled}
+                exactNormBits(y,refY)
+                if rep>=0:
+                  echo seed,",",dtype,",",budget,",",be,",",k,",",n,",",ord(accurate),",",arm,
+                    ",",rep,",",pos,",",iters,",",ns,",",st.isa,",",st.nativeCells,",",
+                    st.scalarCells,",",st.smallCells,",",st.kv64Cells,",",st.tileTasks,",",
+                    st.scheduling.phase,",",st.scheduling.limit,",",st.scheduling.completed,",",
+                    (if rep==0:traces[arm] else:"")
+      ctx.shutdown()
+
+  proc benchSessions70[F:SomeFloat](model:TypedLanguageModel[F];seed,d:int;
+      accurate:bool;input:seq[int]) =
+    # One fresh process per (backend, dtype, budgets, width, prefix, start).
+    # All arms reuse immutable weights and each repetition has its own KV.
+    const dtype=when F is float64:"f64" else:"f32"
+    let pre=parseInt(paramStr(6))
+    let dec=parseInt(paramStr(7))
+    let prefix=parseInt(paramStr(8))
+    let tokens=parseInt(paramStr(9))
+    let be=parseEnum[BackendKind](paramStr(10))
+    let restart=parseInt(paramStr(11))
+    let focus=tokens==24
+    let arms=if focus: @[geLot69,geStable,geLocalFixed,geSplitFixed,geSplitTuned,geStable]
+             else: @[geLot69,geStable]
+    doAssert be in pairedBackends() and tokens in [24,96] and prefix in [8,32]
+    doAssert not focus or (d==512 and pre==2 and dec==2)
+    doAssert pre in [1,2,4,8] and dec in [1,2,4,8]
+    let ctx=newExecutionContext(threads=max(pre,dec),backend=be,memoryLimit=128*1024*1024)
+    var refPrefill:TensorOf[F]
+    var refLogits:array[96,TensorOf[F]]
+    withContext(ctx):
+      for rep in 0..(if focus:6 else:4):
+        for pos in 0..<arms.len:
+          let base=if focus:order69[pos] else:pos
+          # Each primary arm starts with an empty tuner for this workload.
+          # Fixed and split controls reuse the corresponding warmed keys.
+          let arm=if rep!=0:(base+rep+restart+seed) mod arms.len
+                  elif pos<2:(pos+restart+seed div 2) mod 2
+                  else:pos
+          if rep==0 and arm==5:continue
+          gemvExperiment=arms[arm]
+          let sess=newTypedGenerationSession(model,input.len,pageSize=8,
+            prefillThreads=pre,decodeThreads=dec)
+          var logits:array[96,TensorOf[F]]
+          var times:array[3,int64]
+          var ends:array[3,array[13,GemvDecision]]
+          resetTensorAllocationCount()
+          let begin=getMonoTime()
+          let pf=sess.appendTypedTokens(input[0..<prefix])
+          let pfNs=(getMonoTime()-begin).inNanoseconds
+          let pfAlloc=tensorAllocationCount()
+          resetTensorAllocationCount()
+          var first=0
+          for phase,stop in [1,20,tokens]:
+            let start=getMonoTime()
+            for i in first..<stop:
+              gemvDecisionCount=0
+              logits[i]=sess.appendTypedTokens([input[prefix+i]])
+            times[phase]=(getMonoTime()-start).inNanoseconds
+            doAssert gemvDecisionCount==13
+            ends[phase]=gemvDecisions
+            first=stop
+          let allocations=tensorAllocationCount()
+          doAssert sess.sessionStats.tokens==prefix+tokens
+          if refPrefill==nil:
+            refPrefill=pf
+            refLogits=logits
+          else:
+            exactNormBits(pf,refPrefill)
+            for i in 0..<tokens:exactNormBits(logits[i],refLogits[i])
+          # Materialize receipts outside timed regions, not in another process.
+          var decisions:array[3,string]
+          for phase in 0..2:
+            for j,item in ends[phase]:
+              if j>0:decisions[phase].add("|")
+              decisions[phase].add($ord(item.isa) & "/" & $item.tasks & "/" &
+                $ord(item.isaPhase) & "/" & $ord(item.phase) & "/" & $item.steps)
+              doAssert item.tasks<=dec
+              if phase>0:doAssert item.phase in {otpBypass,otpSettled} and
+                item.isaPhase in {otpBypass,otpSettled}
+          echo seed,",",dtype,",",d,",",ord(accurate),",",pre,",",dec,",",prefix,",",tokens,
+            ",",be,",",restart,",",rep,",",pos,",",arm,",",gemvExperiment,",",pfNs,",",
+            times[0],",",times[1],",",times[2],",",pfAlloc,",",allocations,",",
+            decisions[0],",",decisions[1],",",decisions[2]
+    ctx.shutdown()
+    gemvExperiment=geStable
+
 proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototype=false;
     decodeSmall=false;decodeWidth=256;decodeSeed=17;compareNormIsa=false;compareNormRows=false;
     compareGemv=false;gemvAccurate=false;lot69=false) =
@@ -247,7 +383,7 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
   # high-precision reference on this synthetic model.
   let d=if decodeSmall:decodeWidth else:256
   let hidden=d*3 div 2;const vocab=128
-  let n=if not decodeSmall:32 elif compareNormRows:132 elif compareNormIsa and d<=128:136 else:64
+  let n=if defined(nimmlLot70Bench):128 elif not decodeSmall:32 elif compareNormRows:132 elif compareNormIsa and d<=128:136 else:64
   const dtype=(when F is float64:"f64" else:"f32")
   const policies=[tgpRounded,tgpAffineOnly,tgpNormOnly,tgpAccurate,tgpNormResidual,tgpAccurateResidual]
   proc build(policy:TypedGradientProducts;accurateForward=false;accurateNorm=false;legacyNorm=false;preferNarrow=false;extendRows=false;gemv=tgvLegacy):TypedLanguageModel[F] =
@@ -275,6 +411,12 @@ proc benchLanguage[F:SomeFloat](_:typedesc[F];forwardPrototype=false;normPrototy
   var input,target:seq[int]
   for i in 0..<n:input.add((i*17+3) mod vocab);target.add((i*13+1) mod vocab)
   let ids=tokenIds([1,n],input);let labels=tokenIds([1,n],target)
+  when defined(nimmlLot70Bench):
+    if paramStr(1)=="--lot70-session":
+      let model=build(tgpAccurateResidual,accurateForward=gemvAccurate,
+        accurateNorm=true,gemv=tgvAdaptive)
+      benchSessions70(model,decodeSeed,d,gemvAccurate,input)
+      return
   if compareNormRows or compareGemv:
     # Exact lot66 row admission versus extended SIMD, same default ISA,
     # weights and cache. Uninstrumented timings and phase attribution use
@@ -1170,6 +1312,32 @@ proc benchPool(seed:int) =
         for i in 0..<threads:doAssert marks[i][0]==(rep+3)*iters
         if rep>=0:echo seed,",",threads,",",rep,",",iters,",",ns
     ctx.shutdown()
+
+when defined(nimmlLot70Bench):
+  if paramCount()==1 and paramStr(1)=="--lot70-backends":
+    for be in pairedBackends():echo be
+  elif paramCount()==2 and paramStr(1)=="--lot70-pool":
+    echo "seed,threads,rep,iters,elapsed_ns"
+    benchPool(parseInt(paramStr(2)))
+  elif paramCount()==3 and paramStr(1)=="--lot70-micro":
+    let seed=parseInt(paramStr(2))
+    let budget=parseInt(paramStr(3))
+    doAssert budget in [1,2,4,8]
+    benchMicro70(seed,budget,float32)
+    benchMicro70(seed,budget,float64)
+  elif paramCount()==11 and paramStr(1)=="--lot70-session":
+    let seed=parseInt(paramStr(2))
+    let width=parseInt(paramStr(3))
+    let accurate=parseInt(paramStr(5))==1
+    doAssert width in [128,256,512,768] and paramStr(5) in ["0","1"]
+    case paramStr(4)
+    of "f32":benchLanguage(float32,decodeSmall=true,decodeWidth=width,
+      decodeSeed=seed,gemvAccurate=accurate)
+    of "f64":benchLanguage(float64,decodeSmall=true,decodeWidth=width,
+      decodeSeed=seed,gemvAccurate=accurate)
+    else:quit("invalid dtype",2)
+  else:quit("invalid lot 70 mode",2)
+  if paramCount()>0:quit(0)
 
 if (paramCount()==2 and paramStr(1)=="--lot68-gemv") or
     (paramCount()==3 and paramStr(1)=="--lot69-gemv"):

@@ -808,7 +808,9 @@ proc smallGemvParity[F:SomeFloat](_:typedesc[F]) =
   for be in [backendAuto,backendAvx2,backendAvx512,backendNeon]:
     if be!=backendAuto and resolveBackend(be)==isaScalar:continue
     let ctx=newExecutionContext(threads=8,backend=be)
-    for (k,n) in [(127,64),(128,63),(128,64),(128,65),(129,64),(64,128),(89,93)]:
+    for (k,n) in [(7,64),(8,7),(8,8),(9,9),(16,15),(31,17),(63,31),(64,32),
+                  (127,64),(128,63),(128,64),(128,65),(129,64),(64,128),(89,93),
+                  (63,129),(15,131),(15,257),(8,2047)]:
       let xb=emptyOf[F]([k+1])
       let x=unsafeTensorOf(xb.unsafeStorage,[1,k],[k,1],1)
       let wb=emptyOf[F]([k*n+1])
@@ -843,9 +845,16 @@ proc smallGemvParity[F:SomeFloat](_:typedesc[F]) =
               let st=lastTypedContractionStats()
               doAssert tensorAllocationCount()==1 and st.nativeCells+st.scalarCells==n
               doAssert st.tileTasks<=1 and st.scheduling.phase==otpBypass
-              let admitted=policy in {tgvBlocked,tgvAdaptive} and k*n>=8192 and
+              let dense=accurate and k>=8 and n>=8
+              let admitted=policy in {tgvBlocked,tgvAdaptive} and
+                (dense or (k*n>=8192 and n>=32)) and
                 strictTileDispatch(F is float64,accurate,ctx.isa).kernel!=nil
               doAssert (st.kv64Cells==64)==(admitted and accurate and k==128 and n==64)
+              if admitted and dense and (k!=128 or n!=64):
+                doAssert st.smallCells==n and st.blockedCells==n
+                doAssert st.scalarCells==st.replayedCells
+                if special:doAssert st.replayedCells>=3
+              else:doAssert st.smallCells==0
               if admitted:
                 doAssert st.nativeCells>0 and st.tileTasks==1
                 if k==128 and n==64:
@@ -875,7 +884,7 @@ proc adaptiveTasks[F:SomeFloat](_:typedesc[F]) =
           withThreadBudget(budget):
             var settled=0
             var seen:set[1..8]
-            for i in 0..(if parallel and budget>1:26 else:0):
+            for i in 0..(if parallel and budget>1:40 else:0):
               let y=matmulProductAccurate(x,w,tgvAdaptive)
               let st=lastTypedContractionStats()
               doAssert st.tileTasks<=budget
@@ -887,6 +896,8 @@ proc adaptiveTasks[F:SomeFloat](_:typedesc[F]) =
                 seen.incl(st.tileTasks)
               if st.scheduling.phase==otpSettled:
                 doAssert st.tileTasks==st.scheduling.chosen
+                let cap=st.scheduling.limit
+                doAssert st.scheduling.completed==7*(if cap==2:2 elif cap<=4:3 else:4)
                 if settled!=0:doAssert settled==st.tileTasks
                 settled=st.tileTasks
               for j in 0..<n:doAssert y.basePtr[j]==F(512)
@@ -911,3 +922,59 @@ smallGemvParity(float32)
 smallGemvParity(float64)
 adaptiveTasks(float32)
 adaptiveTasks(float64)
+
+
+block stableTaskVote:
+  const base=[100'i64,100,100,100,100,100]
+  doAssert sustainedTaskGain([80'i64,80,900,80,80,80],base)
+  doAssert not sustainedTaskGain([80'i64,80,80,99,99,99],base)
+  doAssert not sustainedTaskGain([80'i64,80,99,80,80,99],base)
+  doAssert not sustainedTaskGain([94'i64,94,94,94,94,94],base)
+  doAssert not sustainedTaskGain([0'i64,80,80,80,80,80],base)
+  # A single sample can pass in five pairs while the window median
+  # fails (the high baseline sample is on a different call).
+  doAssert not sustainedTaskGain([120'i64,110,70,70,70,70],
+    [100'i64,200,100,100,100,100])
+  echo "PASS GEMV vote rejects bursts, ties, invalid durations and conflicting windows"
+
+block phaseIsolation:
+  let be=if resolveBackend(backendAvx2)!=isaScalar:backendAvx2 else:backendNeon
+  if strictTileDispatch(true,true,resolveBackend(be)).kernel!=nil:
+    let ctx=newExecutionContext(threads=2,backend=be)
+    withContext(ctx):
+      let a=onesOf[float64]([1,513])
+      let w=onesOf[float64]([513,533])
+      template step(expected:int) =
+        doAssert matmulProductAccurate(a,w,tgvAdaptive).basePtr[0]==513.0
+        doAssert lastTypedContractionStats().scheduling.completed==expected
+      step(1)
+      try:
+        withGemvDecode(true):
+          step(1)
+          withGemvDecode(false):step(2)
+          step(2)
+          step(3)
+          raise newException(ValueError,"test rollback")
+      except ValueError:discard
+      step(3)
+      let kv=onesOf[float64]([512,256])
+      let x=onesOf[float64]([1,512])
+      template project():untyped =
+        doAssert matmulAs(x,kv,float64,float64,float64,tgvAdaptive).basePtr[255]==512.0
+      project()
+      doAssert lastTypedContractionStats().tileTasks==1
+      withGemvDecode(true):
+        withThreadBudget(1):
+          project()
+          doAssert lastTypedContractionStats().scheduling.phase==otpBypass
+        var tasks:set[1..2]
+        for i in 0..15:
+          project()
+          let st=lastTypedContractionStats()
+          if i<14:tasks.incl(st.tileTasks)
+          else:doAssert st.scheduling.phase==otpSettled and st.scheduling.completed==14
+        doAssert tasks=={1,2}
+      project()
+      doAssert lastTypedContractionStats().scheduling.phase==otpBypass
+    ctx.shutdown()
+    echo "PASS GEMV decode and isolated caches, nested scopes and rollback"
