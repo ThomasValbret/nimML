@@ -286,6 +286,13 @@ def campaign(args):
     host = host_info()
     host.update(numpy_version=np.__version__, nim_worker_sha256=sha(args.nim.resolve()),
                 budgets=budgets, warmup=args.warmup, repeats=args.repeats, smoke=args.smoke)
+    if args.baseline_nim is not None:
+        if not args.baseline_commit:
+            raise ValueError("--baseline-commit required with --baseline-nim")
+        host.update(baseline_commit=args.baseline_commit,
+                    baseline_worker_sha256=sha(args.baseline_nim.resolve()))
+    elif args.baseline_commit:
+        raise ValueError("--baseline-nim required with --baseline-commit")
     write_json(output / "host.json", host)
     rows, details = [], []
     for case, task, dims, backends in CASES:
@@ -306,6 +313,8 @@ def campaign(args):
             affinity = cpus[:threads]
             affinity_arg = ",".join(map(str, affinity))
             order = list(backends)
+            if args.baseline_nim is not None:
+                order.append("nimml-base")
             random.Random(cfg["seed"] + threads).shuffle(order)
             for backend in order:
                 path = fixture / f"{backend}-t{threads}"
@@ -315,8 +324,9 @@ def campaign(args):
                             "BLIS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
                     env[key] = str(threads)
                 env.update(OMP_DYNAMIC="FALSE", MKL_DYNAMIC="FALSE")
-                if backend == "nimml":
-                    cmd = [str(args.nim.resolve()), str(fixture), str(path), str(threads)]
+                if backend in ("nimml", "nimml-base"):
+                    binary = args.nim if backend == "nimml" else args.baseline_nim
+                    cmd = [str(binary.resolve()), str(fixture), str(path), str(threads)]
                 else:
                     cmd = [sys.executable, str(Path(__file__).resolve()), "worker",
                            backend, str(fixture), str(path), str(threads)]
@@ -324,7 +334,9 @@ def campaign(args):
                     subprocess.run(["taskset", "-c", affinity_arg, *cmd], env=env,
                                    stdout=log, stderr=subprocess.STDOUT, check=True,
                                    timeout=240)
-                m = checked_measurement(path, backend, threads, cfg, expected)
+                m = checked_measurement(path, "nimml" if backend == "nimml-base" else backend,
+                                        threads, cfg, expected)
+                m["backend"] = backend
                 if m["affinity"] != affinity:
                     raise AssertionError(f"incorrect affinity: {path}")
                 if any(p.get("num_threads", 0) > threads
@@ -349,6 +361,9 @@ def campaign(args):
     for r in rows:
         base = by_key[(r["case"], "nimml", r["threads"])]
         r["speedup_nimml_vs_backend"] = r["median_ms"] / base["median_ms"]
+        previous = by_key.get((r["case"], "nimml-base", r["threads"]))
+        r["candidate_vs_base"] = (previous["median_ms"] / base["median_ms"]
+                                   if previous else None)
         one = by_key.get((r["case"], r["backend"], 1))
         r["scaling_vs_one_thread"] = one["median_ms"] / r["median_ms"] if one else None
         r["parallel_efficiency"] = (r["scaling_vs_one_thread"]/r["threads"]
@@ -369,6 +384,8 @@ def main():
         return
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--nim", type=Path, required=True, help="compiled Nim worker")
+    p.add_argument("--baseline-nim", type=Path, help="same worker built against baseline")
+    p.add_argument("--baseline-commit", help="exact source commit for baseline worker")
     p.add_argument("--output", type=Path, required=True, help="new result directory")
     p.add_argument("--threads", default="1,2,4")
     p.add_argument("--warmup", type=int, default=3)

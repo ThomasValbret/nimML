@@ -302,3 +302,12 @@ proc dispatchMicro8x8*(c: P; ldc: int; ap, b: P; ldb, kc: int) =
     if useNeon():
       nml_neon_micro8x8(c, ldc.int64, ap, b, ldb.int64, kc.int64); return
   scalarMicro8x8(c, ldc, ap, b, ldb, kc)
+
+proc tryDispatchMicro8x16*(c: P; ldc: int; ap, b0, b1: P; kc: int): bool =
+  ## Expert full-tile contract: eight rows, sixteen columns, two separately
+  ## packed Kx8 B panels. False means no write; caller uses the portable path.
+  when defined(amd64) or defined(i386):
+    if useAvx512():
+      nml_avx512_micro8x16(c,ldc.int64,ap,b0,b1,kc.int64)
+      return true
+  false
