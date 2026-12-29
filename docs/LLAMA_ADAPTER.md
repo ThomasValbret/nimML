@@ -1,6 +1,8 @@
 # Llama-like adapter (qualified subset)
 
-Status: weight import + RoPE NeoX layout (PR1). Logits / greedy / shard stress land in follow-up PRs.
+Status: weight import + RoPE NeoX layout. Lot 87 adds external
+Transformers forward and cached-logit qualification (see
+[external interoperability](INTEROP_REFERENCE.md)); actual results depend on CI.
 
 ## Supported architecture
 
@@ -71,7 +73,9 @@ Llama SentencePiece / BPE (`tokenizer.model`, `tokenizer.json`) is **not** wired
 
 - Not a claim of general Llama / Llama-2/3 / Mistral / Qwen compatibility.
 - Unsupported: `rope_scaling` (any non-null value → clear error), `hidden_act ≠ silu`, `attention_bias=true`, fused QKV, training from HF optim state.
-- Large weight files must not be committed; CI uses a synthetic tiny Llama-layout SafeTensors fixture. Optional local HF dirs via env in later PRs (`NIMML_HF_LLAMA_DIR`).
+- Large weight files must not be committed. Existing unit fixtures are synthetic;
+  the external workflow creates Llama files with Transformers itself and
+  supports an optional user-supplied local SafeTensors checkpoint.
 
 ## Provenance
 
