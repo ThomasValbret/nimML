@@ -1,0 +1,79 @@
+name: Optional OpenCL backend
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/gpu.nim'
+      - 'src/nimml/gpu/**'
+      - 'src/nimml/backend/opencl/**'
+      - 'src/nimml/core/**'
+      - 'tests/test_opencl*'
+      - 'tests/support/opencl_mock.c'
+      - 'tools/ci/test_opencl_bridge.sh'
+      - 'tools/ci/setup_nim_x86.sh'
+      - 'examples/gpu_dense.nim'
+      - '.github/actions/nim-x86-toolchain/**'
+      - '.github/workflows/opencl.yml'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Also run on a configured self-hosted Linux OpenCL GPU runner'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pocl-contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Native bridge failure/lifetime checks (mock, ASan and UBSan)
+        run: bash tools/ci/test_opencl_bridge.sh
+      - name: Optional import and missing runtime contracts
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/test_opencl_unavailable tests/test_opencl_unavailable.nim
+      - name: Install CPU OpenCL implementation (not GPU hardware)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+          clinfo > build/opencl-devices.txt
+      - name: Execute actual OpenCL kernels with PoCL CPU
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_REPORT: build/opencl-cpu-report.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl tests/test_opencl.nim
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/gpu_dense examples/gpu_dense.nim
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-cpu-contracts-${{ github.run_attempt }}
+          path: |
+            build/opencl-cpu-report.json
+            build/opencl-devices.txt
+          if-no-files-found: warn
+  gpu-hardware:
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    runs-on: [self-hosted, linux, gpu, opencl]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Require actual GPU, run numeric and ownership tests
+        env:
+          NIMML_OPENCL_TEST_DEVICE: gpu
+          NIMML_OPENCL_REPORT: build/opencl-gpu-report.json
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_gpu tests/test_opencl.nim
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-gpu-hardware-${{ github.run_attempt }}
+          path: build/opencl-gpu-report.json
+          if-no-files-found: warn
