@@ -12,6 +12,7 @@ on:
       - 'src/nimml/nlp/**'
       - 'src/nimml.nim'
       - 'tools/interop_reference.py'
+      - 'tools/test_interop_reference.py'
       - 'tools/interop_reference.nim'
       - 'tools/interop_reference_requirements.txt'
       - 'tools/cpu_external_requirements.txt'
@@ -42,6 +43,12 @@ jobs:
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
           mkdir -p build
           python -m pip freeze > build/interop-versions.txt
+      - name: Check external fixture and strict comparison contracts
+        env:
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+        run: python tools/test_interop_reference.py
       - name: Compile native consumer
         run: |
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/interop_reference tools/interop_reference.nim

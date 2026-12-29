@@ -118,7 +118,13 @@ def diabetes_fixture(dir):
     save_file(data, dir / "inputs.safetensors")
     reference = Ridge(alpha=1.0, solver="svd").fit(
         data["train_x"].astype(np.float64), data["train_y"].astype(np.float64))
-    pred = reference.predict(data["test_x"].astype(np.float64))
+    # sklearn Ridge may squeeze a single target to [N] even when trained
+    # with a column target. The native regression API uses [N,1].
+    pred = np.asarray(reference.predict(data["test_x"].astype(np.float64)))
+    expected_rows = data["test_y"].shape[0]
+    if pred.shape not in ((expected_rows,), (expected_rows, 1)):
+        raise AssertionError(f"unexpected sklearn single-target shape: {pred.shape}")
+    pred = pred.reshape(expected_rows, 1)
     save_file({"ridge": f32(pred)}, dir / "reference.safetensors")
     write_json(dir / "case.json", {"task": "diabetes",
                                   "dataset": "sklearn.datasets.load_diabetes(scaled=False)",
