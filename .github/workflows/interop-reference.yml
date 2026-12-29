@@ -1,0 +1,71 @@
+name: Real data and interoperability reference
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/io/**'
+      - 'src/nimml/nn/**'
+      - 'src/nimml/classic/**'
+      - 'src/nimml/core/**'
+      - 'src/nimml/ops/**'
+      - 'src/nimml/train/**'
+      - 'src/nimml/optim/**'
+      - 'src/nimml/nlp/**'
+      - 'src/nimml.nim'
+      - 'tools/interop_reference.py'
+      - 'tools/test_interop_reference.py'
+      - 'tools/interop_reference.nim'
+      - 'tools/interop_reference_requirements.txt'
+      - 'tools/cpu_external_requirements.txt'
+      - 'tests/test_gpt2_import.nim'
+      - '.github/workflows/interop-reference.yml'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            tools/interop_reference_requirements.txt
+            tools/cpu_external_requirements.txt
+      - name: Install pinned external reference stack
+        run: |
+          python -m pip install -r tools/interop_reference_requirements.txt
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          mkdir -p build
+          python -m pip freeze > build/interop-versions.txt
+      - name: Check external fixture and strict comparison contracts
+        env:
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+        run: python tools/test_interop_reference.py
+      - name: Compile native consumer
+        run: |
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/interop_reference tools/interop_reference.nim
+      - name: Train external models, export and qualify native observations
+        env:
+          HF_HUB_OFFLINE: '1'
+          TRANSFORMERS_OFFLINE: '1'
+          OMP_NUM_THREADS: '1'
+          OPENBLAS_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+        run: |
+          python tools/interop_reference.py --worker build/interop_reference --output build/interop-reference
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: interop-reference-${{ github.run_attempt }}
+          path: |
+            build/interop-reference/
+            build/interop-versions.txt
+          if-no-files-found: warn

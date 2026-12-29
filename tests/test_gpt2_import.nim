@@ -63,8 +63,9 @@ block safetensors_index_shards:
   doAssert viaIndex.hasKey("alpha")
 
 block gpt2_fused_import_logits_stable:
-  ## Mini GPT-2-layout (vocab 32, d=8, 2 heads, 2 layers), tied, post-norm.
+  ## Mini GPT-2-layout (vocab 32, d=8, 2 heads, 2 layers), tied, pre-norm.
   let c = gpt2Config(32, 16, 8, 2, 2, tieWordEmbeddings = true)
+  doAssert gpt2TransformerConfig(c).preNorm
   let src = buildGpt2LanguageModel(c)
   src.training = false
   ## Remplir des poids déterministes via les vues nommées.
@@ -163,5 +164,29 @@ block tied_named_views:
   doAssert v.hasKey("model.lm_head.bias")
   doAssert not v.hasKey("model.lm_head.weight")
   doAssert v.hasKey("model.embed.weight")
+
+block gpt2ConfigStrict:
+  let dir = getTempDir() / "nimml_gpt2_config_strict"
+  createDir(dir)
+  defer: removeDir(dir)
+  let path = dir / "config.json"
+  let baseline = %*{
+    "model_type":"gpt2", "vocab_size":23, "n_positions":16,
+    "n_embd":8, "n_head":2, "n_layer":1, "n_inner":32,
+    "scale_attn_weights":true, "scale_attn_by_inverse_layer_idx":false,
+    "reorder_and_upcast_attn":false, "add_cross_attention":false
+  }
+  writeFile(path,$baseline)
+  doAssert gpt2TransformerConfig(loadGpt2ConfigJson(path)).preNorm
+  for key in ["scale_attn_weights","scale_attn_by_inverse_layer_idx",
+              "reorder_and_upcast_attn","add_cross_attention","n_inner"]:
+    let changed = parseJson($baseline)
+    if key == "n_inner": changed[key] = %17
+    else: changed[key] = %(not baseline[key].getBool())
+    writeFile(path,$changed)
+    var rejected = false
+    try: discard loadGpt2ConfigJson(path)
+    except ValueError: rejected = true
+    doAssert rejected, key
 
 echo "test_gpt2_import: ok"

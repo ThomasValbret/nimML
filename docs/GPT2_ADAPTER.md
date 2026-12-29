@@ -1,6 +1,8 @@
 # GPT-2 adapter (qualified subset)
 
-Status: weight import (PR1) + tokenizer (PR2). Logits / greedy parity land in follow-up PRs.
+Status: SafeTensors weight import and tokenizer fixtures. Lot 87 adds external
+Transformers forward and cached-logit qualification (see
+[external interoperability](INTEROP_REFERENCE.md)); actual results depend on CI.
 
 ## Supported architecture
 
@@ -15,7 +17,7 @@ Target: Hugging Face **`GPT2LMHeadModel`** with `model_type: "gpt2"`.
 | `vocab_size` | embedding / tied head vocab |
 | `activation_function` | **`gelu_new` only** (tanh approx = `ffGelu` / `saGelu`) |
 | `layer_norm_epsilon` | `cfg.eps` (default `1e-5`) |
-| structure | causal attention, **post-norm** (`preNorm = false`), MLP `4·d` |
+| structure | causal attention, **pre-norm** (`preNorm = true`), final LayerNorm, MLP `4·d` |
 | embeddings | **`tie_word_embeddings = true`** by default (`wte` shared with LM head; head bias zero if absent) |
 
 Reference small checkpoint for offline qualification: `sshleifer/tiny-gpt2` (`n_embd=2`, `n_layer=2`, `vocab_size=50257`). Runtime loads **SafeTensors** only; convert `pytorch_model.bin` with `tools/hf_bin_to_safetensors.py`.
@@ -38,7 +40,10 @@ HF keys → nimML named state (`languageModelNamedWeightViews`):
 | `lm_head.weight` | optional when tied (must equal `wte` if present) |
 | `lm_head.bias` | `model.lm_head.bias` (zeros if missing) |
 
-Weight layout: HF GPT-2 `Conv1D` is `[in, out]`, matching `SeqLinear` (`y = x @ W + b`). **No transpose** on import.
+Weight layout: HF GPT-2 `Conv1D` is `[in, out]`, matching `SeqLinear`
+(`y = x @ W + b`). No transpose for the attention/MLP projections.
+An untied `lm_head.weight` is instead a PyTorch Linear `[vocab,d]`
+and is transposed during import. Tied weights are compared directly.
 
 `c_attn.weight` shape `[d, 3d]` is split as Q=`[:,0:d)`, K=`[:,d:2d)`, V=`[:,2d:3d)` (same for bias).
 
@@ -86,7 +91,12 @@ Fixtures: `tests/fixtures/gpt2/` (`encode_fixtures.json`, `pretok_fixtures.json`
 - Unsupported: `activation_function=gelu` (erf), non-`GPT2LMHeadModel`, GQA, cross-attention, scale/reorder attention flags, training from HF optim state.
 - `pytorch_model.bin` is **not** read by the Nim runtime (convert first).
 - Dropout rates in HF config are ignored at eval (`training = false`).
-- Large weight files must not be committed; CI uses a synthetic tiny GPT-2-layout SafeTensors fixture. Optional local HF dirs via env in later PRs.
+- Large weight files must not be committed. Existing unit fixtures are synthetic;
+  the external workflow creates GPT-2 files with Transformers itself.
+  A user-supplied local SafeTensors checkpoint can also be qualified offline.
+- Lot 87 fixes the HF factory's previous post-norm construction; existing
+  native checkpoint architecture descriptors are not rewritten. Unsupported
+  nonstandard attention flags and nonstandard `n_inner` are rejected.
 
 ## Provenance
 

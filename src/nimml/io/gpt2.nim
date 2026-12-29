@@ -78,12 +78,25 @@ proc loadGpt2ConfigJson*(path: string): Gpt2Config =
                       layerNormEps = eps, activation = act,
                       tieWordEmbeddings = tie)
   validateGpt2Config(result)
+  # Do not silently import non-standard attention/MLP configurations
+  # with the ordinary GPT-2 equations.
+  for key in ["scale_attn_weights", "scale_attn_by_inverse_layer_idx",
+              "reorder_and_upcast_attn", "add_cross_attention"]:
+    if root.hasKey(key):
+      trCheck(root[key].kind == JBool, "gpt2: invalid " & key)
+      let expected = key == "scale_attn_weights"
+      trCheck(root[key].getBool() == expected, "gpt2: unsupported " & key)
+  if root.hasKey("n_inner") and root["n_inner"].kind != JNull:
+    trCheck(result.nEmbd <= high(int) div 4 and root["n_inner"].kind == JInt and
+            root["n_inner"].getBiggestInt() == int64(4 * result.nEmbd),
+            "gpt2: n_inner must be 4*n_embd or null")
 
 proc gpt2TransformerConfig*(c: Gpt2Config): TransformerConfig =
-  ## Config blocs : post-norm GPT-2, GELU tanh, pas de RoPE.
+  ## GPT-2: pre-norm residual blocks, final ln_f, tanh GELU, learned positions.
   validateGpt2Config(c)
+  trCheck(c.nEmbd <= high(int) div 4, "gpt2: MLP width overflow")
   var cfg = transformerConfig(c.nEmbd, c.nHead, 4 * c.nEmbd, causal = true)
-  cfg.preNorm = false
+  cfg.preNorm = true
   cfg.norm = snLayer
   cfg.ffn = ffGelu
   cfg.eps = c.layerNormEps
@@ -92,7 +105,7 @@ proc gpt2TransformerConfig*(c: Gpt2Config): TransformerConfig =
   result = cfg
 
 proc buildGpt2LanguageModel*(c: Gpt2Config): LanguageModelLayer =
-  ## Construit un LM aligné GPT-2 (post-norm, positions apprises, tie optionnel).
+  ## Construit un LM aligné GPT-2 (pre-norm, positions apprises, tie optionnel).
   let cfg = gpt2TransformerConfig(c)
   languageModel(c.vocabSize, c.nPositions, c.nLayer, cfg, pos = pkLearned,
                 tieEmbeddings = c.tieWordEmbeddings)
@@ -201,6 +214,12 @@ proc loadGpt2Weights*(m: LanguageModelLayer; tensors: Table[string, Tensor]) =
       named["model.lm_head.bias"] = zeros([m.backbone.embedding.vocab])
   else:
     trCheck(named.hasKey("model.lm_head.weight"), "lm_head.weight requis (untied)")
+    # GPT2's fused attention/MLP use Conv1D [in,out], but the untied
+    # vocabulary head is torch.nn.Linear [vocab,d], not Conv1D.
+    let externalHead = named["model.lm_head.weight"]
+    trCheck(externalHead.shape == @[m.backbone.embedding.vocab,d],
+            "gpt2: untied lm_head.weight must have shape [vocab,d]")
+    named["model.lm_head.weight"] = externalHead.transpose.contiguous
     if not named.hasKey("model.lm_head.bias"):
       named["model.lm_head.bias"] = zeros([m.backbone.embedding.vocab])
 
