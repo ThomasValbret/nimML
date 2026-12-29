@@ -1,7 +1,7 @@
 ## Executes actual OpenCL C kernels. Required device absence is a FAILURE.
 ## NIMML_OPENCL_TEST_DEVICE=cpu selects PoCL for CI, not a physical GPU claim.
 import std/[math,os,json]
-import nimml/core/tensor
+import nimml/core/[tensor,autograd]
 import nimml/gpu
 
 template rejected(body: untyped) =
