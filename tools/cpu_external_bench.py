@@ -17,6 +17,8 @@ import subprocess
 import sys
 import time
 
+import cpu_external_neural as neural
+
 CASES = (
     ("gemm-small", "gemm", [64, 128, 64], ("nimml", "numpy", "torch")),
     ("gemm-large", "gemm", [512, 512, 512], ("nimml", "numpy", "torch")),
@@ -24,9 +26,16 @@ CASES = (
     ("knn-large", "knn", [4096, 128, 32, 5], ("nimml", "sklearn")),
     ("mlp-small", "mlp", [32, 64, 64, 16], ("nimml", "torch")),
     ("mlp-large", "mlp", [64, 256, 256, 64], ("nimml", "torch")),
+    ("cnn-small", "cnn", [2, 3, 8, 4, 12, 12], ("nimml", "torch")),
+    ("cnn-large", "cnn", [4, 8, 16, 8, 24, 24], ("nimml", "torch")),
+    ("lm-prefill-small", "lm-prefill", [32, 8, 32, 4, 2, 64, 128, 1], ("nimml", "torch")),
+    ("lm-prefill-large", "lm-prefill", [128, 8, 64, 4, 2, 128, 256, 2], ("nimml", "torch")),
+    ("lm-decode-small", "lm-decode", [32, 8, 32, 4, 2, 64, 128, 1], ("nimml", "torch")),
+    ("lm-decode-large", "lm-decode", [128, 8, 64, 4, 2, 128, 256, 2], ("nimml", "torch")),
 )
 TOLERANCES = {"gemm": (5e-5, 3e-5), "knn": (2e-6, 2e-6),
-              "mlp": (2e-5, 2e-4)}
+              "mlp": (2e-5, 2e-4), "cnn": (3e-5, 3e-4),
+              "lm-prefill": (8e-5, 2e-4), "lm-decode": (8e-5, 2e-4)}
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -53,6 +62,10 @@ def shapes(cfg):
     if cfg["task"] == "knn":
         nt, nq, width, _ = d
         return {"x": (nt, width), "y": (nt, 1), "q": (nq, width)}
+    if cfg["task"] == "cnn":
+        return neural.cnn_shapes(d)
+    if cfg["task"].startswith("lm-"):
+        return neural.lm_shapes(d)
     batch, ni, nh, no = d
     return {"x": (batch, ni), "y": (batch, no), "p0": (ni, nh),
             "p1": (nh,), "p2": (nh, no), "p3": (no,)}
@@ -74,6 +87,10 @@ def generate(path, cfg):
     path.mkdir()
     rng = np.random.default_rng(cfg["seed"])
     for key, shape in shapes(cfg).items():
+        if cfg["task"] == "cnn" or cfg["task"].startswith("lm-"):
+            neural.neural_fixture_value(rng, cfg["task"], cfg["dims"], key, shape).astype(
+                "<f4").tofile(path / (key + ".f32"))
+            continue
         a = rng.uniform(-0.5, 0.5, size=shape).astype("<f4")
         # Stable, non-saturating MLP initialization.
         if key in ("p0", "p2"):
@@ -115,6 +132,10 @@ def oracle(path, cfg):
             idx = np.argsort(d, kind="stable")[:k]
             result.append(a["y"][idx].mean())
         return np.asarray(result)
+    if cfg["task"] == "cnn":
+        return flatten(neural.cnn_oracle(a, cfg))
+    if cfg["task"].startswith("lm-"):
+        return neural.lm_oracle(a, cfg)
     x, y = a["x"], a["y"]
     w1, b1, w2, b2 = [a[f"p{i}"] for i in range(4)]
     losses = []
@@ -139,6 +160,16 @@ def worker(backend, fixture, output, threads):
     task = cfg["task"]
     losses = []
     samples = []
+    if backend == "torch" and task.startswith("lm-"):
+        arrays, samples, version, pools, metadata = neural.measure_torch_lm(a, cfg, threads)
+        rss = peak_rss()
+        flatten(arrays).astype("<f4").tofile(output / "values.f32")
+        write_json(output / "measurement.json", {
+            "backend": backend, "version": version, "threads": threads,
+            "samples_ns": samples, "peak_rss_kib": rss, "threadpools": pools,
+            "affinity": sorted(os.sched_getaffinity(0)), **metadata,
+        })
+        return
     if backend == "numpy" and task == "gemm":
         version = np.__version__
         c = np.empty((a["a"].shape[0], a["b"].shape[1]), dtype=np.float32)
@@ -159,7 +190,7 @@ def worker(backend, fixture, output, threads):
         def run():
             return model.predict(a["q"])
 
-    elif backend == "torch" and task in ("gemm", "mlp"):
+    elif backend == "torch" and task in ("gemm", "mlp", "cnn"):
         import torch
         version = torch.__version__
         torch.set_num_threads(threads)
@@ -177,6 +208,10 @@ def worker(backend, fixture, output, threads):
             opt = torch.optim.SGD(p, lr=0.01, momentum=0, foreach=False)
 
             def predict():
+                if task == "cnn":
+                    import torch.nn.functional as F
+                    return F.conv2d(torch.tanh(F.conv2d(t["x"], p[0], p[1],
+                                                       padding=1)), p[2], p[3], padding=1)
                 return torch.tanh(t["x"] @ p[0] + p[1]) @ p[2] + p[3]
 
             def run():
@@ -196,9 +231,9 @@ def worker(backend, fixture, output, threads):
             ns = time.perf_counter_ns() - start
             if i >= cfg["warmup"]:
                 samples.append(ns)
-            if task == "mlp":
+            if task in ("mlp", "cnn"):
                 losses.append(float(value))
-        if task == "mlp":
+        if task in ("mlp", "cnn"):
             with torch.no_grad():
                 final = predict()
             arrays = [losses, *(v.detach().numpy() for v in p), final.numpy()]
@@ -352,18 +387,23 @@ def campaign(args):
                 m.update(case=case, task=task, dims=dims, affinity=affinity)
                 details.append(m)
                 seconds = m["median_ns"] / 1e9
-                unit = "GFLOP/s" if task == "gemm" else (
-                    "queries/s" if task == "knn" else "samples/s")
-                work = 2 * math.prod(dims) / 1e9 if task == "gemm" else (
-                    dims[1] if task == "knn" else dims[0])
+                unit = ("GFLOP/s" if task == "gemm" else
+                        "queries/s" if task == "knn" else
+                        "tokens/s" if task.startswith("lm-") else
+                        "images/s" if task == "cnn" else "samples/s")
+                work = (2 * math.prod(dims) / 1e9 if task == "gemm" else
+                        dims[1] if task in ("knn", "lm-decode") else dims[0])
                 rows.append(dict(case=case, backend=backend, threads=threads,
                                  median_ms=m["median_ns"]/1e6, p90_ms=m["p90_ns"]/1e6,
                                  throughput=work/seconds, unit=unit,
                                  peak_rss_mib=m["peak_rss_kib"]/1024,
                                  max_abs_error=m["max_abs_error"],
-                                 max_tolerance_ratio=m["max_tolerance_ratio"]))
+                                 max_tolerance_ratio=m["max_tolerance_ratio"],
+                                 kv_allocated_bytes=m.get("kv_allocated_bytes") if task.startswith("lm-") else None,
+                                 kv_reserved_bytes=m.get("kv_reserved_bytes") if task.startswith("lm-") else None))
                 print(case, backend, threads, f"{seconds*1000:.4f} ms",
-                      f"oracle_ratio={m['max_tolerance_ratio']:.4g}", flush=True)
+                      f"oracle_ratio={m['max_tolerance_ratio']:.4g}",
+                      f"rss_mib={m['peak_rss_kib']/1024:.2f}", flush=True)
     by_key = {(r["case"], r["backend"], r["threads"]): r for r in rows}
     for r in rows:
         base = by_key[(r["case"], "nimml", r["threads"])]

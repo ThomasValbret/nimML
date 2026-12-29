@@ -1,13 +1,16 @@
-# CPU comparison with external ML libraries — lot 82
+# CPU comparison with external ML libraries — lots 82–86
 
-The benchmark covers three public FP32 workloads, complementing the existing
-typed-MLP/Transformer PyTorch comparison and independent oracle campaigns.
+The benchmark covers tensor operations, classical learning, MLP/CNN training
+and typed causal LM inference, complementing the independent oracle campaigns.
 
 | Workload | Input sizes (rows, inner, columns or train/query/features/k) | Reference |
 |---|---|---|
 | Preallocated GEMM | 64×128×64; 512×512×512 | NumPy matmul(out=), Torch mm(out=) |
 | KNN regression prediction | 1024/64/16/5; 4096/128/32/5 | scikit-learn uniform-weight brute Euclidean |
 | MLP training step | batch/in/hidden/out: 32/64/64/16; 64/256/256/64 | PyTorch eager autograd, SGD |
+| CNN training step | batch/in/hidden/out/H/W: 2/3/8/4/12/12; 4/8/16/8/24/24 | PyTorch eager conv2d, SGD |
+| Full typed LM prefill | prompt/width/heads/KV heads/hidden/vocab/depth: 32/32/4/2/64/128/1; 128/64/4/2/128/256/2 | PyTorch eager causal model, math SDPA |
+| Full typed LM decode | Same two models, eight forced tokens appended | PyTorch resident KV, math SDPA |
 
 MLP uses dense → tanh → dense, mean MSE over all outputs, SGD lr=0.01,
 no momentum or weight decay; NimML manual differentiation with prepared
@@ -33,8 +36,9 @@ python tools/cpu_external_bench.py --nim build/bench_cpu_external --output build
 The output path must not exist. Use `--smoke --threads 1 --warmup 2 --repeats 3`
 for a quick correctness run. Thread budgets must fit the current process
 affinity. On smaller hosts explicitly select available budgets (e.g. 1,2).
-Full runs contain 14 backend/shape groups per budget (42 at 1,2,4); smoke
-contains 7 at one budget. The separate GitHub Actions workflow runs the
+Full runs now contain 26 backend/shape groups per budget (78 at 1,2,4);
+smoke contains 13 at one budget. Paired source-revision runs add one
+baseline per shape (38 groups per budget, 114 at 1,2,4). The separate GitHub Actions workflow runs the
 full shape matrix on benchmark changes or workflow_dispatch, selecting
 the subset of 1, 2 and 4 threads allowed by runner affinity. The selected
 budgets are recorded; a one-CPU host cannot demonstrate multicore scaling.
@@ -79,9 +83,9 @@ full campaigns on the same dedicated host, controlling frequency, SMT,
 thermal state, library versions and background load; CI is a smoke and
 observational measurement environment, not an absolute performance ranking.
 
-Scope limitations: synthetic workloads, one numerical dtype, no CNN/LLM
-benchmark in this harness, no packaging/runtime modifications, no proof of
-real-dataset quality. FP64 oracle arithmetic is independent of NimML but
+Scope limitations: synthetic workloads, one numerical dtype, small
+causal LM configurations (not pretrained production LLMs), no
+packaging/runtime modifications, no proof of real-dataset quality. FP64 oracle arithmetic is independent of NimML but
 NumPy is also one timed library; it is not an arbitrary-precision oracle.
 No actual performance results are asserted by this document.
 
@@ -122,3 +126,43 @@ MLP step, in both base and candidate receipts. This is the legacy F32
 tensor-buffer allocation counter; scoped GEMM scratch and general runtime
 allocations are excluded. Compare these counts alongside latency, not
 instead of process RSS or full numerical trajectory checks.
+
+## Lot 86: CNN and complete typed causal LM
+
+CNN uses two 3x3 same-padded NCHW cross-correlations with tanh between
+them, mean MSE and SGD lr=0.01. NimML uses public ckAuto and manual
+backward; PyTorch uses eager conv2d/autograd. The independent NumPy FP64
+oracle explicitly accumulates spatial kernel offsets and their analytic
+adjoints; every loss (including warmup), final weight and output is
+verified. Harness tests check the VJP by central finite differences.
+The allocation receipt adds `cnn_f32_buffer_allocs`.
+
+The LM uses pre-LayerNorm, GQA, interleaved RoPE (base 10000), ReLU FFN,
+final LayerNorm and tied embedding/head, with no bias in affine projections.
+All weights and token IDs are fixture files shared by the two runtimes.
+NimML uses the strict FP32 typed generation session with 16-token pages;
+PyTorch uses an equivalent eager stack with math SDPA and contiguous KV.
+No sampling, tokenizer, EOS, external models, downloads or text generation.
+
+- Prefill measures new session/cache creation and prompt ingestion through
+  the final vocabulary logits (last-token projection only).
+- Decode creates a fresh session and runs prefill outside the timer, then
+  measures a block of eight fixed-token appends, retaining every last-token
+  logit. Both cases verify all measured repeats. Decode p90 and median
+  refer to the eight-token block; throughput is tokens per second.
+- Cache policy is part of the measured API path: NimML reserves capacity
+  metadata and lazily allocates pages, PyTorch allocates a contiguous
+  capacity tensor at session creation. Decode includes any newly allocated
+  page; these are not identical cache allocators. Record actual allocated
+  and reserved KV payload bytes separately from process peak RSS.
+- Dense NumPy FP64 recomputes the whole causal sequence without a cache.
+  The harness checks every vocabulary coefficient against this reference
+  at the relevant positions, including each of the eight appended tokens.
+  It also checks causal isolation under a changed future token.
+- Existing GEMM/KNN/MLP tolerances and fixtures are unchanged. CNN and LM
+  use explicitly separate thresholds, not a global relaxed tolerance.
+  No measured performance claims until actual CI receipts pass.
+
+The paired workflow compiles the new benchmark worker against both the base
+and candidate because both already expose the required public APIs. A
+benchmark-only lot should not be read as a kernel acceleration.
