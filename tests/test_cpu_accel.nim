@@ -164,6 +164,26 @@ proc exactMatrix(a,b: Tensor) =
     doAssert cast[uint32](ac.basePtr[i]) == cast[uint32](bc.basePtr[i]),
       "matrix bit mismatch at " & $i
 
+block transposeFallbackSource:
+  # Regression for style-insensitive source/temporary name shadowing:
+  # both rectangular and square shapes must read the real source.
+  let ctx = newExecutionContext(threads=1,backend=backendScalar,deterministic=true)
+  try:
+    withContext(ctx):
+      for square in [false,true]:
+        let source = if square: empty([2,2]) else: empty([3,2])
+        for i in 0..<source.numel: source.basePtr[i] = Scalar(i+1)
+        let before = empty(source.shape)
+        before.copyInto(source)
+        let rhs = ones([source.shape[0],1])
+        let dst = full([2,1],0.5)
+        matmulAccumAT(dst,source,rhs)
+        doAssert dst[0,0] == (if square: 4.5'f32 else: 9.5'f32)
+        doAssert dst[1,0] == (if square: 6.5'f32 else: 12.5'f32)
+        exactMatrix(source,before)
+  finally:
+    shutdown(ctx)
+
 block directTransposePacking:
   for backend in [backendScalar,backendAuto]:
     for threads in [1,4]:

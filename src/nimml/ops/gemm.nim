@@ -279,9 +279,11 @@ proc matmulAccumAT*(c, aT, b: Tensor) =
       (logical.isContiguous or packableTranspose(logical)):
     gemmKernel(c,logical,b,zeroC=false)
   else:
-    let at = empty([m,k])
-    transpose2D(at,aT)
-    matmulAccum(c,at,b)
+    # Nim identifiers are style-insensitive: "at" would shadow "aT".
+    # Keep the source and materialized transpose distinctly named.
+    let leftCopy = empty([m,k])
+    transpose2D(leftCopy,aT)
+    matmulAccum(c,leftCopy,b)
 
 proc matmulBA*(c, a, bT: Tensor) =
   ## C = A * B^T
