@@ -5,6 +5,11 @@ on:
       - 'src/nimml/ops/gemm.nim'
       - 'src/nimml/nn/layers/linear.nim'
       - 'src/nimml/nn/layers/sequence_linear.nim'
+      - 'src/nimml/nn/layers/convolution.nim'
+      - 'src/nimml/nn/layers/conv/**'
+      - 'src/nimml/nn/typed_transformer.nim'
+      - 'src/nimml/ops/typed_attention.nim'
+      - 'tools/cpu_external_neural.py'
       - 'src/nimml/backend/dispatch.nim'
       - 'src/nimml/backend/x86/kernels_avx512.*'
       - 'tools/cpu_external_bench.py'
@@ -18,7 +23,7 @@ permissions:
 jobs:
   compare:
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:

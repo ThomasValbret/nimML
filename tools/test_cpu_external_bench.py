@@ -19,6 +19,9 @@ class HarnessTests(unittest.TestCase):
             ("gemm", [4, 8, 3], ["numpy", "torch"]),
             ("knn", [24, 4, 3, 3], ["sklearn"]),
             ("mlp", [4, 3, 5, 2], ["torch"]),
+            ("cnn", [2, 2, 3, 2, 5, 7], ["torch"]),
+            ("lm-prefill", [16, 3, 8, 2, 1, 12, 16, 1], ["torch"]),
+            ("lm-decode", [16, 3, 8, 2, 1, 12, 16, 2], ["torch"]),
         ):
             for backend in backends:
                 with self.subTest(task=task, backend=backend), tempfile.TemporaryDirectory() as d:
@@ -39,6 +42,39 @@ class HarnessTests(unittest.TestCase):
                     m = b.checked_measurement(out, backend, 1, cfg, expected)
                     self.assertTrue(m["oracle_pass"])
                     self.assertEqual(len(m["samples_ns"]), 3)
+
+    def test_cnn_gradient(self):
+        # Finite differences against the independent analytic CNN VJP.
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(1, 2, 4, 5))
+        w = rng.normal(size=(3, 2, 3, 3))
+        bias = rng.normal(size=(3,))
+        g = rng.normal(size=(1, 3, 4, 5))
+        from cpu_external_neural import conv_forward, conv_backward
+        dx, dw, db = conv_backward(x, w, g)
+        for value, grad in ((x, dx), (w, dw), (bias, db)):
+            for idx in (tuple(0 for _ in value.shape),
+                        tuple(n-1 for n in value.shape)):
+                old = value[idx]
+                value[idx] = old + 1e-5
+                hi = np.sum(conv_forward(x, w, bias) * g)
+                value[idx] = old - 1e-5
+                lo = np.sum(conv_forward(x, w, bias) * g)
+                value[idx] = old
+                self.assertAlmostEqual((hi-lo)/2e-5, grad[idx], places=7)
+
+    def test_lm_causality(self):
+        from cpu_external_neural import lm_oracle
+        cfg = self.config("lm-decode", [16, 3, 8, 2, 1, 12, 16, 2])
+        with tempfile.TemporaryDirectory() as d:
+            fixture = Path(d) / "fixture"
+            b.generate(fixture, cfg)
+            a = {k: v.astype(np.float64) for k, v in b.inputs(fixture, cfg).items()}
+            original = lm_oracle(a, cfg).reshape(cfg["repeats"], 3, 16)
+            a["ids"][-1] = (int(a["ids"][-1]) + 1) % 16
+            changed = lm_oracle(a, cfg).reshape(cfg["repeats"], 3, 16)
+            np.testing.assert_array_equal(original[:, :2], changed[:, :2])
+            self.assertGreater(np.max(np.abs(original[:, -1] - changed[:, -1])), 1e-6)
 
     def test_fail_closed(self):
         cfg = self.config("gemm", [1, 1, 1])
