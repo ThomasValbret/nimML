@@ -105,3 +105,20 @@ panels for K panels of at least 64. Short K, odd tails and other ISAs
 retain the previous microkernel paths. Every coefficient keeps its K
 accumulation order. Performance is qualified from paired observations,
 not inferred from wider SIMD registers.
+
+## Lot 85: direct packing for transposed operands
+
+For the existing packed GEMM path, a positive column-major view can be
+consumed directly via the opposite eight-wide packer. This avoids
+materializing the full transposed operand for Dense and sequence-linear
+backward. Ordinary row-major inputs, short work, decode and arbitrary
+stride fallbacks retain their prior arithmetic paths. A transposed operand
+does not alter K order or the microkernel selection. `matmulAccumAT`
+exposes C += A^T B; `matmulBA` retains its historical copy when the output
+aliases B^T. No persistent weights cache is introduced.
+
+The worker additionally records `mlp_f32_buffer_allocs` for every measured
+MLP step, in both base and candidate receipts. This is the legacy F32
+tensor-buffer allocation counter; scoped GEMM scratch and general runtime
+allocations are excluded. Compare these counts alongside latency, not
+instead of process RSS or full numerical trajectory checks.

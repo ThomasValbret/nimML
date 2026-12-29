@@ -156,4 +156,89 @@ block pairedGemmBoundaries:
       finally:
         shutdown(ctx)
 
+proc exactMatrix(a,b: Tensor) =
+  doAssert a.shape == b.shape
+  let ac = a.contiguous
+  let bc = b.contiguous
+  for i in 0..<a.numel:
+    doAssert cast[uint32](ac.basePtr[i]) == cast[uint32](bc.basePtr[i]),
+      "matrix bit mismatch at " & $i
+
+block directTransposePacking:
+  for backend in [backendScalar,backendAuto]:
+    for threads in [1,4]:
+      let ctx = newExecutionContext(threads=threads,backend=backend,deterministic=true)
+      try:
+        withContext(ctx):
+          for (m,k,n) in [(16,32,16),(64,64,64),(65,257,33),
+                          (129,65,137),(17,513,131),(3,513,257)]:
+            # Positive padded row strides and nonzero storage offsets.
+            let xs = empty([k+2,m+3])
+            let ws = empty([n+2,k+5])
+            let aT = xs.slice(0,1,k+1).slice(1,1,m+1)
+            let bT = ws.slice(0,1,n+1).slice(1,2,k+2)
+            for i in 0..<k:
+              for j in 0..<m: aT[i,j] = Scalar((i*7+j*3) mod 53-26)/64'f32
+            for i in 0..<n:
+              for j in 0..<k: bT[i,j] = Scalar((i*3+j*11) mod 47-23)/64'f32
+            let a = aT.transpose
+            let b = bT.transpose
+            let ac = a.contiguous
+            let bc = b.contiguous
+            let expect = full([m,n],0.125)
+            let actual = full([m,n],0.125)
+            matmulAccum(expect,ac,bc)
+            matmulAccumAT(actual,aT,b)
+            exactMatrix(actual,expect)
+            matmul(expect,ac,bc)
+            matmulBA(actual,a,bT)
+            exactMatrix(actual,expect)
+            matmul(actual,a,b)
+            exactMatrix(actual,expect)
+          # Full transposed packed path must not allocate a materialized
+          # operand. Scoped scratch is excluded from bufferAllocCount.
+          let aT = full([64,64],0.125)
+          let bT = full([64,64],0.25)
+          let outp = zeros([64,64])
+          resetBufferAllocCount()
+          matmulAccumAT(outp,aT,bT)
+          doAssert bufferAllocCount() == 0
+          resetBufferAllocCount()
+          matmulBA(outp,aT,bT)
+          doAssert bufferAllocCount() == 0
+          doAssert outp[0,0] == 2'f32
+          # A frozen/aliased source must never be overwritten by a pack.
+          let expected = zeros([64,64])
+          matmulBA(expected,aT,bT)
+          matmulBA(bT,aT,bT) # existing public snapshot semantics
+          exactMatrix(expected,bT)
+          let z = full([8,3],0.5)
+          matmulAccumAT(z,zeros([0,8]),zeros([0,3]))
+          for i in 0..<z.numel: doAssert z.basePtr[i] == 0.5'f32
+      finally:
+        shutdown(ctx)
+
+block denseNoncontiguousGradient:
+  let l1 = dense(64,64)
+  let l2 = dense(64,64)
+  l2.W.copyInto(l1.W)
+  l2.b.copyInto(l1.b)
+  let x = empty([64,64])
+  let raw = empty([64,64])
+  for i in 0..<x.numel:
+    x.basePtr[i] = Scalar(i mod 43-21)/64'f32
+    raw.basePtr[i] = Scalar(i mod 37-18)/64'f32
+  let gy = raw.transpose
+  let f1 = forwardCtx(l1,x)
+  let f2 = forwardCtx(l2,x)
+  let dx1 = backwardCtx(l1,f1.ctx,gy)
+  let dx2 = backwardCtx(l2,f2.ctx,gy.contiguous)
+  exactMatrix(dx1,dx2)
+  exactMatrix(l1.grads[0],l2.grads[0])
+  exactMatrix(l1.grads[1],l2.grads[1])
+  setParameterTrainable(l1.pW,false)
+  let f3 = forwardCtx(l1,x)
+  discard backwardCtx(l1,f3.ctx,gy)
+  for i in 0..<l1.grads[0].numel: doAssert l1.grads[0].basePtr[i] == 0
+
 echo "test_cpu_accel ok"

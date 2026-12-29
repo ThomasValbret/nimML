@@ -24,7 +24,7 @@ proc forwardSeqLinearCtx(l: SeqLinearLayer, x: Tensor): tuple[y: Tensor, ctx: La
   trCheck(rows > 0, "empty projection")
   let xc = x.contiguous
   let x2 = xc.reshape([rows, l.inF])
-  let y2 = zeros([rows, l.outF])
+  let y2 = empty([rows, l.outF])
   matmul(y2, x2, l.params[0])
   addBiasRows(y2, l.params[1])
   var shape = x.shape
@@ -43,10 +43,9 @@ proc backwardSeqLinearCtx(l: SeqLinearLayer, ctx: LayerCtx, gy: Tensor): Tensor 
   let x2 = c.saved.reshape([rows,l.inF])
   let gc = gy.contiguous
   let g2 = gc.reshape([rows,l.outF])
-  let dx = zeros([rows,l.inF])
+  let dx = empty([rows,l.inF])
   matmulBA(dx, g2, l.params[0])
-  let xt = x2.transpose.contiguous
-  matmulAccum(l.grads[0], xt, g2)
+  matmulAccumAT(l.grads[0], x2, g2)
   addBiasRowsGradPS(l.grads[1].basePtr, g2.basePtr, rows, l.outF)
   dx.reshape(c.saved.shape)
 

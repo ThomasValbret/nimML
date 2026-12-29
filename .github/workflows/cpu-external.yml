@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'src/nimml/ops/gemm.nim'
+      - 'src/nimml/nn/layers/linear.nim'
+      - 'src/nimml/nn/layers/sequence_linear.nim'
       - 'src/nimml/backend/dispatch.nim'
       - 'src/nimml/backend/x86/kernels_avx512.*'
       - 'tools/cpu_external_bench.py'
