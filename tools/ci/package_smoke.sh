@@ -13,6 +13,13 @@ export NIMBLE_DIR="$tmp/nimble"
 unset NIMBLE_PATH
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$NIMBLE_DIR" "$tmp/consumer"
 
+# Nimble 0.26.x can request a registry refresh on the first install even
+# with --offline. The default official cache is packages_official.json.
+# This package requires only the selected system Nim: no registry entries
+# are needed. Seed a valid empty index in the disposable store, so a
+# registry outage cannot prevent the actual installation/consumer checks.
+printf '[]\n' > "$NIMBLE_DIR/packages_official.json"
+
 nim --version
 nimble --version
 (

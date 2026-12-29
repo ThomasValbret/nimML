@@ -68,7 +68,10 @@ training step. Model checkpoints do not recreate training configuration.
 `bash tools/ci/package_smoke.sh` installs the local revision with Nimble in
 a temporary isolated store, verifies the native C/headers were copied, and
 compiles/runs the standalone quickstart outside the repository. The command
-requires the bundled Nimble and a compatible system Nim. It runs in the
+requires the bundled Nimble and a compatible system Nim. Since NimML has
+no external Nimble dependencies, the disposable store starts with an empty
+official package index and uses offline installation; this avoids Nimble's
+first-use registry refresh. It runs in the
 Linux x86 CI job and is part of the CI gate. It does not publish to a registry
 or verify installation on every operating system.
 
