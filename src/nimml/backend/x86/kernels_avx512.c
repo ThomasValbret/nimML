@@ -368,6 +368,24 @@ void nml_avx512_micro8x8(float* c, long ldc, const float* ap, const float* b,
   for (int r = 0; r < 8; ++r) _mm256_storeu_ps(c + r * ldc, acc[r]);
 }
 
+/* Two existing packed NR=8 panels, one ZMM accumulator per output row.
+ * Full 8x16 only; each coefficient keeps the same ordered FP32 FMA chain
+ * as the two 8x8 calls. No padding reads or writes outside the tile.
+ * K>=64 selection belongs to the blocked GEMM caller. */
+void nml_avx512_micro8x16(float* c, int64_t ldc, const float* ap,
+                         const float* b0, const float* b1, int64_t kc) {
+  __m512 acc[8];
+  for (int r = 0; r < 8; ++r) acc[r] = _mm512_loadu_ps(c + r * ldc);
+  for (int64_t k = 0; k < kc; ++k) {
+    const __m256 low = _mm256_loadu_ps(b0 + k * 8);
+    const __m256 high = _mm256_loadu_ps(b1 + k * 8);
+    const __m512 vb = _mm512_insertf32x8(_mm512_castps256_ps512(low), high, 1);
+    for (int r = 0; r < 8; ++r)
+      acc[r] = _mm512_fmadd_ps(_mm512_set1_ps(ap[k * 8 + r]), vb, acc[r]);
+  }
+  for (int r = 0; r < 8; ++r) _mm512_storeu_ps(c + r * ldc, acc[r]);
+}
+
 #if defined(__clang__)
 #pragma clang attribute pop
 #endif

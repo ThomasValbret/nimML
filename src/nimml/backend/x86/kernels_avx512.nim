@@ -50,3 +50,6 @@ when defined(amd64) or defined(i386):
   proc nml_avx512_micro8x8*(c: ptr UncheckedArray[Scalar]; ldc: int64;
                             ap, b: ptr UncheckedArray[Scalar];
                             ldb, kc: int64) {.importc, cdecl.}
+  proc nml_avx512_micro8x16*(c: ptr UncheckedArray[Scalar]; ldc: int64;
+                             ap, b0, b1: ptr UncheckedArray[Scalar];
+                             kc: int64) {.importc, cdecl.}

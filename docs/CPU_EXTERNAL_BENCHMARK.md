@@ -84,3 +84,24 @@ benchmark in this harness, no packaging/runtime modifications, no proof of
 real-dataset quality. FP64 oracle arithmetic is independent of NimML but
 NumPy is also one timed library; it is not an arbitrary-precision oracle.
 No actual performance results are asserted by this document.
+
+## Lot 84: paired source revisions
+
+On benchmark/GEMM PRs, CI compiles the exact same Nim worker against the
+PR base and the candidate. Both binaries run on the same host, same
+fixtures and same allowed logical CPUs in the shuffled backend order.
+The baseline is labelled `nimml-base`; its actual numerical output must
+also pass the FP64 oracle. The `candidate_vs_base` column is baseline
+median / candidate median, greater than 1 favours the candidate. With
+three budgets and six shapes this adds 18 observations (60 groups total).
+The host receipt contains the base commit and both binary hashes.
+To reproduce against a locally compiled base worker, pass
+`--baseline-nim PATH --baseline-commit SHA` to the harness. Manual runs
+without this option retain the original external-only comparison.
+
+Lot 84 retains the 8-wide packing contract; full panels avoid per-element
+tail tests, and an AVX-512-only 8x16 microkernel combines two existing B
+panels for K panels of at least 64. Short K, odd tails and other ISAs
+retain the previous microkernel paths. Every coefficient keeps its K
+accumulation order. Performance is qualified from paired observations,
+not inferred from wider SIMD registers.

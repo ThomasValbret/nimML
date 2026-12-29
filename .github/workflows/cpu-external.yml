@@ -2,6 +2,9 @@ name: CPU external comparison
 on:
   pull_request:
     paths:
+      - 'src/nimml/ops/gemm.nim'
+      - 'src/nimml/backend/dispatch.nim'
+      - 'src/nimml/backend/x86/kernels_avx512.*'
       - 'tools/cpu_external_bench.py'
       - 'tools/bench_cpu_external.nim'
       - 'tools/test_cpu_external_bench.py'
@@ -16,6 +19,8 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/nim-x86-toolchain
       - uses: actions/setup-python@v5
         with:
@@ -32,12 +37,27 @@ jobs:
       - name: Compile NimML worker (excluded from measurement)
         run: |
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_cpu_external tools/bench_cpu_external.nim
+      - name: Compile the same worker against the PR base (excluded from measurement)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/nimml-baseline" "$BASE_SHA"
+          cp tools/bench_cpu_external.nim "$RUNNER_TEMP/nimml-baseline/tools/bench_cpu_external.nim"
+          cd "$RUNNER_TEMP/nimml-baseline"
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:"$GITHUB_WORKSPACE/build/bench_cpu_external_base" tools/bench_cpu_external.nim
       - name: Run numerical qualification and record CPU measurements
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           # Run all shapes, and all standard budgets that the runner permits.
           budgets=$(python -c 'import os; print(",".join(str(n) for n in (1,2,4) if n <= len(os.sched_getaffinity(0))))')
           echo "CPU budgets: $budgets"
-          python tools/cpu_external_bench.py --nim build/bench_cpu_external --output build/cpu-external --threads "$budgets"
+          extra=()
+          if [ -n "$BASE_SHA" ]; then
+            extra+=(--baseline-nim build/bench_cpu_external_base --baseline-commit "$BASE_SHA")
+          fi
+          python tools/cpu_external_bench.py --nim build/bench_cpu_external --output build/cpu-external --threads "$budgets" "${extra[@]}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

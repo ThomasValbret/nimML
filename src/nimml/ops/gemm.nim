@@ -36,11 +36,27 @@ proc packA*(src: ptr UncheckedArray[Scalar], lda: int,
   var i = 0
   while i < mc:
     let mi = min(MR, mc - i)
-    for k in 0..<kc:
-      let base = (k0 + k)
-      for r in 0..<MR:
-        dst[d] = if r < mi: src[(i0 + i + r) * lda + base] else: 0.0
-        inc d
+    if mi == MR:
+      # Complete panels: no per-coefficient tail branch. Keep the public
+      # eight-row, k-major layout and the same exact input bits.
+      let first = (i0 + i) * lda + k0
+      for k in 0..<kc:
+        let base = first + k
+        dst[d] = src[base]
+        dst[d+1] = src[base+lda]
+        dst[d+2] = src[base+2*lda]
+        dst[d+3] = src[base+3*lda]
+        dst[d+4] = src[base+4*lda]
+        dst[d+5] = src[base+5*lda]
+        dst[d+6] = src[base+6*lda]
+        dst[d+7] = src[base+7*lda]
+        d += MR
+    else:
+      for k in 0..<kc:
+        let base = k0 + k
+        for r in 0..<MR:
+          dst[d] = if r < mi: src[(i0 + i + r) * lda + base] else: 0.0
+          inc d
     i += MR
 
 proc packB*(src: ptr UncheckedArray[Scalar], ldb: int,
@@ -51,30 +67,52 @@ proc packB*(src: ptr UncheckedArray[Scalar], ldb: int,
   var j = 0
   while j < nc:
     let nj = min(NR, nc - j)
-    for k in 0..<kc:
-      let row = (k0 + k) * ldb + j0 + j
-      for col in 0..<NR:
-        dst[d] = if col < nj: src[row + col] else: 0.0
-        inc d
+    if nj == NR:
+      for k in 0..<kc:
+        let row = (k0 + k) * ldb + j0 + j
+        copyMem(offsetPtr(dst,d), offsetPtr(src,row), NR*sizeof(Scalar))
+        d += NR
+    else:
+      for k in 0..<kc:
+        let row = (k0 + k) * ldb + j0 + j
+        for col in 0..<NR:
+          dst[d] = if col < nj: src[row + col] else: 0.0
+          inc d
     j += NR
 
 proc runPackedTile(pc: ptr UncheckedArray[Scalar]; N, ic, jc, mc, nc, kcp: int;
                    ap, bp: ptr UncheckedArray[Scalar]) =
+  # AVX-512 combines two complete eight-column panels without changing
+  # packB layout, K order, or worker ownership. Short K stays on 8x8.
+  let wide = kcp >= 64 and activeIsa() == isaAvx512Fma
   var jr = 0
   while jr < nc:
+    let paired = wide and nc-jr >= 2*NR
     let nR = min(NR, nc-jr)
+    let bOff = (jr div NR)*NR*kcp
+    let b0 = offsetPtr(bp,bOff)
     var ir = 0
     while ir < mc:
       let mR = min(MR, mc-ir)
       let cOff = (ic+ir)*N+jc+jr
       let aOff = (ir div MR)*MR*kcp
-      let bOff = (jr div NR)*NR*kcp
-      if mR == MR and nR == NR:
-        micro8x8(offsetPtr(pc,cOff), N, offsetPtr(ap,aOff), offsetPtr(bp,bOff), NR,kcp)
+      let aTile = offsetPtr(ap,aOff)
+      let cTile = offsetPtr(pc,cOff)
+      if paired:
+        let b1 = offsetPtr(bp,bOff+NR*kcp)
+        if mR == MR:
+          if not tryDispatchMicro8x16(cTile,N,aTile,b0,b1,kcp):
+            micro8x8(cTile,N,aTile,b0,NR,kcp)
+            micro8x8(offsetPtr(cTile,NR),N,aTile,b1,NR,kcp)
+        else:
+          microTail(cTile,N,aTile,b0,NR,kcp,mR,NR)
+          microTail(offsetPtr(cTile,NR),N,aTile,b1,NR,kcp,mR,NR)
+      elif mR == MR and nR == NR:
+        micro8x8(cTile,N,aTile,b0,NR,kcp)
       else:
-        microTail(offsetPtr(pc,cOff), N, offsetPtr(ap,aOff), offsetPtr(bp,bOff), NR,kcp,mR,nR)
+        microTail(cTile,N,aTile,b0,NR,kcp,mR,nR)
       ir += MR
-    jr += NR
+    jr += (if paired: 2*NR else: NR)
 
 proc gemmKernel(c, a, b: Tensor, zeroC: bool) =
   doAssert a.shape.len == 2 and b.shape.len == 2 and c.shape.len == 2
