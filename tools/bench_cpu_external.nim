@@ -43,6 +43,7 @@ proc run(dir, output: string; threads: int) =
   var samples: seq[int64]
   var outputs: seq[Tensor]
   var losses: seq[float32]
+  var tensorAllocs: seq[int]
   var isa: string
   try:
     withContext(ctx):
@@ -84,10 +85,13 @@ proc run(dir, output: string; threads: int) =
         let loss = lossMSE()
         configure(model,opt,loss,diffMode = dmManual,prepareOptimizations = true)
         for i in 0..<warmup+repeats:
+          resetBufferAllocCount()
           let start = getMonoTime()
           let value = trainStep(model,x,y,loss,opt,dmManual,0.0'f32)
           let ns = (getMonoTime()-start).inNanoseconds
-          if i >= warmup: samples.add(ns)
+          if i >= warmup:
+            samples.add(ns)
+            tensorAllocs.add(bufferAllocCount())
           losses.add(value)
         doAssert opt.t == warmup+repeats
         # Same flattened layout as the independent oracle and Torch worker:
@@ -109,7 +113,7 @@ proc run(dir, output: string; threads: int) =
       writeFile(output / "measurement.json",$(%*{
         "backend":"nimml", "version":NimVersion, "threads":threads,
         "isa":isa, "samples_ns":samples, "peak_rss_kib":peak,
-        "affinity":cpuAffinity()
+        "affinity":cpuAffinity(), "mlp_f32_buffer_allocs":tensorAllocs
       }))
   finally:
     shutdown(ctx)

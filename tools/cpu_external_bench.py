@@ -331,9 +331,16 @@ def campaign(args):
                     cmd = [sys.executable, str(Path(__file__).resolve()), "worker",
                            backend, str(fixture), str(path), str(threads)]
                 with (path / "worker.log").open("w") as log:
-                    subprocess.run(["taskset", "-c", affinity_arg, *cmd], env=env,
-                                   stdout=log, stderr=subprocess.STDOUT, check=True,
-                                   timeout=240)
+                    try:
+                        subprocess.run(["taskset", "-c", affinity_arg, *cmd], env=env,
+                                       stdout=log, stderr=subprocess.STDOUT, check=True,
+                                       timeout=240)
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                        # Surface child errors in the CI log as well as the artifact.
+                        log.flush()
+                        print((path / "worker.log").read_text(errors="replace")[-8000:],
+                              file=sys.stderr, flush=True)
+                        raise
                 m = checked_measurement(path, "nimml" if backend == "nimml-base" else backend,
                                         threads, cfg, expected)
                 m["backend"] = backend

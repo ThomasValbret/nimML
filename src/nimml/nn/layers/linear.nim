@@ -73,7 +73,7 @@ proc forwardDenseCtx(l: DenseLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] 
     return (y,LayerCtx(ctx))
   let ctx = DenseCtx(cacheX: x)
   # y = xW + b  (manuel : pas de graphe autograd sur params)
-  var y = zeros([x.shape[0], l.W.shape[1]])
+  var y = empty([x.shape[0], l.W.shape[1]])
   matmul(y, x, l.W)
   addBiasRows(y, l.b)
   (y, LayerCtx(ctx))
@@ -107,14 +107,17 @@ proc backwardDenseCtx(l: DenseLayer, ctx: LayerCtx, gy: Tensor): Tensor =
       addBiasRowsGradPS(l.grads[1].basePtr,gc.basePtr,batch,width)
     return dx
   let x = c.cacheX
-  var xT = empty([x.shape[1], x.shape[0]])
-  transpose2D(xT, x)
-  if l.pW.trainable: matmulAccum(l.grads[0], xT, gy)
-  if l.pB.trainable:
-    addBiasRowsGradPS(l.grads[1].basePtr, gy.basePtr, gy.shape[0], gy.shape[1])
-  # gx dim = inF = W.shape[0] (correctif revue)
-  var gx = zeros([x.shape[0], l.W.shape[0]])
-  matmulBA(gx, gy, l.W)
+  checkTensor(gy)
+  if gy.shape != @[x.shape[0], l.W.shape[1]]:
+    raise newException(ValueError,"Dense: invalid output gradient")
+  # Bias reduction needs logical contiguous rows as well as GEMM.
+  let gc = gy.contiguous
+  if l.pW.trainable: matmulAccumAT(l.grads[0], x, gc)
+  if l.pB.trainable and gc.numel > 0:
+    addBiasRowsGradPS(l.grads[1].basePtr, gc.basePtr, gc.shape[0], gc.shape[1])
+  # gemm initializes the output; do not zero the allocation a second time.
+  var gx = empty([x.shape[0], l.W.shape[0]])
+  matmulBA(gx, gc, l.W)
   gx
 
 method parallelGraphSafe*(l: DenseLayer):bool =
