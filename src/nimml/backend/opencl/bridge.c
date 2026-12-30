@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,7 +46,7 @@ typedef struct Api {
 struct nml_cl_context {
   Api api;
   pthread_mutex_t lock;
-  H context, queue, program, kernels[5];
+  H context, queue, program, kernels[6];
   size_t refs, used, limit;
   uint64_t max_alloc;
   int closed, tiled;
@@ -159,7 +160,7 @@ int nml_cl_probe(const char *lib,int cpu_test,int index,nml_cl_info *info,int *t
   dlclose(a.lib); return status;
 }
 static void dispose(nml_cl_context *c) {
-  for (int i=0;i<5;++i) if (c->kernels[i]) c->api.release_kernel(c->kernels[i]);
+  for (int i=0;i<6;++i) if (c->kernels[i]) c->api.release_kernel(c->kernels[i]);
   if (c->program) c->api.release_program(c->program);
   if (c->queue) c->api.release_queue(c->queue);
   if (c->context) c->api.release_context(c->context);
@@ -201,8 +202,8 @@ int nml_cl_open(const char *lib,int cpu_test,int index,size_t limit,nml_cl_conte
     status=fail(err,cap,NML_CL_RUNTIME,"OpenCL kernel build failed (%d): %s",(int)rc,log?log:"log unavailable");
     free(log); goto failed;
   }
-  const char *names[]={"elementwise","bias_rows","zero_buffer","matmul_plain","matmul_tile8"};
-  for (int i=0;i<5;++i) {
+  const char *names[]={"elementwise","bias_rows","zero_buffer","matmul_plain","matmul_tile8","train_ops"};
+  for (int i=0;i<6;++i) {
     c->kernels[i]=c->api.kernel(c->program,names[i],&rc);
     if (rc || !c->kernels[i]) { status=native(rc?rc:-48,"clCreateKernel",err,cap); goto failed; }
   }
@@ -357,4 +358,5 @@ int nml_cl_bias(nml_cl_buffer *a,nml_cl_buffer *b,int width,int relu,char *err,s
   }
   pthread_mutex_unlock(&c->lock); return status;
 }
+#include "training_impl.h"
 #undef ARG

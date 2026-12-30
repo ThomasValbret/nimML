@@ -11,6 +11,7 @@ on:
       - 'tools/ci/test_opencl_bridge.sh'
       - 'tools/ci/setup_nim_x86.sh'
       - 'examples/gpu_dense.nim'
+      - 'examples/gpu_train.nim'
       - '.github/actions/nim-x86-toolchain/**'
       - '.github/workflows/opencl.yml'
   workflow_dispatch:
@@ -47,12 +48,30 @@ jobs:
         run: |
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl tests/test_opencl.nim
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/gpu_dense examples/gpu_dense.nim
+      - name: Resident training, independent gradients and rollback (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_TRAIN_REPORT: build/opencl-training-cpu.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_training tests/test_opencl_training.nim
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_train examples/gpu_train.nim
+          build/gpu_train --cpu-test
+      - name: Training bounds-check qualification (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_TRAIN_REPORT: build/opencl-training-bounds.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_training_bounds tests/test_opencl_training.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: opencl-cpu-contracts-${{ github.run_attempt }}
           path: |
             build/opencl-cpu-report.json
+            build/opencl-training-cpu.json
+            build/opencl-training-bounds.json
             build/opencl-devices.txt
           if-no-files-found: warn
   gpu-hardware:
@@ -68,12 +87,16 @@ jobs:
         env:
           NIMML_OPENCL_TEST_DEVICE: gpu
           NIMML_OPENCL_REPORT: build/opencl-gpu-report.json
+          NIMML_OPENCL_TRAIN_REPORT: build/opencl-training-gpu.json
         run: |
           mkdir -p build
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_gpu tests/test_opencl.nim
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_training_gpu tests/test_opencl_training.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: opencl-gpu-hardware-${{ github.run_attempt }}
-          path: build/opencl-gpu-report.json
+          path: |
+            build/opencl-gpu-report.json
+            build/opencl-training-gpu.json
           if-no-files-found: warn

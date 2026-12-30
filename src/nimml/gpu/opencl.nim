@@ -251,7 +251,7 @@ proc matmul*(a,b: OpenClTensor): OpenClTensor =
                         cint(b.dims[1]),addr result.native,addr error[0],csize_t(error.len)),error)
 
 proc dense*(x,weight,bias: OpenClTensor; useRelu=false): OpenClTensor =
-  ## Inference-only x @ weight + bias, optionally ReLU. Intermediates stay
+  ## Forward x @ weight + bias, optionally ReLU. Intermediates stay
   ## on the selected device; no cached weights or CPU operations.
   requirePair(x,weight)
   requirePair(x,bias)
@@ -266,3 +266,5 @@ proc dense*(x,weight,bias: OpenClTensor; useRelu=false): OpenClTensor =
   except:
     close(result)
     raise
+
+include ./opencl_training
