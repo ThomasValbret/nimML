@@ -141,7 +141,8 @@ try:
     let control = newOpenClTrainingSession(model,ownX,ownY,batchSize=3)
     let snapshot = sessionStateToJson(s)
     let edited = sessionStateToJson(s)
-    edited["indices"][0] = %999
+    # JsonNode exposes array mutation through elems, not an integer []=.
+    edited["indices"].elems[0] = %999
     edited["rng"]["state"] = %"0"
     doAssert sessionStateToJson(s) == snapshot
     ownX.fill(99)
@@ -194,8 +195,8 @@ try:
       of 0: root["schema"] = %"unknown"
       of 1: root["cursor"] = %(-1)
       of 2: root["cursor"] = %4
-      of 3: root["indices"][0] = root["indices"][1]
-      of 4: root["indices"][0] = %7
+      of 3: root["indices"].elems[0] = root["indices"][1]
+      of 4: root["indices"].elems[0] = %7
       of 5: root["indices"] = %*[0,1]
       of 6: root["rng"]["inc"] = %"2"
       of 7: root["learning_rate"] = %0
