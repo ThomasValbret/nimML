@@ -44,7 +44,7 @@ proc close*(m: OpenClModel) =
   m.owner = nil
 
 proc toOpenCl*(source: Model; ctx: OpenClContext;
-               discardTrainingState=false): OpenClModel =
+               discardTrainingState=false; optimizer=openClSgd()): OpenClModel =
   ## Snapshot structure and parameters, not CPU optimizer/gradients/caches.
   ## A configured/bound/checkpointed source requires explicit permission to
   ## reset training state; even then source state is never modified.
@@ -98,11 +98,20 @@ proc toOpenCl*(source: Model; ctx: OpenClContext;
   for i,owner in slots.ownerIndices:
     require(i == owner and slots.values[i] != nil,"shared or frozen parameter slot")
   result = OpenClModel(owner:ctx,widths:widths,modelName:source.name,layerNames:names)
-  result.engine = newOpenClMlp(ctx,weights,biases)
+  result.engine = newOpenClMlp(ctx,weights,biases,optimizer=optimizer)
 
 proc trainingSteps*(m: OpenClModel): int =
   live(m)
   trainingSteps(m.engine)
+
+proc optimizerConfig*(m: OpenClModel): OpenClOptimizerConfig =
+  live(m)
+  optimizerConfig(m.engine)
+
+proc optimizerStateToCpu*(m: OpenClModel): OpenClOptimizerSnapshot =
+  ## Detached diagnostics; not a restorable optimizer checkpoint.
+  live(m)
+  optimizerStateToCpu(m.engine)
 
 proc parametersToCpu*(m: OpenClModel): tuple[weights,biases: seq[Tensor]] =
   live(m)
@@ -132,9 +141,11 @@ proc saveModel*(m: OpenClModel; path: string) =
   let snapshot = toCpuModel(m)
   checkpoint.saveModel(snapshot,path)
 
-proc loadOpenClModel*(ctx: OpenClContext; path: string): OpenClModel =
+proc loadOpenClModel*(ctx: OpenClContext; path: string;
+                      optimizer=openClSgd()): OpenClModel =
+  ## Weights only: selected optimizer starts fresh with no moments or steps.
   let source = checkpoint.loadModel(path)
-  toOpenCl(source,ctx)
+  toOpenCl(source,ctx,optimizer=optimizer)
 
 proc input(m: OpenClModel; x: Tensor; allowEmpty: bool) =
   live(m)
@@ -217,7 +228,7 @@ proc checkFit(m: OpenClModel; epochs,batches: int; learningRate: float32) =
 
 proc fit*(m: OpenClModel; x,y: OpenClTensor; epochs: int;
           learningRate=0.01'f32): History =
-  ## Full-batch resident mode. Each epoch is one transactional SGD step.
+  ## Full-batch resident mode. Each epoch is one transactional optimizer step.
   checkFit(m,epochs,1,learningRate)
   discard evaluate(m,x,y) # preflight shape/context/numerics without an update
   for epoch in 0..<epochs:

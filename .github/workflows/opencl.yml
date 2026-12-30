@@ -85,6 +85,20 @@ jobs:
           POCL_MAX_PTHREAD_COUNT: '2'
         run: |
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_models_bounds tests/test_opencl_models.nim
+      - name: Adam and AdamW independent FP64 trajectories and rollback (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_ADAM_REPORT: build/opencl-adam-cpu.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_optimizers tests/test_opencl_optimizers.nim
+      - name: Adam and AdamW bounds-check qualification (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_ADAM_REPORT: build/opencl-adam-bounds.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_optimizers_bounds tests/test_opencl_optimizers.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -95,6 +109,8 @@ jobs:
             build/opencl-training-bounds.json
             build/opencl-models-cpu.json
             build/opencl-models-bounds.json
+            build/opencl-adam-cpu.json
+            build/opencl-adam-bounds.json
             build/opencl-devices.txt
           if-no-files-found: warn
   gpu-hardware:
@@ -112,11 +128,13 @@ jobs:
           NIMML_OPENCL_REPORT: build/opencl-gpu-report.json
           NIMML_OPENCL_TRAIN_REPORT: build/opencl-training-gpu.json
           NIMML_OPENCL_MODELS_REPORT: build/opencl-models-gpu.json
+          NIMML_OPENCL_ADAM_REPORT: build/opencl-adam-gpu.json
         run: |
           mkdir -p build
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_gpu tests/test_opencl.nim
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_training_gpu tests/test_opencl_training.nim
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_models_gpu tests/test_opencl_models.nim
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_optimizers_gpu tests/test_opencl_optimizers.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -125,4 +143,5 @@ jobs:
             build/opencl-gpu-report.json
             build/opencl-training-gpu.json
             build/opencl-models-gpu.json
+            build/opencl-adam-gpu.json
           if-no-files-found: warn

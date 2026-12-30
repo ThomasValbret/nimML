@@ -28,3 +28,4 @@
 "    out[i]=total;\n"
 "  }\n"
 "}\n"
+#include "adam_kernels.h"

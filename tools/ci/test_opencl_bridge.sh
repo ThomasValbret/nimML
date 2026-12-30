@@ -8,3 +8,6 @@ cc "${flags[@]}" -fPIC -shared "$root/tests/support/opencl_mock.c" -o "$tmp/mock
 cc "${flags[@]}" "$root/tests/test_opencl_bridge.c" \
   "$root/src/nimml/backend/opencl/bridge.c" -ldl -pthread -o "$tmp/test"
 ASAN_OPTIONS=detect_leaks=1 "$tmp/test" "$tmp/mock.so"
+cc "${flags[@]}" "$root/tests/test_opencl_adam_bridge.c" \
+  "$root/src/nimml/backend/opencl/bridge.c" -ldl -pthread -o "$tmp/test_adam"
+ASAN_OPTIONS=detect_leaks=1 "$tmp/test_adam" "$tmp/mock.so"
