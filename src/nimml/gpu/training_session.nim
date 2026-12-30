@@ -21,7 +21,7 @@ type
   OpenClTrainingSession* = ref object
     state: OpenClSessionState
   OpenClBatchResult* = object
-    loss*: float32                  ## Mean MSE before this update.
+    loss*: float32                  ## Mean objective before this update.
     epoch*,batch*,samples*: int     ## Epoch is 1-based; batch is 0-based.
     epochFinished*: bool
     epochLoss*: float64             ## Weighted mean of committed batches so far.
@@ -57,19 +57,18 @@ proc datasetKey(x,y: Tensor): string =
       start += count
   sha256(signature)
 
-proc ownedSessionData(x,y: Tensor; widths: seq[int]; maxDataBytes: int):
-    tuple[x,y: Tensor,key: string] =
+proc ownedSessionData(x,y: Tensor; widths: seq[int]; maxDataBytes: int;
+                      objective=oclMse): tuple[x,y: Tensor,key: string] =
   checkTensor(x)
   checkTensor(y)
   require(not x.requiresGrad and not y.requiresGrad,"detach session data explicitly")
   require(x.shape.len == 2 and y.shape.len == 2 and
-    x.shape[0] > 0 and x.shape[0] <= sessionRowLimit and
-    x.shape[1] == widths[0] and y.shape == @[x.shape[0],widths[^1]],
+    x.shape[0] > 0 and x.shape[0] <= sessionRowLimit and x.shape[1] == widths[0],
     "invalid session dataset shape/row limit")
   require(maxDataBytes >= 4 and x.numel <= maxDataBytes div 4 and
     y.numel <= maxDataBytes div 4-x.numel,"session host data budget")
   hostFinite(x)
-  hostFinite(y)
+  hostTargets(y,x.shape[0],widths[^1],objective)
   result.x = empty(x.shape)
   result.y = empty(y.shape)
   result.x.copyInto(x)
@@ -78,7 +77,6 @@ proc ownedSessionData(x,y: Tensor; widths: seq[int]; maxDataBytes: int):
 
 proc sessionLoader(x,y: Tensor; size: int; shuffle: bool; random: Rng): DataLoader =
   ## makeBatch-only loader: no unused double buffers or prefetch worker.
-  ## Geometry has been checked; indices and RNG are private to the session.
   let rows = x.shape[0]
   require(size > 0 and size <= rows,"invalid session batch size")
   DataLoader(ds:tensorDataset(x,y),batchSize:size,shuffle:shuffle,rng:random,
@@ -87,28 +85,30 @@ proc sessionLoader(x,y: Tensor; size: int; shuffle: bool; random: Rng): DataLoad
 proc newOpenClTrainingSession*(source: OpenClModel; x,y: Tensor;
     batchSize=32; learningRate=0.01'f32; shuffle=true; seed=42'u64;
     maxDataBytes=256*1024*1024): OpenClTrainingSession =
-  ## Independent copy INCLUDING optimizer history. Closing/updating the source
-  ## or mutating caller data does not alter this session (context stays shared).
+  ## Independent copy INCLUDING optimizer history and objective.
   live(source)
   sessionRate(learningRate)
   require(batchSize > 0,"session batchSize must be positive")
-  let data = ownedSessionData(x,y,source.widths,maxDataBytes)
+  let data = ownedSessionData(x,y,source.widths,maxDataBytes,source.objective)
   let dl = sessionLoader(data.x,data.y,min(batchSize,x.shape[0]),shuffle,newRng(seed))
   prepareEpoch(dl)
   let owned = OpenClModel(owner:source.owner,widths:source.widths,
-    modelName:source.modelName,layerNames:source.layerNames)
+    modelName:source.modelName,layerNames:source.layerNames,objective:source.objective)
   let state = OpenClSessionState(model:owned,dataX:data.x,dataY:data.y,
     loader:dl,dataKey:data.key,initialStep:trainingSteps(source),rate:learningRate)
   result = OpenClTrainingSession(state:state)
   owned.engine = newOpenClMlpFromState(source.owner,snapshotTraining(source.engine))
 
 proc trainingSteps*(s: OpenClTrainingSession): int = trainingSteps(liveSession(s).model)
+proc lossKind*(s: OpenClTrainingSession): OpenClLossKind = lossKind(liveSession(s).model)
 proc optimizerStateToCpu*(s: OpenClTrainingSession): OpenClOptimizerSnapshot =
   optimizerStateToCpu(liveSession(s).model)
 proc parametersToCpu*(s: OpenClTrainingSession): tuple[weights,biases: seq[Tensor]] =
   parametersToCpu(liveSession(s).model)
 proc toCpuModel*(s: OpenClTrainingSession): Model = toCpuModel(liveSession(s).model)
 proc predict*(s: OpenClTrainingSession; x: Tensor): Tensor = predict(liveSession(s).model,x)
+proc predictProbabilities*(s: OpenClTrainingSession; x: Tensor): Tensor =
+  predictProbabilities(liveSession(s).model,x)
 proc evaluate*(s: OpenClTrainingSession; x,y: Tensor; batchSize=32): EvalResult =
   evaluate(liveSession(s).model,x,y,batchSize)
 
@@ -118,7 +118,7 @@ proc setLearningRate*(s: OpenClTrainingSession; rate: float32) =
   state.rate = rate
 
 proc sessionStateToJson*(s: OpenClTrainingSession): JsonNode =
-  ## Detached diagnostics; editing this JSON never mutates a live session.
+  ## Detached progress diagnostics; objective lives in the nested model.
   let state = liveSession(s)
   let dl = state.loader
   %*{"schema":OpenClSessionSchema,"x_shape":state.dataX.shape,
@@ -129,8 +129,7 @@ proc sessionStateToJson*(s: OpenClTrainingSession): JsonNode =
     "weighted_loss":state.weightedLoss}
 
 proc trainNextBatch*(s: OpenClTrainingSession): OpenClBatchResult =
-  ## A failed upload/step retains model, cursor, permutation AND RNG, including
-  ## when attempting the first batch of a new epoch. Exclusive synchronous use.
+  ## Failure preserves model, cursor, permutation AND RNG, even at epoch start.
   let state = liveSession(s)
   let old = state.loader
   require(trainingSteps(state.model) < high(int),"session step overflow")
