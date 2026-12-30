@@ -41,4 +41,5 @@ static const char nml_cl_source[] =
 "  }\n"
 "  if (row<(size_t)rows && col<(size_t)cols) out[row*(size_t)cols+col]=sum;\n"
 "}\n"
+#include "training_kernels.h"
 ;

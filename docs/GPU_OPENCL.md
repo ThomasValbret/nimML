@@ -1,9 +1,12 @@
-# Optional GPU execution — lot 88
+# Optional GPU execution — lots 88–89
 
-Status: first explicit OpenCL FP32 backend, Linux. This is a working execution
+Status: explicit OpenCL FP32 backend, Linux. This is a working execution
 path in source, not a declaration that all NimML models support GPU training.
 Check the exact-commit CI receipt and the physical-device qualification
 separately. A PoCL CPU pass does not qualify a physical GPU or vendor driver.
+
+Lot 89 adds [resident Dense/ReLU training with MSE and plain SGD](GPU_TRAINING.md).
+Its manual training API is separate from the CPU Model/autograd interfaces.
 
 ## Scope and compatibility
 
@@ -16,17 +19,19 @@ Other operating systems are not claimed by this implementation.
 
 The API supports owned contiguous FP32 device tensors; explicit upload and
 download; matching-shape addition and multiplication; ReLU; rank-2 matrix
-multiplication; and Dense inference (`x @ W + b`, optional ReLU). The GEMM
+multiplication; and Dense forward (`x @ W + b`, optional ReLU). The GEMM
 uses an 8x8 local-memory kernel where supported, with a plain OpenCL kernel
 otherwise. Both execute on the selected device. Scalar, zero-sized and
 noncontiguous CPU inputs are handled during explicit transfer.
 
-This first backend does **not** implement GPU autograd, optimizers, `fit`,
+This backend does **not** implement general GPU autograd, `fit`, Adam,
 transparent `Model.to(device)`, convolution, attention, broadcasting, reduced
 precision, asynchronous streams, multiple-device scheduling or zero-copy
 interop. CPU `Tensor` still denotes CPU storage. Device buffers are a separate
 opaque type; putting an OpenCL memory object behind a CPU pointer would be
 unsafe. A tracked CPU tensor must be explicitly detached before upload.
+The opt-in `OpenClMlp` uses a separate manual backward and transactional SGD;
+see its [training contract](GPU_TRAINING.md).
 
 ## Minimal resident inference
 
@@ -92,8 +97,10 @@ qualification uses explicit FP64 reference tolerances, not bitwise GPU claims.
    actual OpenCL C kernels using the explicit CPU test device, e.g. PoCL.
    Covers transfers/views, elementwise results, GEMM tails and empty dimensions,
    Dense, budget failures, foreign contexts, use-after-close and owner lifetime.
-3. The same test with `NIMML_OPENCL_TEST_DEVICE=gpu` requires a GPU device and
-   fails when absent. JSON receipts explicitly record `is_gpu`, device identity,
+   `tests/test_opencl_training.nim` adds gradients, training and rollback tests
+   in both release and bounds/overflow-check builds.
+3. The same tests with `NIMML_OPENCL_TEST_DEVICE=gpu` require a GPU device and
+   fail when absent. JSON receipts explicitly record `is_gpu`, device identity,
    compiler and commit. No skipped test is reported as a hardware pass.
 
 The dedicated workflow runs levels 1 and 2 on hosted Linux. The physical-GPU
@@ -109,11 +116,11 @@ NIMML_OPENCL_TEST_DEVICE=cpu NIMML_OPENCL_REPORT=build/opencl-cpu.json nim c -r 
 
 ## Next implementation boundaries
 
-First qualify actual hardware and transfer/compute costs, then add a shared
-backend dispatch contract and training primitives with independent gradient
-checks. Integrating high-level models, optimizer state and interoperability
-must preserve the existing CPU reference path. Native CUDA/HIP/Metal, BLAS
-libraries and DLPack are separate integrations, not implemented by this lot.
+Qualify actual hardware and transfer/compute costs, then connect a shared
+backend dispatch contract to higher-level models and optimizer state.
+The independent gradient checks in lot 89 do not establish general model
+compatibility. Integration must preserve the existing CPU reference path.
+Native CUDA/HIP/Metal, BLAS libraries and DLPack are separate integrations.
 
 Protocol references: [OpenCL device types](https://registry.khronos.org/OpenCL/specs/unified/refpages/man/html/clGetDeviceIDs.html),
 [OpenCL execution](https://registry.khronos.org/OpenCL/specs/unified/refpages/man/html/clEnqueueNDRangeKernel.html),
