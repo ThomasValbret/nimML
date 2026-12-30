@@ -30,3 +30,4 @@
 "}\n"
 #include "adam_kernels.h"
 #include "classification_kernels.h"
+#include "convolution_kernels.h"

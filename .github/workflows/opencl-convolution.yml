@@ -1,0 +1,97 @@
+name: OpenCL convolution qualification
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/gpu.nim'
+      - 'src/nimml/gpu/**'
+      - 'src/nimml/backend/opencl/**'
+      - 'src/nimml/core/**'
+      - 'tests/test_opencl_convolution.nim'
+      - 'tests/test_opencl_conv_bridge.c'
+      - 'tests/support/opencl*mock.c'
+      - 'tools/ci/test_opencl_conv_bridge.sh'
+      - 'examples/gpu_convolution.nim'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+      - '.github/workflows/opencl-convolution.yml'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Also run on a configured physical OpenCL GPU runner'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pocl-convolution:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Native ownership, overflow and late failures (non-computing mock)
+        run: bash tools/ci/test_opencl_conv_bridge.sh
+      - name: Install PoCL CPU (not physical GPU qualification)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+          mkdir -p build
+          clinfo > build/opencl-convolution-device.txt
+      - name: Convolution and VJP against independent FP64 reference
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_CONV_REPORT: build/opencl-convolution-cpu.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_convolution tests/test_opencl_convolution.nim
+      - name: Same suite with bounds and overflow checks
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_CONV_REPORT: build/opencl-convolution-bounds.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_convolution_bounds tests/test_opencl_convolution.nim
+      - name: Run manual resident convolution training example
+        env:
+          NIMML_OPENCL_CONV_EXAMPLE_REPORT: build/opencl-convolution-example.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_convolution examples/gpu_convolution.nim
+          build/gpu_convolution --cpu-test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-convolution-cpu-${{ github.run_attempt }}
+          path: |
+            build/opencl-convolution-cpu.json
+            build/opencl-convolution-bounds.json
+            build/opencl-convolution-example.json
+            build/opencl-convolution-device.txt
+          if-no-files-found: warn
+  gpu-convolution:
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    runs-on: [self-hosted, linux, gpu, opencl]
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Require actual GPU for convolution qualification
+        env:
+          NIMML_OPENCL_TEST_DEVICE: gpu
+          NIMML_OPENCL_CONV_REPORT: build/opencl-convolution-gpu.json
+          NIMML_OPENCL_CONV_EXAMPLE_REPORT: build/opencl-convolution-example-gpu.json
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_convolution tests/test_opencl_convolution.nim
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_convolution examples/gpu_convolution.nim
+          build/gpu_convolution
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-convolution-hardware-${{ github.run_attempt }}
+          path: |
+            build/opencl-convolution-gpu.json
+            build/opencl-convolution-example-gpu.json
+          if-no-files-found: warn
