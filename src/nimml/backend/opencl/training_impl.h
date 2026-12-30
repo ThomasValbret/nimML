@@ -25,7 +25,7 @@ int nml_cl_train(nml_cl_buffer *a,nml_cl_buffer *b,int op,int rows,int cols,
   if (!status) status=allocate(c,output_count,&result,err,cap);
   if (!status && output_count) {
     I rc=0;
-    if (!a->count) { /* Sum of zero rows: no NULL cl_mem kernel argument. */
+    if (!a->count) {
       H kernel=c->kernels[2]; UL count=output_count;
       ARG(kernel,0,result->memory); ARG(kernel,1,count);
       status=native(rc,"clSetKernelArg(empty sum)",err,cap);
@@ -43,3 +43,4 @@ int nml_cl_train(nml_cl_buffer *a,nml_cl_buffer *b,int op,int rows,int cols,
   if (status && result) free_locked(result); else *out=result;
   pthread_mutex_unlock(&c->lock); return status;
 }
+#include "adam_impl.h"

@@ -1,5 +1,5 @@
 ## Included by opencl.nim: uses its private ownership/validation helpers.
-## Manual Dense/ReLU backward and transactional plain SGD; no CPU autograd.
+## Manual Dense/ReLU backward and transactional optimizers; no CPU autograd.
 import std/math
 
 proc nativeTrain(a,b: ptr NativeBuffer; op,rows,cols: cint; rate: float32;
@@ -85,7 +85,9 @@ proc requireFinite(x: OpenClTensor) =
 
 proc checkRate(rate: float32) =
   if classify(rate) in {fcNan,fcInf,fcNegInf} or rate <= 0:
-    raise newException(OpenClError,"SGD rate must be finite and positive")
+    raise newException(OpenClError,"Learning rate must be finite and positive")
+
+include ./opencl_optimizer
 
 proc sgdCandidate*(value,gradient: OpenClTensor; learningRate: float32): OpenClTensor =
   ## Pure operation: value - learningRate*gradient, no in-place mutation.
@@ -129,11 +131,27 @@ proc denseBackward*(x,weight,upstream: OpenClTensor;
     close(rightTranspose)
     if activation != nil: close(grad)
 
-type OpenClMlp* = ref object
-  owner: OpenClContext
-  weightsDev,biasesDev: seq[OpenClTensor]
-  stepsDone: int
-  closed: bool
+type
+  OpenClAdamState = object
+    mw,vw,mb,vb: seq[OpenClTensor]
+  OpenClOptimizerSnapshot* = object
+    ## Detached diagnostics only; not a restorable training checkpoint.
+    config*: OpenClOptimizerConfig
+    steps*: int
+    firstWeights*,secondWeights*,firstBiases*,secondBiases*: seq[Tensor]
+  OpenClMlp* = ref object
+    owner: OpenClContext
+    weightsDev,biasesDev: seq[OpenClTensor]
+    optimizer: OpenClOptimizerConfig
+    adamState: OpenClAdamState
+    stepsDone: int
+    closed: bool
+
+proc close(state: OpenClAdamState) =
+  for value in state.mw: close(value)
+  for value in state.vw: close(value)
+  for value in state.mb: close(value)
+  for value in state.vb: close(value)
 
 proc close*(model: OpenClMlp) =
   ## Does not close the context or user-owned inputs.
@@ -141,6 +159,8 @@ proc close*(model: OpenClMlp) =
   model.closed=true
   for value in model.weightsDev: close(value)
   for value in model.biasesDev: close(value)
+  close(model.adamState)
+  model.adamState=OpenClAdamState()
   model.weightsDev.setLen(0)
   model.biasesDev.setLen(0)
   model.owner=nil
@@ -150,10 +170,12 @@ proc requireModel(model: OpenClMlp) =
     raise newException(OpenClError,"OpenCL MLP is nil or closed")
   requireContext(model.owner)
 
-proc newOpenClMlp*(ctx: OpenClContext; weights,biases: openArray[Tensor]): OpenClMlp =
+proc newOpenClMlp*(ctx: OpenClContext; weights,biases: openArray[Tensor];
+                   optimizer=openClSgd()): OpenClMlp =
   ## Owned copies; hidden Dense layers use ReLU, final layer is linear.
   ## CPU arrays are initialization only, never consulted during training.
   requireContext(ctx)
+  validateOptimizer(optimizer)
   if weights.len == 0 or weights.len != biases.len:
     raise newException(OpenClError,"Provide one weight and bias per OpenCL Dense layer")
   for i in 0..<weights.len:
@@ -164,7 +186,7 @@ proc newOpenClMlp*(ctx: OpenClContext; weights,biases: openArray[Tensor]): OpenC
       raise newException(OpenClError,"Invalid OpenCL MLP parameter shape")
     if i > 0 and weights[i-1].shape[1] != ws[0]:
       raise newException(OpenClError,"OpenCL MLP layers do not compose")
-  result=OpenClMlp(owner:ctx)
+  result=OpenClMlp(owner:ctx,optimizer:optimizer)
   try:
     for i in 0..<weights.len:
       result.weightsDev.add(toDevice(ctx,weights[i]))
@@ -178,6 +200,20 @@ proc newOpenClMlp*(ctx: OpenClContext; weights,biases: openArray[Tensor]): OpenC
 proc trainingSteps*(model: OpenClMlp): int =
   requireModel(model)
   model.stepsDone
+
+proc optimizerConfig*(model: OpenClMlp): OpenClOptimizerConfig =
+  requireModel(model)
+  model.optimizer
+
+proc optimizerStateToCpu*(model: OpenClMlp): OpenClOptimizerSnapshot =
+  ## Explicit detached snapshots. Moments are empty before the first success.
+  requireModel(model)
+  result.config=model.optimizer
+  result.steps=model.stepsDone
+  for value in model.adamState.mw: result.firstWeights.add(toCpu(value))
+  for value in model.adamState.vw: result.secondWeights.add(toCpu(value))
+  for value in model.adamState.mb: result.firstBiases.add(toCpu(value))
+  for value in model.adamState.vb: result.secondBiases.add(toCpu(value))
 
 proc parametersToCpu*(model: OpenClMlp): tuple[weights,biases: seq[Tensor]] =
   ## Explicit detached snapshots. No mutable device parameter handles escape.
@@ -205,12 +241,13 @@ proc predict*(model: OpenClMlp; x: OpenClTensor): OpenClTensor =
     for value in intermediates:
       if value != result: close(value)
 
+proc oldMoment(values: seq[OpenClTensor]; i: int): OpenClTensor =
+  if values.len == 0: nil else: values[i]
+
 proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
                 learningRate=0.01'f32): float32 =
-  ## Synchronous full-batch manual VJP + plain SGD (no momentum/decay).
-  ## Returns PRE-update mean MSE. All candidate parameters and gradients
-  ## must be finite before a single model-visible commit. Recoverable errors
-  ## preserve all original parameters and the step counter.
+  ## Returns PRE-update mean MSE. All parameters AND optimizer moments
+  ## commit together. Recoverable errors preserve state and the step counter.
   ## Only loss/finite flags cross to CPU; no tensor or weight readbacks.
   requireInput(model,x)
   requirePair(x,target)
@@ -225,6 +262,11 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
   var temporaries: seq[OpenClTensor]
   var nextWeights = newSeq[OpenClTensor](model.weightsDev.len)
   var nextBiases = newSeq[OpenClTensor](model.biasesDev.len)
+  var nextAdam: OpenClAdamState
+  if model.optimizer.kind != oclSgd:
+    nextAdam=OpenClAdamState(mw:newSeq[OpenClTensor](model.weightsDev.len),
+      vw:newSeq[OpenClTensor](model.weightsDev.len),
+      mb:newSeq[OpenClTensor](model.biasesDev.len),vb:newSeq[OpenClTensor](model.biasesDev.len))
   var committed=false
   try:
     for i in 0..<model.weightsDev.len:
@@ -247,23 +289,41 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
       requireFinite(grad.input)
       requireFinite(grad.weight)
       requireFinite(grad.bias)
-      nextWeights[i]=sgdCandidate(model.weightsDev[i],grad.weight,learningRate)
-      nextBiases[i]=sgdCandidate(model.biasesDev[i],grad.bias,learningRate)
-      requireFinite(nextWeights[i])
-      requireFinite(nextBiases[i])
+      if model.optimizer.kind == oclSgd:
+        nextWeights[i]=sgdCandidate(model.weightsDev[i],grad.weight,learningRate)
+        nextBiases[i]=sgdCandidate(model.biasesDev[i],grad.bias,learningRate)
+        requireFinite(nextWeights[i])
+        requireFinite(nextBiases[i])
+      else:
+        let weight=adamCandidate(model.weightsDev[i],grad.weight,
+          oldMoment(model.adamState.mw,i),oldMoment(model.adamState.vw,i),
+          model.optimizer,model.stepsDone+1,learningRate)
+        nextWeights[i]=weight.value
+        nextAdam.mw[i]=weight.moment
+        nextAdam.vw[i]=weight.variance
+        let bias=adamCandidate(model.biasesDev[i],grad.bias,
+          oldMoment(model.adamState.mb,i),oldMoment(model.adamState.vb,i),
+          model.optimizer,model.stepsDone+1,learningRate)
+        nextBiases[i]=bias.value
+        nextAdam.mb[i]=bias.moment
+        nextAdam.vb[i]=bias.variance
       upstream=grad.input
     # No fallible GPU calls or allocations beyond this point.
     let oldWeights=model.weightsDev
     let oldBiases=model.biasesDev
+    let oldAdam=model.adamState
     model.weightsDev=move(nextWeights)
     model.biasesDev=move(nextBiases)
+    model.adamState=move(nextAdam)
     inc model.stepsDone
     committed=true
     for value in oldWeights: close(value)
     for value in oldBiases: close(value)
+    close(oldAdam)
   finally:
     for i in 1..<activations.len: close(activations[i])
     for value in temporaries: close(value)
     if not committed:
       for value in nextWeights: close(value)
       for value in nextBiases: close(value)
+      close(nextAdam)
