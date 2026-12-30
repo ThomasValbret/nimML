@@ -39,9 +39,9 @@ int main(int argc,char **argv) {
     assert(nml_cl_elementwise(a,a,0,&b,error,sizeof(error))!=0 && !b);
     assert(nml_cl_used(ctx)==16 && live()==infrastructure+1);unsetenv(name);
   }
-  /* Training operations are pure even if allocation/argument/execution fails.
-   * This mock does NOT verify numerical results: PoCL/GPU tests do that. */
-  for(int op=0;op<=6;++op) {
+  /* Training operations, including op 7 (owned copy), are pure even if
+   * allocation/argument/execution fails. This mock is not numerical evidence. */
+  for(int op=0;op<=7;++op) {
     for(int stage=0;stage<3;++stage) {
       const char *name=stage==0?"NIMML_MOCK_ALLOC_FAIL":stage==1?"NIMML_MOCK_ARG_FAIL":"NIMML_MOCK_RUN_FAIL";
       setenv(name,"1",1);
@@ -55,7 +55,8 @@ int main(int argc,char **argv) {
     assert(nml_cl_used(ctx)==16 && live()==infrastructure+1);
   }
   assert(nml_cl_train(a,a,0,2,3,0,&b,error,sizeof(error))==NML_CL_INVALID && !b);
-  assert(nml_cl_train(a,a,7,2,2,0,&b,error,sizeof(error))==NML_CL_INVALID && !b);
+  assert(nml_cl_train(a,a,-1,2,2,0,&b,error,sizeof(error))==NML_CL_INVALID && !b);
+  assert(nml_cl_train(a,a,8,2,2,0,&b,error,sizeof(error))==NML_CL_INVALID && !b);
   for(int i=0;i<3;++i) {
     float rate=i==0?0.0f:i==1?INFINITY:NAN;
     assert(nml_cl_train(a,a,4,0,0,rate,&b,error,sizeof(error))==NML_CL_INVALID && !b);
