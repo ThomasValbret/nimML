@@ -18,6 +18,8 @@
 "    out[i]=(2.0f/(float)count)*(a[i]-b[i]);\n"
 "  } else if (op==4) {\n"
 "    out[i]=a[i]-rate*b[i];\n"
+"  } else if (op==7) {\n"
+"    out[i]=a[i]; /* Owned reshape copy: preserve logical flat order. */\n"
 "  } else {\n"
 "    size_t first=i*256, stop=first+min((size_t)256,(size_t)count-first);\n"
 "    float total=0.0f;\n"

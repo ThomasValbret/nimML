@@ -1,5 +1,5 @@
 ## Included by training_session.nim. Outer progress/data format composes the
-## versioned model checkpoint, which owns the objective as well as the weights.
+## versioned model checkpoint, which owns topology, objective and weights.
 proc sessionManifest(path: string): JsonNode =
   %*{"schema":OpenClSessionSchema,
     "session_sha256":sha256File(path / "session.json"),
@@ -60,7 +60,7 @@ proc decodeSession(root: JsonNode; stored: StoredOpenClState; x,y: Tensor;
     "seen","weighted_loss"])
   checkpointRequire(root["schema"].kind == JString and
     root["schema"].getStr() == OpenClSessionSchema,"unsupported session schema")
-  let data = ownedSessionData(x,y,stored.widths,maxDataBytes,stored.objective)
+  let data = ownedSessionData(x,y,stored.widths,maxDataBytes,stored.objective,stored.snapshot.cnn)
   checkpointRequire(root["x_shape"] == %(data.x.shape) and root["y_shape"] == %(data.y.shape),
     "session dataset geometry mismatch")
   checkpointRequire(root["data_sha256"].kind == JString and
@@ -115,7 +115,7 @@ proc loadOpenClTrainingSession*(ctx: OpenClContext; path: string; x,y: Tensor;
   let stored = readTrainingCheckpoint(path / "model",maxBytes)
   let state = decodeSession(metadata,stored,x,y,maxDataBytes)
   state.model = OpenClModel(owner:ctx,widths:stored.widths,modelName:stored.name,
-    layerNames:stored.layerNames,objective:stored.objective)
+    layerNames:stored.layerNames,objective:stored.objective,cnn:copyCnnSpec(stored.snapshot.cnn))
   result = OpenClTrainingSession(state:state)
   state.model.engine = newOpenClMlpFromState(ctx,stored.snapshot)
 
@@ -125,8 +125,8 @@ proc restoreTrainingSessionCheckpoint*(s: OpenClTrainingSession; path: string;
   let candidate = loadOpenClTrainingSession(state.model.owner,path,
     state.dataX,state.dataY,maxBytes,maxDataBytes)
   try:
-    checkpointRequire(candidate.state.model.widths == state.model.widths,
-      "session architecture mismatch")
+    checkpointRequire(candidate.state.model.widths == state.model.widths and
+      candidate.state.model.cnn == state.model.cnn,"session architecture mismatch")
     checkpointRequire(candidate.state.model.objective == state.model.objective,
       "session training loss mismatch")
     checkpointRequire(optimizerConfig(candidate.state.model) == optimizerConfig(state.model),

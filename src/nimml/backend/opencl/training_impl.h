@@ -3,7 +3,7 @@ int nml_cl_train(nml_cl_buffer *a,nml_cl_buffer *b,int op,int rows,int cols,
                  float rate,nml_cl_buffer **out,char *err,size_t cap) {
   if (!out) return fail(err,cap,NML_CL_INVALID,"Nil training output handle");
   *out=NULL;
-  if (!a || op<0 || op>6)
+  if (!a || op<0 || op>7)
     return fail(err,cap,NML_CL_INVALID,"Invalid OpenCL training operation");
   const int binary=(op>=2 && op<=5);
   if (binary && (!b || b->owner!=a->owner || b->count!=a->count))
@@ -19,7 +19,7 @@ int nml_cl_train(nml_cl_buffer *a,nml_cl_buffer *b,int op,int rows,int cols,
       return fail(err,cap,NML_CL_INVALID,"Invalid training matrix geometry");
     if (op==1) output_count=(size_t)cols;
   }
-  if (op>=5) output_count=a->count/256+(a->count%256!=0);
+  if (op==5 || op==6) output_count=a->count/256+(a->count%256!=0);
   nml_cl_context *c=a->owner; pthread_mutex_lock(&c->lock);
   int status=live(c,err,cap); nml_cl_buffer *result=NULL;
   if (!status) status=allocate(c,output_count,&result,err,cap);

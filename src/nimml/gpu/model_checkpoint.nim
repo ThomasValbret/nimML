@@ -1,11 +1,12 @@
-## Included by models.nim, to retain a private engine and commit by one swap.
-## Trusted local, immutable checkpoint directories; not an authenticated format.
+## Included by models.nim. Candidate restoration commits by one engine swap.
+## Trusted local immutable directories; checksums are not authentication.
 import std/[json, os, tempfiles, tables, sha1]
 import ../io/safetensors
 
 const
   OpenClCheckpointSchema* = "nimml-opencl-training/v1"
   OpenClClassificationCheckpointSchema* = "nimml-opencl-training/v2"
+  OpenClCnnCheckpointSchema* = "nimml-opencl-training/v3"
   checkpointMetaLimit = 1024*1024
   checkpointHeaderLimit = 4*1024*1024
   publishHeader = currentSourcePath().parentDir / "../backend/opencl/checkpoint_publish.h"
@@ -54,6 +55,38 @@ proc checkpointName(node: JsonNode): string =
   checkpointRequire(node.kind == JString and node.getStr().len <= 4096,"invalid name")
   node.getStr()
 
+proc cnnMetadata(spec: OpenClCnnSpec): JsonNode =
+  result = %*{"input":spec.inputShape,"layers":[]}
+  for layer in spec.layers:
+    result["layers"].add(%*{"shape":layer.weightShape,
+      "stride":[layer.config.strideH,layer.config.strideW],
+      "padding":[layer.config.paddingH,layer.config.paddingW]})
+
+proc decodeCnn(root: JsonNode; flattened: int): OpenClCnnSpec =
+  checkpointKeys(root,["input","layers"])
+  let image = root["input"]
+  checkpointRequire(image.kind == JArray and image.len == 3,"CNN input rank")
+  for i in 0..<3: result.inputShape[i] = checkpointInt(image[i],1,int(high(cint)))
+  let layers = root["layers"]
+  checkpointRequire(layers.kind == JArray and layers.len in 1..128,"CNN prefix length")
+  for node in layers:
+    checkpointKeys(node,["shape","stride","padding"])
+    let shape = node["shape"]
+    let stride = node["stride"]
+    let pad = node["padding"]
+    checkpointRequire(shape.kind == JArray and shape.len == 4 and
+      stride.kind == JArray and stride.len == 2 and pad.kind == JArray and pad.len == 2,
+      "CNN stage geometry rank")
+    var stage: OpenClConvStage
+    for i in 0..<4: stage.weightShape[i] = checkpointInt(shape[i],1,int(high(cint)))
+    stage.config = openClConv2dConfig(
+      strideH=checkpointInt(stride[0],1,int(high(cint))),
+      strideW=checkpointInt(stride[1],1,int(high(cint))),
+      paddingH=checkpointInt(pad[0],0,int(high(cint))),
+      paddingW=checkpointInt(pad[1],0,int(high(cint))))
+    result.layers.add(stage)
+  validateCnnSpec(result,flattened)
+
 proc momentKeys(prefix: string; index: int): string = prefix & "." & $index
 
 proc stateTensors(s: OpenClTrainingSnapshot): Table[string,Tensor] =
@@ -71,24 +104,36 @@ proc decodeStateMeta(root: JsonNode): StoredOpenClState =
   checkpointRequire(root.kind == JObject and root.hasKey("schema") and
     root["schema"].kind == JString,"missing checkpoint schema")
   let schema = root["schema"].getStr()
-  if schema == OpenClCheckpointSchema:
+  case schema
+  of OpenClCheckpointSchema:
     checkpointKeys(root,["schema","widths","model_name","layer_names","optimizer","step"])
     result.objective = oclMse
-  else:
-    checkpointRequire(schema == OpenClClassificationCheckpointSchema,"unsupported schema")
+  of OpenClClassificationCheckpointSchema:
     checkpointKeys(root,["schema","widths","model_name","layer_names","optimizer","step","loss"])
     checkpointRequire(root["loss"].kind == JString and
       root["loss"].getStr() == "sparse_cross_entropy","unsupported classification loss")
     result.objective = oclSparseCrossEntropy
+  of OpenClCnnCheckpointSchema:
+    checkpointKeys(root,["schema","widths","model_name","layer_names","optimizer","step","loss","cnn"])
+    checkpointRequire(root["loss"].kind == JString,"CNN objective required")
+    case root["loss"].getStr()
+    of "mse": result.objective = oclMse
+    of "sparse_cross_entropy": result.objective = oclSparseCrossEntropy
+    else: raise newException(OpenClError,"OpenCL checkpoint: unsupported CNN loss")
+  else: raise newException(OpenClError,"OpenCL checkpoint: unsupported schema")
   let widths = root["widths"]
   checkpointRequire(widths.kind == JArray and widths.len >= 2 and widths.len <= 1025,
                     "layer count")
   for value in widths: result.widths.add(checkpointInt(value,1,int(high(cint))))
+  if schema == OpenClCnnCheckpointSchema:
+    result.snapshot.cnn = decodeCnn(root["cnn"],result.widths[0])
   checkpointRequire(result.objective == oclMse or result.widths[^1] in 2..16_777_216,
                     "invalid classification output width")
   result.name = checkpointName(root["model_name"])
   let names = root["layer_names"]
-  checkpointRequire(names.kind == JArray and names.len == 2*(result.widths.len-1)-1,
+  let nc = result.snapshot.cnn.layers.len
+  let prefix = if nc == 0: 0 else: 2*nc+1
+  checkpointRequire(names.kind == JArray and names.len == prefix+2*(result.widths.len-1)-1,
                     "layer name count")
   for value in names: result.layerNames.add(checkpointName(value))
   let opt = root["optimizer"]
@@ -117,19 +162,23 @@ proc expectedStateShapes(state: StoredOpenClState; maxBytes: int): Table[string,
   let moments = state.snapshot.optimizer.config.kind != oclSgd and
                 state.snapshot.optimizer.steps > 0
   let copies = if moments: 3 else: 1
-  for i in 0..<state.widths.len-1:
-    let ni=state.widths[i]
-    let no=state.widths[i+1]
-    checkpointRequire(ni <= (maxBytes div sizeof(float32)) div no,"weight exceeds budget")
-    let elements = ni*no
+  let nc = state.snapshot.cnn.layers.len
+  for i in 0..<nc+state.widths.len-1:
+    let shape = if i < nc: @(state.snapshot.cnn.layers[i].weightShape)
+                else: @[state.widths[i-nc],state.widths[i-nc+1]]
+    let no = if i < nc: shape[0] else: shape[1]
+    var elements = 1
+    for d in shape:
+      checkpointRequire(d > 0 and elements <= (maxBytes div 4) div d,"weight exceeds budget")
+      elements *= d
     checkpointRequire(elements <= high(int)-no,"shape overflow")
     checkpointRequire(elements+no <= (maxBytes-payload) div (4*copies),"payload budget")
     payload += (elements+no)*4*copies
-    result[momentKeys("weight",i)] = @[ni,no]
+    result[momentKeys("weight",i)] = shape
     result[momentKeys("bias",i)] = @[no]
     if moments:
-      result[momentKeys("first_weight",i)] = @[ni,no]
-      result[momentKeys("second_weight",i)] = @[ni,no]
+      result[momentKeys("first_weight",i)] = shape
+      result[momentKeys("second_weight",i)] = shape
       result[momentKeys("first_bias",i)] = @[no]
       result[momentKeys("second_bias",i)] = @[no]
 
@@ -173,8 +222,8 @@ proc readTrainingCheckpoint(path: string; maxBytes: int): StoredOpenClState =
   let manifest = checkpointJson(path / "manifest.json",4096)
   checkpointKeys(manifest,["schema","state_sha1","tensors_sha1"])
   checkpointRequire(manifest["schema"].kind == JString and
-    manifest["schema"].getStr() in [OpenClCheckpointSchema,OpenClClassificationCheckpointSchema],
-    "manifest schema")
+    manifest["schema"].getStr() in [OpenClCheckpointSchema,OpenClClassificationCheckpointSchema,
+                                  OpenClCnnCheckpointSchema],"manifest schema")
   let tensorPath = path / "tensors.safetensors"
   checkpointRequire(getFileSize(tensorPath) >= 8 and
                     getFileSize(tensorPath) <= int64(maxBytes),"tensor file budget")
@@ -190,7 +239,7 @@ proc readTrainingCheckpoint(path: string; maxBytes: int): StoredOpenClState =
   let tensors = loadF32(tensorPath,maxBytes=maxBytes,maxHeader=checkpointHeaderLimit)
   checkpointRequire(tensors.len == expected.len,"tensor set changed")
   let moments = result.snapshot.optimizer.config.kind != oclSgd and result.snapshot.optimizer.steps > 0
-  for i in 0..<result.widths.len-1:
+  for i in 0..<result.snapshot.cnn.layers.len+result.widths.len-1:
     result.snapshot.weights.add(tensors[momentKeys("weight",i)])
     result.snapshot.biases.add(tensors[momentKeys("bias",i)])
     if moments:
@@ -201,7 +250,7 @@ proc readTrainingCheckpoint(path: string; maxBytes: int): StoredOpenClState =
   validateTrainingSnapshot(result.snapshot)
 
 proc saveTrainingCheckpoint*(m: OpenClModel; path: string; maxBytes=256*1024*1024) =
-  ## MSE retains exact v1; classification writes v2 so older readers fail closed.
+  ## Dense MSE/CE retain v1/v2. CNNs require v3; old readers fail closed.
   live(m)
   checkpointRequire(maxBytes >= 8 and path.len > 0,"invalid path or budget")
   let destination = normalizedPath(absolutePath(path))
@@ -214,13 +263,18 @@ proc saveTrainingCheckpoint*(m: OpenClModel; path: string; maxBytes=256*1024*102
              of oclSgd: "sgd"
              of oclAdam: "adam"
              of oclAdamW: "adamw"
-  let schema = if m.objective == oclMse: OpenClCheckpointSchema
+  let schema = if m.cnn.layers.len > 0: OpenClCnnCheckpointSchema
+               elif m.objective == oclMse: OpenClCheckpointSchema
                else: OpenClClassificationCheckpointSchema
   let metadata = %*{"schema":schema,"widths":m.widths,
     "model_name":m.modelName,"layer_names":m.layerNames,"step":state.optimizer.steps,
     "optimizer":{"kind":kind,"beta1":float64(config.beta1),"beta2":float64(config.beta2),
       "epsilon":float64(config.epsilon),"weight_decay":float64(config.weightDecay)}}
-  if m.objective == oclSparseCrossEntropy: metadata["loss"] = %"sparse_cross_entropy"
+  if schema == OpenClCnnCheckpointSchema:
+    metadata["cnn"] = cnnMetadata(m.cnn)
+    metadata["loss"] = %(if m.objective == oclMse: "mse" else: "sparse_cross_entropy")
+  elif m.objective == oclSparseCrossEntropy:
+    metadata["loss"] = %"sparse_cross_entropy"
   discard expectedStateShapes(decodeStateMeta(metadata),maxBytes)
   let raw = $metadata
   checkpointRequire(raw.len <= checkpointMetaLimit,"metadata size limit")
@@ -246,14 +300,14 @@ proc loadOpenClTrainingCheckpoint*(ctx: OpenClContext; path: string;
   checkpointRequire(not ctx.isClosed,"context is nil or closed")
   let stored = readTrainingCheckpoint(path,maxBytes)
   result = OpenClModel(owner:ctx,widths:stored.widths,modelName:stored.name,
-                       layerNames:stored.layerNames,objective:stored.objective)
+    layerNames:stored.layerNames,objective:stored.objective,cnn:copyCnnSpec(stored.snapshot.cnn))
   result.engine = newOpenClMlpFromState(ctx,stored.snapshot)
 
 proc restoreTrainingCheckpoint*(m: OpenClModel; path: string;
                                 maxBytes=256*1024*1024) =
   live(m)
   let stored = readTrainingCheckpoint(path,maxBytes)
-  checkpointRequire(stored.widths == m.widths,"architecture mismatch")
+  checkpointRequire(stored.widths == m.widths and stored.snapshot.cnn == m.cnn,"architecture mismatch")
   checkpointRequire(stored.objective == m.objective,"training loss mismatch")
   checkpointRequire(stored.snapshot.optimizer.config == optimizerConfig(m.engine),
                     "optimizer configuration mismatch")
