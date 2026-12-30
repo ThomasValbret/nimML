@@ -17,6 +17,7 @@ on:
       - 'examples/gpu_dense.nim'
       - 'examples/gpu_train.nim'
       - 'examples/gpu_model.nim'
+      - 'examples/gpu_session.nim'
       - '.github/actions/nim-x86-toolchain/**'
       - '.github/workflows/opencl.yml'
   workflow_dispatch:
@@ -118,6 +119,24 @@ jobs:
           POCL_MAX_PTHREAD_COUNT: '2'
         run: |
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_checkpoints_bounds tests/test_opencl_checkpoints.nim
+      - name: Resumable minibatches, dataset binding and rollback (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_SESSION_REPORT: build/opencl-sessions-cpu.json
+          NIMML_OPENCL_SESSION_PROCESS_REPORT: build/opencl-session-process.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_sessions tests/test_opencl_sessions.nim
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_session examples/gpu_session.nim
+          build/gpu_session save build/session-restart --cpu-test
+          build/gpu_session resume build/session-restart --cpu-test
+      - name: Session bounds and overflow qualification (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_SESSION_REPORT: build/opencl-sessions-bounds.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_sessions_bounds tests/test_opencl_sessions.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -132,6 +151,9 @@ jobs:
             build/opencl-adam-bounds.json
             build/opencl-checkpoints-cpu.json
             build/opencl-checkpoints-bounds.json
+            build/opencl-sessions-cpu.json
+            build/opencl-sessions-bounds.json
+            build/opencl-session-process.json
             build/opencl-devices.txt
           if-no-files-found: warn
   gpu-hardware:
@@ -151,6 +173,8 @@ jobs:
           NIMML_OPENCL_MODELS_REPORT: build/opencl-models-gpu.json
           NIMML_OPENCL_ADAM_REPORT: build/opencl-adam-gpu.json
           NIMML_OPENCL_CHECKPOINT_REPORT: build/opencl-checkpoints-gpu.json
+          NIMML_OPENCL_SESSION_REPORT: build/opencl-sessions-gpu.json
+          NIMML_OPENCL_SESSION_PROCESS_REPORT: build/opencl-session-process-gpu.json
         run: |
           mkdir -p build
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_gpu tests/test_opencl.nim
@@ -158,6 +182,12 @@ jobs:
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_models_gpu tests/test_opencl_models.nim
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_optimizers_gpu tests/test_opencl_optimizers.nim
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_checkpoints_gpu tests/test_opencl_checkpoints.nim
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_sessions_gpu tests/test_opencl_sessions.nim
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_session examples/gpu_session.nim
+          restart=$(mktemp -d)
+          trap 'rm -rf "$restart"' EXIT
+          build/gpu_session save "$restart"
+          build/gpu_session resume "$restart"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -168,4 +198,6 @@ jobs:
             build/opencl-models-gpu.json
             build/opencl-adam-gpu.json
             build/opencl-checkpoints-gpu.json
+            build/opencl-sessions-gpu.json
+            build/opencl-session-process-gpu.json
           if-no-files-found: warn

@@ -273,3 +273,4 @@ proc fit*(m: OpenClModel; x,y: Tensor; epochs: int; batchSize=32;
     result.wallSec.add(float32((getMonoTime()-started).inNanoseconds)*1e-9'f32)
 
 include ./model_checkpoint
+include ./training_session
