@@ -271,3 +271,5 @@ proc fit*(m: OpenClModel; x,y: Tensor; epochs: int; batchSize=32;
       result.valLoss.add(score.loss)
       result.metricHistory.add(score.metrics)
     result.wallSec.add(float32((getMonoTime()-started).inNanoseconds)*1e-9'f32)
+
+include ./model_checkpoint
