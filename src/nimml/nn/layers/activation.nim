@@ -10,6 +10,7 @@ type
 
   ActivationLayer* = ref object of Layer
     actName*: string ## "relu" | "sigmoid" | "tanh" | "gelu" — sérialisable
+    constructorName: string ## immutable factory identity for backend export
     act: proc(x: Tensor): Tensor {.gcsafe.}
     bwdMask: proc(y, g: Tensor): Tensor {.gcsafe.}
 
@@ -26,7 +27,7 @@ proc geluApprox*(x: Tensor): Tensor =
 
 # ============================================================ Activations
 proc activationLayer*(act: string, name = ""): ActivationLayer =
-  result = ActivationLayer(name: name, training: true, actName: act)
+  result = ActivationLayer(name: name, training: true, actName: act, constructorName: act)
   case act
   of "relu":
     result.act = proc(x: Tensor): Tensor {.gcsafe.} = relu(x)
@@ -61,6 +62,13 @@ proc activationLayer*(act: string, name = ""): ActivationLayer =
           result.basePtr[i] = Scalar(0.5 * v * (1.0 + erf(v / sqrt(2.0))))
   else:
     raise newException(ValueError, "activation inconnue: " & act)
+
+proc canonicalActivationName*(l: ActivationLayer): string =
+  ## Backend export must not trust a mutable label over a different closure.
+  if l == nil or l.act == nil or l.constructorName.len == 0 or
+      l.actName != l.constructorName:
+    raise newException(ValueError,"activation metadata does not match its factory")
+  l.constructorName
 
 proc forwardActCtx(l: ActivationLayer, x: Tensor): tuple[y: Tensor, ctx: LayerCtx] =
   var y: Tensor

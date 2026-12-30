@@ -6,12 +6,17 @@ on:
       - 'src/nimml/gpu/**'
       - 'src/nimml/backend/opencl/**'
       - 'src/nimml/core/**'
+      - 'src/nimml/nn/**'
+      - 'src/nimml/train/**'
+      - 'src/nimml/data/**'
+      - 'src/nimml/io/**'
       - 'tests/test_opencl*'
       - 'tests/support/opencl_mock.c'
       - 'tools/ci/test_opencl_bridge.sh'
       - 'tools/ci/setup_nim_x86.sh'
       - 'examples/gpu_dense.nim'
       - 'examples/gpu_train.nim'
+      - 'examples/gpu_model.nim'
       - '.github/actions/nim-x86-toolchain/**'
       - '.github/workflows/opencl.yml'
   workflow_dispatch:
@@ -25,7 +30,7 @@ permissions:
 jobs:
   pocl-contracts:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/nim-x86-toolchain
@@ -64,6 +69,22 @@ jobs:
           POCL_MAX_PTHREAD_COUNT: '2'
         run: |
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_training_bounds tests/test_opencl_training.nim
+      - name: Model bridge, minibatches and standard checkpoints (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_MODELS_REPORT: build/opencl-models-cpu.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_models tests/test_opencl_models.nim
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_model examples/gpu_model.nim
+          build/gpu_model --cpu-test
+      - name: Model bridge bounds-check qualification (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_MODELS_REPORT: build/opencl-models-bounds.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_models_bounds tests/test_opencl_models.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -72,12 +93,14 @@ jobs:
             build/opencl-cpu-report.json
             build/opencl-training-cpu.json
             build/opencl-training-bounds.json
+            build/opencl-models-cpu.json
+            build/opencl-models-bounds.json
             build/opencl-devices.txt
           if-no-files-found: warn
   gpu-hardware:
     if: github.event_name == 'workflow_dispatch' && inputs.hardware
     runs-on: [self-hosted, linux, gpu, opencl]
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,10 +111,12 @@ jobs:
           NIMML_OPENCL_TEST_DEVICE: gpu
           NIMML_OPENCL_REPORT: build/opencl-gpu-report.json
           NIMML_OPENCL_TRAIN_REPORT: build/opencl-training-gpu.json
+          NIMML_OPENCL_MODELS_REPORT: build/opencl-models-gpu.json
         run: |
           mkdir -p build
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_gpu tests/test_opencl.nim
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_training_gpu tests/test_opencl_training.nim
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_models_gpu tests/test_opencl_models.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -99,4 +124,5 @@ jobs:
           path: |
             build/opencl-gpu-report.json
             build/opencl-training-gpu.json
+            build/opencl-models-gpu.json
           if-no-files-found: warn
