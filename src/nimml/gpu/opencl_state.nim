@@ -20,7 +20,7 @@ proc validateTrainingSnapshot*(s: OpenClTrainingSnapshot) =
   ## Validate the WHOLE host state before any device allocation.
   let count = s.weights.len
   stateRequire(count > 0 and s.biases.len == count,"parameter counts")
-  stateRequire(s.optimizer.step >= 0,"negative committed step")
+  stateRequire(s.optimizer.steps >= 0,"negative committed step")
   let config = s.optimizer.config
   validateOptimizer(config)
   if config.kind == oclSgd:
@@ -34,7 +34,7 @@ proc validateTrainingSnapshot*(s: OpenClTrainingSnapshot) =
       stateRequire(s.weights[i-1].shape[1] == w.shape[0],"noncomposable layers")
     checkStateTensor(w,w.shape)
     checkStateTensor(s.biases[i],[w.shape[1]])
-  let hasMoments = config.kind != oclSgd and s.optimizer.step > 0
+  let hasMoments = config.kind != oclSgd and s.optimizer.steps > 0
   let expected = if hasMoments: count else: 0
   for values in [s.optimizer.firstWeights,s.optimizer.secondWeights,
                  s.optimizer.firstBiases,s.optimizer.secondBiases]:
@@ -64,11 +64,11 @@ proc newOpenClMlpFromState*(ctx: OpenClContext;
   result = newOpenClMlp(ctx,state.weights,state.biases,
                         optimizer=state.optimizer.config)
   try:
-    for t in state.optimizer.firstWeights: result.firstWeights.add(toDevice(ctx,t))
-    for t in state.optimizer.secondWeights: result.secondWeights.add(toDevice(ctx,t))
-    for t in state.optimizer.firstBiases: result.firstBiases.add(toDevice(ctx,t))
-    for t in state.optimizer.secondBiases: result.secondBiases.add(toDevice(ctx,t))
-    result.stepsDone = state.optimizer.step
+    for t in state.optimizer.firstWeights: result.adamState.mw.add(toDevice(ctx,t))
+    for t in state.optimizer.secondWeights: result.adamState.vw.add(toDevice(ctx,t))
+    for t in state.optimizer.firstBiases: result.adamState.mb.add(toDevice(ctx,t))
+    for t in state.optimizer.secondBiases: result.adamState.vb.add(toDevice(ctx,t))
+    result.stepsDone = state.optimizer.steps
   except:
     close(result)
     raise

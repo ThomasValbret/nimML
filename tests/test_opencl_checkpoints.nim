@@ -18,7 +18,7 @@ proc exact(a,b: Tensor) =
     doAssert cast[uint32](ac.basePtr[i]) == cast[uint32](bc.basePtr[i]), $i
 
 proc sameState(a,b: OpenClTrainingSnapshot) =
-  doAssert a.optimizer.config == b.optimizer.config and a.optimizer.step == b.optimizer.step
+  doAssert a.optimizer.config == b.optimizer.config and a.optimizer.steps == b.optimizer.steps
   for pair in [(a.weights,b.weights),(a.biases,b.biases),
       (a.optimizer.firstWeights,b.optimizer.firstWeights),
       (a.optimizer.secondWeights,b.optimizer.secondWeights),
@@ -115,11 +115,11 @@ try:
     for mode in 0..5:
       var bad=stateOf(m)
       case mode
-      of 0: bad.optimizer.step = -1
+      of 0: bad.optimizer.steps = -1
       of 1: bad.optimizer.secondWeights[0].basePtr[0] = -1
       of 2: bad.optimizer.firstBiases.setLen(0)
       of 3: bad.weights[0].basePtr[0] = NaN.float32
-      of 4: bad.optimizer.step = 0
+      of 4: bad.optimizer.steps = 0
       else: bad.biases[0].requiresGrad = true
       let used=ctx.deviceBytes
       rejected: discard newOpenClMlpFromState(ctx,bad)

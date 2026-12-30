@@ -45,7 +45,7 @@ proc checkpointFloat(node: JsonNode): float32 =
   checkpointRequire(node.kind in {JInt,JFloat},"expected floating point value")
   let value = node.getFloat()
   checkpointRequire(classify(value) notin {fcNan,fcInf,fcNegInf} and
-                    abs(value) <= float64(high(float32)),"nonfinite/out-of-range metadata")
+                    abs(value) <= 3.4028234663852886e38,"nonfinite/out-of-range metadata")
   float32(value)
 
 proc checkpointName(node: JsonNode): string =
@@ -97,13 +97,13 @@ proc decodeStateMeta(root: JsonNode): StoredOpenClState =
   of oclAdam: discard openClAdam(config.beta1,config.beta2,config.epsilon,config.weightDecay)
   of oclAdamW: discard openClAdamW(config.beta1,config.beta2,config.epsilon,config.weightDecay)
   result.snapshot.optimizer.config = config
-  result.snapshot.optimizer.step = checkpointInt(root["step"],0,high(int))
+  result.snapshot.optimizer.steps = checkpointInt(root["step"],0,high(int))
 
 proc expectedStateShapes(state: StoredOpenClState; maxBytes: int): Table[string,seq[int]] =
   result = initTable[string,seq[int]]()
   var payload = 0
   let moments = state.snapshot.optimizer.config.kind != oclSgd and
-                state.snapshot.optimizer.step > 0
+                state.snapshot.optimizer.steps > 0
   let copies = if moments: 3 else: 1
   for i in 0..<state.widths.len-1:
     let ni=state.widths[i]
@@ -176,7 +176,7 @@ proc readTrainingCheckpoint(path: string; maxBytes: int): StoredOpenClState =
   checkTensorHeader(tensorPath,expected,maxBytes)
   let tensors = loadF32(tensorPath,maxBytes=maxBytes,maxHeader=checkpointHeaderLimit)
   checkpointRequire(tensors.len == expected.len,"tensor set changed")
-  let moments = result.snapshot.optimizer.config.kind != oclSgd and result.snapshot.optimizer.step > 0
+  let moments = result.snapshot.optimizer.config.kind != oclSgd and result.snapshot.optimizer.steps > 0
   for i in 0..<result.widths.len-1:
     result.snapshot.weights.add(tensors[momentKeys("weight",i)])
     result.snapshot.biases.add(tensors[momentKeys("bias",i)])
@@ -203,7 +203,7 @@ proc saveTrainingCheckpoint*(m: OpenClModel; path: string; maxBytes=256*1024*102
              of oclAdam: "adam"
              of oclAdamW: "adamw"
   let metadata = %*{"schema":OpenClCheckpointSchema,"widths":m.widths,
-    "model_name":m.modelName,"layer_names":m.layerNames,"step":state.optimizer.step,
+    "model_name":m.modelName,"layer_names":m.layerNames,"step":state.optimizer.steps,
     "optimizer":{"kind":kind,"beta1":float64(config.beta1),"beta2":float64(config.beta2),
       "epsilon":float64(config.epsilon),"weight_decay":float64(config.weightDecay)}}
   discard expectedStateShapes(decodeStateMeta(metadata),maxBytes)
