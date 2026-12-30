@@ -36,6 +36,11 @@ jobs:
       - uses: ./.github/actions/nim-x86-toolchain
       - name: Native bridge failure/lifetime checks (mock, ASan and UBSan)
         run: bash tools/ci/test_opencl_bridge.sh
+      - name: Atomic checkpoint publication (ASan and UBSan)
+        run: |
+          mkdir -p build
+          cc -std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined tests/test_opencl_checkpoint_publish.c src/nimml/backend/opencl/checkpoint_publish.c -o build/test_opencl_checkpoint_publish
+          ASAN_OPTIONS=detect_leaks=1 build/test_opencl_checkpoint_publish
       - name: Optional import and missing runtime contracts
         run: |
           mkdir -p build
@@ -99,6 +104,20 @@ jobs:
           POCL_MAX_PTHREAD_COUNT: '2'
         run: |
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_optimizers_bounds tests/test_opencl_optimizers.nim
+      - name: Training checkpoints, resume and corruption rollback (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_CHECKPOINT_REPORT: build/opencl-checkpoints-cpu.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_checkpoints tests/test_opencl_checkpoints.nim
+      - name: Training checkpoints with bounds and overflow checks (PoCL CPU)
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_CHECKPOINT_REPORT: build/opencl-checkpoints-bounds.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_checkpoints_bounds tests/test_opencl_checkpoints.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -111,6 +130,8 @@ jobs:
             build/opencl-models-bounds.json
             build/opencl-adam-cpu.json
             build/opencl-adam-bounds.json
+            build/opencl-checkpoints-cpu.json
+            build/opencl-checkpoints-bounds.json
             build/opencl-devices.txt
           if-no-files-found: warn
   gpu-hardware:
@@ -129,12 +150,14 @@ jobs:
           NIMML_OPENCL_TRAIN_REPORT: build/opencl-training-gpu.json
           NIMML_OPENCL_MODELS_REPORT: build/opencl-models-gpu.json
           NIMML_OPENCL_ADAM_REPORT: build/opencl-adam-gpu.json
+          NIMML_OPENCL_CHECKPOINT_REPORT: build/opencl-checkpoints-gpu.json
         run: |
           mkdir -p build
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_gpu tests/test_opencl.nim
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_training_gpu tests/test_opencl_training.nim
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_models_gpu tests/test_opencl_models.nim
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_optimizers_gpu tests/test_opencl_optimizers.nim
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_checkpoints_gpu tests/test_opencl_checkpoints.nim
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -144,4 +167,5 @@ jobs:
             build/opencl-training-gpu.json
             build/opencl-models-gpu.json
             build/opencl-adam-gpu.json
+            build/opencl-checkpoints-gpu.json
           if-no-files-found: warn

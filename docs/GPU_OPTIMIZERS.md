@@ -29,9 +29,10 @@ epsilon=1e-8, weightDecay=0; `openClAdamW()` defaults to decay=0.01.
 Always choose a learning rate explicitly for Adam; the historical
 `fit`/`trainStep` default remains 0.01 for backward compatibility.
 Configuration is copied at construction. Changing the caller's config
-object does not alter a live model, and there is no mid-training switch
-or reset API. Changing `learningRate` between calls retains the moments
-and bias-correction step.
+object does not alter a live model, and there is no mid-training optimizer
+switch API. Changing `learningRate` between calls retains the moments
+and bias-correction step. Restoring a training checkpoint requires the same
+optimizer configuration for an existing model (see below).
 
 ## Equations and residency
 
@@ -75,7 +76,7 @@ moment buffers are released on error, successful commit and model close.
 returns explicit detached diagnostic snapshots and the committed step.
 It is not a restore API and should not be called in a timed training loop.
 
-## Checkpoints are still weights-only
+## Inference snapshots and training checkpoints
 
 `saveModel` retains the ordinary CPU inference format: optimizer kind,
 moments, training steps, learning-rate policy and DataLoader RNG/position
@@ -83,6 +84,12 @@ are NOT saved. `loadOpenClModel(ctx,path,optimizer=openClAdamW())` loads
 those weights with a NEW optimizer at step zero. It does not resume the
 previous Adam trajectory. CPU configured models still require the existing
 explicit `discardTrainingState=true` weights-only transfer permission.
+
+Lot 92 adds the separate [training checkpoint API](GPU_CHECKPOINTS.md):
+`saveTrainingCheckpoint`, `loadOpenClTrainingCheckpoint` and
+`restoreTrainingCheckpoint`. These preserve weights, moments, configuration
+and committed step. They do not persist data order, loader position or the
+per-call learning rate. Existing `saveModel` semantics do not change.
 
 ## Qualification
 
