@@ -29,3 +29,4 @@
 "  }\n"
 "}\n"
 #include "adam_kernels.h"
+#include "classification_kernels.h"

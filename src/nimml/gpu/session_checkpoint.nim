@@ -1,5 +1,5 @@
-## Included by training_session.nim. A separate outer format composes the
-## existing model checkpoint without altering its v1 schema or inference IO.
+## Included by training_session.nim. Outer progress/data format composes the
+## versioned model checkpoint, which owns the objective as well as the weights.
 proc sessionManifest(path: string): JsonNode =
   %*{"schema":OpenClSessionSchema,
     "session_sha256":sha256File(path / "session.json"),
@@ -9,8 +9,6 @@ proc sessionManifest(path: string): JsonNode =
 
 proc saveTrainingSessionCheckpoint*(s: OpenClTrainingSession; path: string;
                                     maxBytes=256*1024*1024) =
-  ## No overwrite. Outer atomic publication covers model + data-order state.
-  ## Dataset bytes remain caller-owned on disk and must be supplied at load.
   let state = liveSession(s)
   checkpointRequire(maxBytes >= 8 and path.len > 0,"invalid session path/budget")
   let destination = normalizedPath(absolutePath(path))
@@ -43,7 +41,6 @@ proc readSessionMeta(path: string; maxBytes: int): JsonNode =
       "unexpected/linked session entry")
     inc entries
   checkpointRequire(entries == 3,"incomplete session checkpoint")
-  # Bound every file before hashing, and reject links before following them.
   for (name,limit) in [("session.json",sessionMetaLimit),
       ("model/state.json",checkpointMetaLimit),("model/manifest.json",4096),
       ("model/tensors.safetensors",maxBytes)]:
@@ -63,7 +60,7 @@ proc decodeSession(root: JsonNode; stored: StoredOpenClState; x,y: Tensor;
     "seen","weighted_loss"])
   checkpointRequire(root["schema"].kind == JString and
     root["schema"].getStr() == OpenClSessionSchema,"unsupported session schema")
-  let data = ownedSessionData(x,y,stored.widths,maxDataBytes)
+  let data = ownedSessionData(x,y,stored.widths,maxDataBytes,stored.objective)
   checkpointRequire(root["x_shape"] == %(data.x.shape) and root["y_shape"] == %(data.y.shape),
     "session dataset geometry mismatch")
   checkpointRequire(root["data_sha256"].kind == JString and
@@ -113,26 +110,25 @@ proc decodeSession(root: JsonNode; stored: StoredOpenClState; x,y: Tensor;
 
 proc loadOpenClTrainingSession*(ctx: OpenClContext; path: string; x,y: Tensor;
     maxBytes=256*1024*1024; maxDataBytes=256*1024*1024): OpenClTrainingSession =
-  ## Validate all CPU metadata/data first, then stage the complete device state.
   checkpointRequire(not ctx.isClosed,"context is nil or closed")
   let metadata = readSessionMeta(path,maxBytes)
   let stored = readTrainingCheckpoint(path / "model",maxBytes)
   let state = decodeSession(metadata,stored,x,y,maxDataBytes)
   state.model = OpenClModel(owner:ctx,widths:stored.widths,modelName:stored.name,
-    layerNames:stored.layerNames)
+    layerNames:stored.layerNames,objective:stored.objective)
   result = OpenClTrainingSession(state:state)
   state.model.engine = newOpenClMlpFromState(ctx,stored.snapshot)
 
 proc restoreTrainingSessionCheckpoint*(s: OpenClTrainingSession; path: string;
     maxBytes=256*1024*1024; maxDataBytes=256*1024*1024) =
-  ## Keep identity and context. Replace model, cursor, RNG, rate and partial
-  ## epoch accounting together. Any recoverable failure preserves the old state.
   let state = liveSession(s)
   let candidate = loadOpenClTrainingSession(state.model.owner,path,
     state.dataX,state.dataY,maxBytes,maxDataBytes)
   try:
     checkpointRequire(candidate.state.model.widths == state.model.widths,
       "session architecture mismatch")
+    checkpointRequire(candidate.state.model.objective == state.model.objective,
+      "session training loss mismatch")
     checkpointRequire(optimizerConfig(candidate.state.model) == optimizerConfig(state.model),
       "session optimizer mismatch")
     s.state = candidate.state

@@ -83,6 +83,8 @@ proc requireFinite(x: OpenClTensor) =
   if not allFinite(x):
     raise newException(OpenClNumericalError,"Nonfinite OpenCL training value")
 
+include ./opencl_classification
+
 proc checkRate(rate: float32) =
   if classify(rate) in {fcNan,fcInf,fcNegInf} or rate <= 0:
     raise newException(OpenClError,"Learning rate must be finite and positive")
@@ -245,13 +247,16 @@ proc oldMoment(values: seq[OpenClTensor]; i: int): OpenClTensor =
   if values.len == 0: nil else: values[i]
 
 proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
-                learningRate=0.01'f32): float32 =
-  ## Returns PRE-update mean MSE. All parameters AND optimizer moments
-  ## commit together. Recoverable errors preserve state and the step counter.
-  ## Only loss/finite flags cross to CPU; no tensor or weight readbacks.
+                learningRate=0.01'f32; lossKind=oclMse): float32 =
+  ## Returns PRE-update mean loss. Low-level caller selects the loss each call;
+  ## OpenClModel owns/persists that choice. All parameters AND optimizer moments
+  ## commit together. Only loss/finite flags cross to CPU; no tensor readbacks.
   requireInput(model,x)
   requirePair(x,target)
-  if x.dims[0] <= 0 or target.dims != @[x.dims[0],model.weightsDev[^1].dims[1]]:
+  let columns = model.weightsDev[^1].dims[1]
+  let targets = if lossKind == oclMse: columns else: 1
+  if x.dims[0] <= 0 or target.dims != @[x.dims[0],targets] or
+      (lossKind == oclSparseCrossEntropy and columns notin 2..16_777_216):
     raise newException(OpenClError,"Invalid or empty OpenCL training targets")
   checkRate(learningRate)
   if model.stepsDone == high(int):
@@ -273,12 +278,14 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
       activations.add(dense(activations[^1],model.weightsDev[i],model.biasesDev[i],
                             useRelu=i<model.weightsDev.high))
       requireFinite(activations[^1])
-    let loss=mseLoss(activations[^1],target)
+    let loss = if lossKind == oclMse: mseLoss(activations[^1],target)
+               else: sparseCrossEntropyLoss(activations[^1],target)
     temporaries.add(loss)
     result=readScalar(loss)
     if classify(result) in {fcNan,fcInf,fcNegInf}:
-      raise newException(OpenClNumericalError,"Nonfinite OpenCL MSE")
-    var upstream=mseGradient(activations[^1],target)
+      raise newException(OpenClNumericalError,"Nonfinite OpenCL loss")
+    var upstream = if lossKind == oclMse: mseGradient(activations[^1],target)
+                   else: sparseCrossEntropyGradient(activations[^1],target)
     temporaries.add(upstream)
     for i in countdown(model.weightsDev.high,0):
       let activation = if i<model.weightsDev.high: activations[i+1] else: nil

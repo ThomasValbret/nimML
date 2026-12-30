@@ -16,6 +16,7 @@ type OpenClModel* = ref object
   widths: seq[int]
   modelName: string
   layerNames: seq[string]
+  objective: OpenClLossKind
 
 proc require(ok: bool; message: string) =
   if not ok: raise newException(OpenClError,"OpenCL Model: " & message)
@@ -36,6 +37,20 @@ proc hostFinite(t: Tensor) =
     if classify(c.basePtr[i]) in {fcNan,fcInf,fcNegInf}:
       raise newException(OpenClNumericalError,"Nonfinite OpenCL Model host input")
 
+proc hostTargets(y: Tensor; rows,columns: int; objective: OpenClLossKind) =
+  checkTensor(y)
+  require(not y.requiresGrad,"detach host targets explicitly before transfer")
+  let width = if objective == oclMse: columns else: 1
+  require(y.shape == @[rows,width],"invalid target dimensions")
+  hostFinite(y)
+  if objective == oclSparseCrossEntropy:
+    require(columns in 2..16_777_216,"invalid classification output width")
+    let c = y.contiguous
+    for i in 0..<c.numel:
+      let value = c.basePtr[i]
+      require(value >= 0 and value < float32(columns) and value == floor(value),
+              "classification targets must be exact integer class IDs in [0,C)")
+
 proc close*(m: OpenClModel) =
   ## Closing the model never closes its context or the source CPU model.
   if m == nil: return
@@ -44,10 +59,10 @@ proc close*(m: OpenClModel) =
   m.owner = nil
 
 proc toOpenCl*(source: Model; ctx: OpenClContext;
-               discardTrainingState=false; optimizer=openClSgd()): OpenClModel =
+               discardTrainingState=false; optimizer=openClSgd();
+               lossKind=oclMse): OpenClModel =
   ## Snapshot structure and parameters, not CPU optimizer/gradients/caches.
-  ## A configured/bound/checkpointed source requires explicit permission to
-  ## reset training state; even then source state is never modified.
+  ## Loss is explicit; a configured CPU source does NOT transfer its setup.
   require(not ctx.isClosed,"context is nil or closed")
   require(source != nil,"source model is nil")
   require(source.graph == nil,"functional graphs are not supported")
@@ -91,25 +106,29 @@ proc toOpenCl*(source: Model; ctx: OpenClContext;
       require(ActivationLayer(l).canonicalActivationName == "relu" and
               l.params.len == 0 and l.grads.len == 0 and l.parameters.len == 0,
               "only parameter-free ReLU is supported between Dense layers")
-  # Reuse canonical CPU alias/geometry validation; do this BEFORE any GPU
-  # allocation. Training would otherwise silently split shared parameters.
   let slots = source.trainingSlots
   require(slots.values.len == 2*weights.len,"unexpected parameter count")
   for i,owner in slots.ownerIndices:
     require(i == owner and slots.values[i] != nil,"shared or frozen parameter slot")
-  result = OpenClModel(owner:ctx,widths:widths,modelName:source.name,layerNames:names)
+  require(lossKind == oclMse or widths[^1] in 2..16_777_216,
+          "classification requires 2..2^24 output classes")
+  result = OpenClModel(owner:ctx,widths:widths,modelName:source.name,
+                       layerNames:names,objective:lossKind)
   result.engine = newOpenClMlp(ctx,weights,biases,optimizer=optimizer)
 
 proc trainingSteps*(m: OpenClModel): int =
   live(m)
   trainingSteps(m.engine)
 
+proc lossKind*(m: OpenClModel): OpenClLossKind =
+  live(m)
+  m.objective
+
 proc optimizerConfig*(m: OpenClModel): OpenClOptimizerConfig =
   live(m)
   optimizerConfig(m.engine)
 
 proc optimizerStateToCpu*(m: OpenClModel): OpenClOptimizerSnapshot =
-  ## Detached diagnostics; not a restorable optimizer checkpoint.
   live(m)
   optimizerStateToCpu(m.engine)
 
@@ -119,8 +138,7 @@ proc parametersToCpu*(m: OpenClModel): tuple[weights,biases: seq[Tensor]] =
 
 proc toCpuModel*(m: OpenClModel): Model =
   ## Fresh ordinary unconfigured FP32 Model in eval mode, with zero grads.
-  ## Names and weights are preserved; optimizer/step/RNG state is NOT saved.
-  ## Construct from snapshots, not random Dense initialization: no RNG advance.
+  ## Output stays linear (logits for classifiers); no loss or RNG setup copied.
   live(m)
   let params = parametersToCpu(m.engine)
   result = sequential(m.modelName)
@@ -137,15 +155,15 @@ proc toCpuModel*(m: OpenClModel): Model =
   assignModelStableKeys(result)
 
 proc saveModel*(m: OpenClModel; path: string) =
-  ## Standard CPU inference checkpoint. This is not a GPU training checkpoint.
+  ## Standard inference checkpoint, NOT loss/optimizer/session configuration.
   let snapshot = toCpuModel(m)
   checkpoint.saveModel(snapshot,path)
 
 proc loadOpenClModel*(ctx: OpenClContext; path: string;
-                      optimizer=openClSgd()): OpenClModel =
-  ## Weights only: selected optimizer starts fresh with no moments or steps.
+                      optimizer=openClSgd(); lossKind=oclMse): OpenClModel =
+  ## Weights only: loss explicit, selected optimizer starts fresh at step zero.
   let source = checkpoint.loadModel(path)
-  toOpenCl(source,ctx,optimizer=optimizer)
+  toOpenCl(source,ctx,optimizer=optimizer,lossKind=lossKind)
 
 proc input(m: OpenClModel; x: Tensor; allowEmpty: bool) =
   live(m)
@@ -158,17 +176,14 @@ proc input(m: OpenClModel; x: Tensor; allowEmpty: bool) =
 proc pair(m: OpenClModel; x,y: Tensor; batchSize: int) =
   require(batchSize > 0,"batchSize must be positive")
   input(m,x,false)
-  checkTensor(y)
-  require(not y.requiresGrad,"detach host targets explicitly before transfer")
-  require(y.shape == @[x.shape[0],m.widths[^1]],"invalid target dimensions")
-  hostFinite(y)
+  hostTargets(y,x.shape[0],m.widths[^1],m.objective)
 
 proc predict*(m: OpenClModel; x: OpenClTensor): OpenClTensor =
+  ## Always raw linear outputs, including logits for classification.
   live(m)
   predict(m.engine,x)
 
 proc predict*(m: OpenClModel; x: Tensor): Tensor =
-  ## Host convenience overload: one upload and one output download.
   input(m,x,true)
   let dx = toDevice(m.owner,x)
   var dy: OpenClTensor
@@ -179,31 +194,57 @@ proc predict*(m: OpenClModel; x: Tensor): Tensor =
     close(dy)
     close(dx)
 
+proc predictProbabilities*(m: OpenClModel; x: OpenClTensor): OpenClTensor =
+  live(m)
+  require(m.objective == oclSparseCrossEntropy,"probabilities require a classifier")
+  let logits = predict(m,x)
+  try: result = softmax(logits)
+  finally: close(logits)
+
+proc predictProbabilities*(m: OpenClModel; x: Tensor): Tensor =
+  input(m,x,true)
+  require(m.objective == oclSparseCrossEntropy,"probabilities require a classifier")
+  let dx = toDevice(m.owner,x)
+  var probabilities: OpenClTensor
+  try:
+    probabilities = predictProbabilities(m,dx)
+    result = toCpu(probabilities)
+  finally:
+    close(probabilities)
+    close(dx)
+
 proc trainStep*(m: OpenClModel; x,y: OpenClTensor;
                 learningRate=0.01'f32): float32 =
   live(m)
-  trainStep(m.engine,x,y,learningRate)
+  trainStep(m.engine,x,y,learningRate,lossKind=m.objective)
 
 proc evaluate*(m: OpenClModel; x,y: OpenClTensor): EvalResult =
   live(m)
+  let width = if m.objective == oclMse: m.widths[^1] else: 1
   require(x.shape.len == 2 and x.shape[0] > 0 and
-          y.shape == @[x.shape[0],m.widths[^1]],"invalid evaluation targets")
-  var prediction,loss: OpenClTensor
+          y.shape == @[x.shape[0],width],"invalid evaluation targets")
+  var prediction,loss,accuracy: OpenClTensor
   try:
     prediction = predict(m.engine,x)
-    loss = mseLoss(prediction,y) # also validates exact context compatibility
+    loss = if m.objective == oclMse: mseLoss(prediction,y)
+           else: sparseCrossEntropyLoss(prediction,y)
     let value = toCpu(loss).basePtr[0]
     if classify(value) in {fcNan,fcInf,fcNegInf} or value < 0:
       raise newException(OpenClNumericalError,"Nonfinite OpenCL evaluation loss")
     result.loss = value
-    result.metrics = @[("rmse",sqrt(value))]
+    if m.objective == oclMse:
+      result.metrics = @[("rmse",sqrt(value))]
+    else:
+      accuracy = sparseAccuracy(prediction,y)
+      result.metrics = @[("accuracy",toCpu(accuracy).basePtr[0])]
   finally:
+    close(accuracy)
     close(loss)
     close(prediction)
 
 proc evaluate*(m: OpenClModel; x,y: Tensor; batchSize=32): EvalResult =
   pair(m,x,y,batchSize)
-  var sumLoss = 0.0
+  var sumLoss,correct = 0.0
   var start = 0
   while start < x.shape[0]:
     let stop = start + min(batchSize,x.shape[0]-start)
@@ -211,13 +252,19 @@ proc evaluate*(m: OpenClModel; x,y: Tensor; batchSize=32): EvalResult =
     try:
       dx = toDevice(m.owner,x.slice(0,start,stop))
       dy = toDevice(m.owner,y.slice(0,start,stop))
-      sumLoss += float64(evaluate(m,dx,dy).loss)*float64(stop-start)
+      let score = evaluate(m,dx,dy)
+      sumLoss += float64(score.loss)*float64(stop-start)
+      if m.objective == oclSparseCrossEntropy:
+        correct += float64(score.metrics[0][1])*float64(stop-start)
     finally:
       close(dy)
       close(dx)
     start = stop
   result.loss = float32(sumLoss/float64(x.shape[0]))
-  result.metrics = @[("rmse",float32(sqrt(sumLoss/float64(x.shape[0]))))]
+  if m.objective == oclMse:
+    result.metrics = @[("rmse",float32(sqrt(sumLoss/float64(x.shape[0]))))]
+  else:
+    result.metrics = @[("accuracy",float32(correct/float64(x.shape[0])))]
 
 proc checkFit(m: OpenClModel; epochs,batches: int; learningRate: float32) =
   live(m)
@@ -228,9 +275,8 @@ proc checkFit(m: OpenClModel; epochs,batches: int; learningRate: float32) =
 
 proc fit*(m: OpenClModel; x,y: OpenClTensor; epochs: int;
           learningRate=0.01'f32): History =
-  ## Full-batch resident mode. Each epoch is one transactional optimizer step.
   checkFit(m,epochs,1,learningRate)
-  discard evaluate(m,x,y) # preflight shape/context/numerics without an update
+  discard evaluate(m,x,y)
   for epoch in 0..<epochs:
     let started = getMonoTime()
     result.trainLoss.add(trainStep(m,x,y,learningRate))
@@ -239,9 +285,7 @@ proc fit*(m: OpenClModel; x,y: OpenClTensor; epochs: int;
 proc fit*(m: OpenClModel; x,y: Tensor; epochs: int; batchSize=32;
           learningRate=0.01'f32; shuffle=true; seed=42'u64;
           valX: Tensor=nil; valY: Tensor=nil): History =
-  ## Reuse the CPU Dataset/DataLoader for deterministic order and partial
-  ## batches. Upload one batch at a time; weights/gradients stay resident.
-  ## A failed step rolls back itself, NOT preceding steps or whole epochs.
+  ## Existing loader and transactional step; classification labels stay [N,1].
   pair(m,x,y,batchSize)
   require((valX == nil) == (valY == nil),"supply valX and valY together")
   if valX != nil: pair(m,valX,valY,batchSize)

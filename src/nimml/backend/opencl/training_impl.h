@@ -44,3 +44,4 @@ int nml_cl_train(nml_cl_buffer *a,nml_cl_buffer *b,int op,int rows,int cols,
   pthread_mutex_unlock(&c->lock); return status;
 }
 #include "adam_impl.h"
+#include "classification_impl.h"

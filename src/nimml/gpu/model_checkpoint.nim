@@ -5,6 +5,7 @@ import ../io/safetensors
 
 const
   OpenClCheckpointSchema* = "nimml-opencl-training/v1"
+  OpenClClassificationCheckpointSchema* = "nimml-opencl-training/v2"
   checkpointMetaLimit = 1024*1024
   checkpointHeaderLimit = 4*1024*1024
   publishHeader = currentSourcePath().parentDir / "../backend/opencl/checkpoint_publish.h"
@@ -18,6 +19,7 @@ type StoredOpenClState = object
   widths: seq[int]
   name: string
   layerNames: seq[string]
+  objective: OpenClLossKind
 
 proc checkpointRequire(ok: bool; message: string) =
   if not ok: raise newException(OpenClError,"OpenCL checkpoint: " & message)
@@ -66,13 +68,24 @@ proc stateTensors(s: OpenClTrainingSnapshot): Table[string,Tensor] =
     result[momentKeys("second_bias",i)] = s.optimizer.secondBiases[i]
 
 proc decodeStateMeta(root: JsonNode): StoredOpenClState =
-  checkpointKeys(root,["schema","widths","model_name","layer_names","optimizer","step"])
-  checkpointRequire(root["schema"].kind == JString and
-                    root["schema"].getStr() == OpenClCheckpointSchema,"unsupported schema")
+  checkpointRequire(root.kind == JObject and root.hasKey("schema") and
+    root["schema"].kind == JString,"missing checkpoint schema")
+  let schema = root["schema"].getStr()
+  if schema == OpenClCheckpointSchema:
+    checkpointKeys(root,["schema","widths","model_name","layer_names","optimizer","step"])
+    result.objective = oclMse
+  else:
+    checkpointRequire(schema == OpenClClassificationCheckpointSchema,"unsupported schema")
+    checkpointKeys(root,["schema","widths","model_name","layer_names","optimizer","step","loss"])
+    checkpointRequire(root["loss"].kind == JString and
+      root["loss"].getStr() == "sparse_cross_entropy","unsupported classification loss")
+    result.objective = oclSparseCrossEntropy
   let widths = root["widths"]
   checkpointRequire(widths.kind == JArray and widths.len >= 2 and widths.len <= 1025,
                     "layer count")
   for value in widths: result.widths.add(checkpointInt(value,1,int(high(cint))))
+  checkpointRequire(result.objective == oclMse or result.widths[^1] in 2..16_777_216,
+                    "invalid classification output width")
   result.name = checkpointName(root["model_name"])
   let names = root["layer_names"]
   checkpointRequire(names.kind == JArray and names.len == 2*(result.widths.len-1)-1,
@@ -91,7 +104,6 @@ proc decodeStateMeta(root: JsonNode): StoredOpenClState =
   config.beta2 = checkpointFloat(opt["beta2"])
   config.epsilon = checkpointFloat(opt["epsilon"])
   config.weightDecay = checkpointFloat(opt["weight_decay"])
-  # Reuse the public validated constructors, reject ignored SGD options.
   case config.kind
   of oclSgd: checkpointRequire(config == openClSgd(),"noncanonical SGD config")
   of oclAdam: discard openClAdam(config.beta1,config.beta2,config.epsilon,config.weightDecay)
@@ -122,8 +134,6 @@ proc expectedStateShapes(state: StoredOpenClState; maxBytes: int): Table[string,
       result[momentKeys("second_bias",i)] = @[no]
 
 proc checkTensorHeader(path: string; expected: Table[string,seq[int]]; maxBytes: int) =
-  ## Reject alternate dtypes/names/shapes before loadF32 could allocate or
-  ## convert FP16/BF16. The existing parser then checks offsets/duplicates.
   let size = getFileSize(path)
   checkpointRequire(size >= 8 and size <= int64(maxBytes),"tensor file budget")
   let f = open(path,fmRead)
@@ -163,7 +173,8 @@ proc readTrainingCheckpoint(path: string; maxBytes: int): StoredOpenClState =
   let manifest = checkpointJson(path / "manifest.json",4096)
   checkpointKeys(manifest,["schema","state_sha1","tensors_sha1"])
   checkpointRequire(manifest["schema"].kind == JString and
-                    manifest["schema"].getStr() == OpenClCheckpointSchema,"manifest schema")
+    manifest["schema"].getStr() in [OpenClCheckpointSchema,OpenClClassificationCheckpointSchema],
+    "manifest schema")
   let tensorPath = path / "tensors.safetensors"
   checkpointRequire(getFileSize(tensorPath) >= 8 and
                     getFileSize(tensorPath) <= int64(maxBytes),"tensor file budget")
@@ -171,7 +182,9 @@ proc readTrainingCheckpoint(path: string; maxBytes: int): StoredOpenClState =
   for (key,name) in [("state_sha1","state.json"),("tensors_sha1","tensors.safetensors")]:
     checkpointRequire(manifest[key].kind == JString and
                       manifest[key].getStr() == $secureHashFile(path / name),"checksum mismatch: " & name)
-  result = decodeStateMeta(checkpointJson(path / "state.json",checkpointMetaLimit))
+  let metadata = checkpointJson(path / "state.json",checkpointMetaLimit)
+  result = decodeStateMeta(metadata)
+  checkpointRequire(metadata["schema"] == manifest["schema"],"state/manifest schema mismatch")
   let expected = expectedStateShapes(result,maxBytes)
   checkTensorHeader(tensorPath,expected,maxBytes)
   let tensors = loadF32(tensorPath,maxBytes=maxBytes,maxHeader=checkpointHeaderLimit)
@@ -188,8 +201,7 @@ proc readTrainingCheckpoint(path: string; maxBytes: int): StoredOpenClState =
   validateTrainingSnapshot(result.snapshot)
 
 proc saveTrainingCheckpoint*(m: OpenClModel; path: string; maxBytes=256*1024*1024) =
-  ## Immutable new directory. No overwrite; atomic same-parent publication.
-  ## Weights + moments + config + committed step, NOT data order or LR schedule.
+  ## MSE retains exact v1; classification writes v2 so older readers fail closed.
   live(m)
   checkpointRequire(maxBytes >= 8 and path.len > 0,"invalid path or budget")
   let destination = normalizedPath(absolutePath(path))
@@ -202,10 +214,13 @@ proc saveTrainingCheckpoint*(m: OpenClModel; path: string; maxBytes=256*1024*102
              of oclSgd: "sgd"
              of oclAdam: "adam"
              of oclAdamW: "adamw"
-  let metadata = %*{"schema":OpenClCheckpointSchema,"widths":m.widths,
+  let schema = if m.objective == oclMse: OpenClCheckpointSchema
+               else: OpenClClassificationCheckpointSchema
+  let metadata = %*{"schema":schema,"widths":m.widths,
     "model_name":m.modelName,"layer_names":m.layerNames,"step":state.optimizer.steps,
     "optimizer":{"kind":kind,"beta1":float64(config.beta1),"beta2":float64(config.beta2),
       "epsilon":float64(config.epsilon),"weight_decay":float64(config.weightDecay)}}
+  if m.objective == oclSparseCrossEntropy: metadata["loss"] = %"sparse_cross_entropy"
   discard expectedStateShapes(decodeStateMeta(metadata),maxBytes)
   let raw = $metadata
   checkpointRequire(raw.len <= checkpointMetaLimit,"metadata size limit")
@@ -215,7 +230,7 @@ proc saveTrainingCheckpoint*(m: OpenClModel; path: string; maxBytes=256*1024*102
     writeFile(staging / "state.json",raw)
     saveF32(staging / "tensors.safetensors",stateTensors(state),maxBytes=maxBytes,
             maxHeader=checkpointHeaderLimit)
-    let manifest = %*{"schema":OpenClCheckpointSchema,
+    let manifest = %*{"schema":schema,
       "state_sha1": $secureHashFile(staging / "state.json"),
       "tensors_sha1": $secureHashFile(staging / "tensors.safetensors")}
     writeFile(staging / "manifest.json",$manifest)
@@ -228,24 +243,21 @@ proc saveTrainingCheckpoint*(m: OpenClModel; path: string; maxBytes=256*1024*102
 
 proc loadOpenClTrainingCheckpoint*(ctx: OpenClContext; path: string;
                                    maxBytes=256*1024*1024): OpenClModel =
-  ## Load a NEW model with optimizer history. No random initialization or fallback.
   checkpointRequire(not ctx.isClosed,"context is nil or closed")
   let stored = readTrainingCheckpoint(path,maxBytes)
   result = OpenClModel(owner:ctx,widths:stored.widths,modelName:stored.name,
-                       layerNames:stored.layerNames)
+                       layerNames:stored.layerNames,objective:stored.objective)
   result.engine = newOpenClMlpFromState(ctx,stored.snapshot)
 
 proc restoreTrainingCheckpoint*(m: OpenClModel; path: string;
                                 maxBytes=256*1024*1024) =
-  ## In-place model identity, staged engine replacement. Exclusive access only.
-  ## Preserve current naming; require the same topology AND optimizer config.
   live(m)
   let stored = readTrainingCheckpoint(path,maxBytes)
   checkpointRequire(stored.widths == m.widths,"architecture mismatch")
+  checkpointRequire(stored.objective == m.objective,"training loss mismatch")
   checkpointRequire(stored.snapshot.optimizer.config == optimizerConfig(m.engine),
                     "optimizer configuration mismatch")
   let candidate = newOpenClMlpFromState(m.owner,stored.snapshot)
-  # All allocations, validation and fallible device calls are complete.
   let old = m.engine
   m.engine = candidate
   close(old)

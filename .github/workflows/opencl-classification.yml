@@ -1,0 +1,95 @@
+name: OpenCL classification qualification
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/gpu.nim'
+      - 'src/nimml/gpu/**'
+      - 'src/nimml/backend/opencl/**'
+      - 'src/nimml/core/**'
+      - 'src/nimml/nn/**'
+      - 'src/nimml/data/**'
+      - 'src/nimml/io/**'
+      - 'tests/test_opencl_classification*'
+      - 'tests/support/opencl_mock.c'
+      - 'examples/gpu_classifier.nim'
+      - 'tools/ci/test_opencl_bridge.sh'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+      - '.github/workflows/opencl-classification.yml'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Also qualify on an already configured self-hosted OpenCL GPU'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pocl-classification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      NIMML_OPENCL_TEST_DEVICE: cpu
+      POCL_MAX_PTHREAD_COUNT: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Native ABI ownership and injected failures (mock, ASan/UBSan)
+        run: bash tools/ci/test_opencl_bridge.sh
+      - name: Install PoCL CPU (not physical GPU qualification)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+          mkdir -p build
+          clinfo > build/classification-devices.txt
+      - name: Scalar FP64 reference, training and resume
+        env:
+          NIMML_OPENCL_CLASSIFICATION_REPORT: build/opencl-classification-release.json
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_classification tests/test_opencl_classification.nim
+      - name: Same suite with bounds and overflow checks
+        env:
+          NIMML_OPENCL_CLASSIFICATION_REPORT: build/opencl-classification-bounds.json
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_classification_bounds tests/test_opencl_classification.nim
+      - name: End-to-end classifier, heldout evaluation and CPU inference
+        env:
+          NIMML_OPENCL_CLASSIFIER_EXAMPLE_REPORT: build/opencl-classifier-example.json
+        run: |
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_classifier examples/gpu_classifier.nim
+          build/gpu_classifier --cpu-test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-classification-cpu-${{ github.run_attempt }}
+          path: |
+            build/opencl-classification-*.json
+            build/opencl-classifier-example.json
+            build/classification-devices.txt
+          if-no-files-found: warn
+  gpu-classification:
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    runs-on: [self-hosted, linux, gpu, opencl]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Require actual GPU for the classification suite
+        env:
+          NIMML_OPENCL_TEST_DEVICE: gpu
+          NIMML_OPENCL_CLASSIFICATION_REPORT: build/opencl-classification-gpu.json
+          NIMML_OPENCL_CLASSIFIER_EXAMPLE_REPORT: build/opencl-classifier-example-gpu.json
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_classification_gpu tests/test_opencl_classification.nim
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_classifier examples/gpu_classifier.nim
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-classification-gpu-${{ github.run_attempt }}
+          path: |
+            build/opencl-classification-gpu.json
+            build/opencl-classifier-example-gpu.json
+          if-no-files-found: warn
