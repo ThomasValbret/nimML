@@ -269,3 +269,4 @@ proc dense*(x,weight,bias: OpenClTensor; useRelu=false): OpenClTensor =
 
 include ./opencl_training
 include ./opencl_state
+include ./opencl_convolution
