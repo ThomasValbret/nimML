@@ -267,6 +267,6 @@ proc dense*(x,weight,bias: OpenClTensor; useRelu=false): OpenClTensor =
     close(result)
     raise
 
+# Training includes the convolution primitives before the common network engine.
 include ./opencl_training
 include ./opencl_state
-include ./opencl_convolution

@@ -1,9 +1,9 @@
-## Optional Model <-> OpenCL adapter. Strict built-in Dense/ReLU/linear subset.
-## Independent snapshots: no host parameter/optimizer alias or implicit fallback.
+## Optional Sequential <-> OpenCL adapter. Strict built-in layer subset.
+## Independent snapshots; Conv/ReLU prefix, Flatten and Dense/ReLU/linear tail.
 import std/[math, monotimes, times]
 import ../core/[tensor, autograd]
 import ../nn/[model, layer, parameter]
-import ../nn/layers/[linear, activation]
+import ../nn/layers/[linear, activation, convolution, flatten]
 import ../data/[dataset, dataloader, rng]
 from ../train/fit import History, EvalResult
 import ../io/checkpoint
@@ -13,10 +13,11 @@ export History, EvalResult
 type OpenClModel* = ref object
   engine: OpenClMlp
   owner: OpenClContext
-  widths: seq[int]
+  widths: seq[int] # Dense tail widths, including Flatten width for a CNN.
   modelName: string
   layerNames: seq[string]
   objective: OpenClLossKind
+  cnn: OpenClCnnSpec
 
 proc require(ok: bool; message: string) =
   if not ok: raise newException(OpenClError,"OpenCL Model: " & message)
@@ -26,9 +27,7 @@ proc live(m: OpenClModel) =
   require(not m.owner.isClosed,"context is closed")
 
 proc exactType(a,b: Layer): bool =
-  ## Nim C/C++ RootObj RTTI is the leading pointer. The OpenCL backend is
-  ## native-only. Reject derived classes: their overridden forward/backward
-  ## must never be silently replaced by the built-in Dense/ReLU equations.
+  ## Native RTTI: reject subclasses whose overridden equations are unknown.
   a != nil and cast[ptr pointer](a)[] == cast[ptr pointer](b)[]
 
 proc hostFinite(t: Tensor) =
@@ -51,36 +50,76 @@ proc hostTargets(y: Tensor; rows,columns: int; objective: OpenClLossKind) =
       require(value >= 0 and value < float32(columns) and value == floor(value),
               "classification targets must be exact integer class IDs in [0,C)")
 
+proc sampleShape(widths: seq[int]; cnn: OpenClCnnSpec): seq[int] =
+  if cnn.layers.len == 0: @[widths[0]] else: @(cnn.inputShape)
+
 proc close*(m: OpenClModel) =
-  ## Closing the model never closes its context or the source CPU model.
   if m == nil: return
   close(m.engine)
   m.engine = nil
   m.owner = nil
 
+proc requireRelu(l: Layer) =
+  require(exactType(l,ActivationLayer()),"expected a built-in ReLU")
+  require(ActivationLayer(l).canonicalActivationName == "relu" and
+          l.params.len == 0 and l.grads.len == 0 and l.parameters.len == 0,
+          "only parameter-free ReLU is supported")
+
 proc toOpenCl*(source: Model; ctx: OpenClContext;
                discardTrainingState=false; optimizer=openClSgd();
-               lossKind=oclMse): OpenClModel =
-  ## Snapshot structure and parameters, not CPU optimizer/gradients/caches.
-  ## Loss is explicit; a configured CPU source does NOT transfer its setup.
+               lossKind=oclMse; inputShape: openArray[int]=[]): OpenClModel =
+  ## Weights-only independent snapshot. CNNs require explicit CHW inputShape;
+  ## Dense sources keep the original interface and do not accept image metadata.
   require(not ctx.isClosed,"context is nil or closed")
   require(source != nil,"source model is nil")
   require(source.graph == nil,"functional graphs are not supported")
-  require(source.layers.len > 0 and source.layers.len mod 2 == 1,
-          "expected Dense (ReLU Dense)* with a linear output")
+  require(source.layers.len > 0,"empty source model")
   for l in source.layers: require(l != nil,"nil source layer")
   require(discardTrainingState or (source.setup == nil and
           not source.hasAutogradBound and not source.activationCheckpointingEnabled),
           "CPU training state is not transferable; use discardTrainingState=true for a weights-only snapshot")
-  let denseType = DenseLayer()
-  let activationType = ActivationLayer()
   var weights,biases: seq[Tensor]
   var widths: seq[int]
   var names: seq[string]
-  for i,l in source.layers:
-    names.add(l.name)
-    if i mod 2 == 0:
-      require(exactType(l,denseType),"layer " & $i & " must be a built-in Dense")
+  var cnn: OpenClCnnSpec
+  for l in source.layers: names.add(l.name)
+  var firstDense = 0
+  while firstDense < source.layers.len and exactType(source.layers[firstDense],ConvLayer()):
+    let c = ConvLayer(source.layers[firstDense])
+    require(not c.is1d,"Conv1D is not part of the CNN model bridge")
+    require(c.params.len == 2 and c.grads.len == 2 and
+            c.params[0] == c.W and c.params[1] == c.b,"inconsistent Conv parameter aliases")
+    checkTensor(c.W)
+    checkTensor(c.b)
+    require(c.W.shape == @[c.outC,c.inC,c.kH,c.kW] and c.b.shape == @[c.outC],
+            "invalid Conv geometry")
+    let config = openClConv2dConfig(strideH=c.sH,strideW=c.sW,paddingH=c.pH,paddingW=c.pW)
+    cnn.layers.add(OpenClConvStage(weightShape:[c.outC,c.inC,c.kH,c.kW],config:config))
+    hostFinite(c.W)
+    hostFinite(c.b)
+    weights.add(c.W.detach)
+    biases.add(c.b.detach)
+    require(firstDense+1 < source.layers.len,"Conv must be followed by ReLU")
+    requireRelu(source.layers[firstDense+1])
+    firstDense += 2
+  if cnn.layers.len > 0:
+    require(inputShape.len == 3,"CNN requires inputShape=[channels,height,width]")
+    for i in 0..<3: cnn.inputShape[i] = inputShape[i]
+    require(firstDense < source.layers.len and
+            exactType(source.layers[firstDense],FlattenLayer()),"CNN prefix must end with built-in Flatten")
+    let f = source.layers[firstDense]
+    require(f.params.len == 0 and f.grads.len == 0 and f.parameters.len == 0,
+            "Flatten must be parameter-free")
+    inc firstDense
+  else:
+    require(inputShape.len == 0,"image inputShape requires a Conv/ReLU prefix")
+  let remaining = source.layers.len-firstDense
+  require(remaining > 0 and remaining mod 2 == 1,
+          "expected Dense (ReLU Dense)* with a linear output")
+  for i in firstDense..<source.layers.len:
+    let l = source.layers[i]
+    if (i-firstDense) mod 2 == 0:
+      require(exactType(l,DenseLayer()),"layer " & $i & " must be a built-in Dense")
       let d = DenseLayer(l)
       require(d.densePrecision == dpFloat32,"mixed-precision Dense is not supported")
       require(d.pW != nil and d.pB != nil and d.parameters.len == 2 and
@@ -102,10 +141,8 @@ proc toOpenCl*(source: Model; ctx: OpenClContext;
       weights.add(d.W.detach)
       biases.add(d.b.detach)
     else:
-      require(exactType(l,activationType),"layer " & $i & " must be a built-in ReLU")
-      require(ActivationLayer(l).canonicalActivationName == "relu" and
-              l.params.len == 0 and l.grads.len == 0 and l.parameters.len == 0,
-              "only parameter-free ReLU is supported between Dense layers")
+      requireRelu(l)
+  validateCnnSpec(cnn,widths[0])
   let slots = source.trainingSlots
   require(slots.values.len == 2*weights.len,"unexpected parameter count")
   for i,owner in slots.ownerIndices:
@@ -113,8 +150,8 @@ proc toOpenCl*(source: Model; ctx: OpenClContext;
   require(lossKind == oclMse or widths[^1] in 2..16_777_216,
           "classification requires 2..2^24 output classes")
   result = OpenClModel(owner:ctx,widths:widths,modelName:source.name,
-                       layerNames:names,objective:lossKind)
-  result.engine = newOpenClMlp(ctx,weights,biases,optimizer=optimizer)
+                       layerNames:names,objective:lossKind,cnn:copyCnnSpec(cnn))
+  result.engine = newOpenClMlp(ctx,weights,biases,optimizer=optimizer,cnn=cnn)
 
 proc trainingSteps*(m: OpenClModel): int =
   live(m)
@@ -138,38 +175,59 @@ proc parametersToCpu*(m: OpenClModel): tuple[weights,biases: seq[Tensor]] =
 
 proc toCpuModel*(m: OpenClModel): Model =
   ## Fresh ordinary unconfigured FP32 Model in eval mode, with zero grads.
-  ## Output stays linear (logits for classifiers); no loss or RNG setup copied.
   live(m)
   let params = parametersToCpu(m.engine)
   result = sequential(m.modelName)
-  for i,w in params.weights:
+  let nc = m.cnn.layers.len
+  for i in 0..<nc:
+    let stage = m.cnn.layers[i]
+    let w = params.weights[i]
     let bias = params.biases[i]
-    let l = DenseLayer(name:m.layerNames[2*i],training:false,
+    let l = ConvLayer(name:m.layerNames[2*i],training:false,
+      W:w,b:bias,inC:stage.weightShape[1],outC:stage.weightShape[0],
+      kH:stage.weightShape[2],kW:stage.weightShape[3],
+      sH:stage.config.strideH,sW:stage.config.strideW,
+      pH:stage.config.paddingH,pW:stage.config.paddingW,kernel:ckAuto,is1d:false,
+      params: @[w,bias],grads: @[zeros(w.shape),zeros(bias.shape)])
+    result.add(l)
+    let act = activationLayer("relu",m.layerNames[2*i+1])
+    act.training = false
+    result.add(act)
+  let offset = if nc == 0: 0 else: 2*nc+1
+  if nc > 0:
+    let f = flatten(m.layerNames[2*nc])
+    f.training = false
+    result.add(f)
+  for i in nc..<params.weights.len:
+    let w = params.weights[i]
+    let bias = params.biases[i]
+    let l = DenseLayer(name:m.layerNames[offset+2*(i-nc)],training:false,
                        W:w,b:bias,pW:newParameter(w),pB:newParameter(bias))
     installParameterSlots(l,[l.pW,l.pB])
     result.add(l)
     if i < params.weights.high:
-      let activation = activationLayer("relu",m.layerNames[2*i+1])
+      let activation = activationLayer("relu",m.layerNames[offset+2*(i-nc)+1])
       activation.training = false
       result.add(activation)
   assignModelStableKeys(result)
 
 proc saveModel*(m: OpenClModel; path: string) =
   ## Standard inference checkpoint, NOT loss/optimizer/session configuration.
-  let snapshot = toCpuModel(m)
-  checkpoint.saveModel(snapshot,path)
+  checkpoint.saveModel(toCpuModel(m),path)
 
 proc loadOpenClModel*(ctx: OpenClContext; path: string;
-                      optimizer=openClSgd(); lossKind=oclMse): OpenClModel =
-  ## Weights only: loss explicit, selected optimizer starts fresh at step zero.
-  let source = checkpoint.loadModel(path)
-  toOpenCl(source,ctx,optimizer=optimizer,lossKind=lossKind)
+                      optimizer=openClSgd(); lossKind=oclMse;
+                      inputShape: openArray[int]=[]): OpenClModel =
+  ## Inference files have no fixed image shape: CNN callers supply CHW again.
+  toOpenCl(checkpoint.loadModel(path),ctx,optimizer=optimizer,lossKind=lossKind,
+           inputShape=inputShape)
 
 proc input(m: OpenClModel; x: Tensor; allowEmpty: bool) =
   live(m)
   checkTensor(x)
   require(not x.requiresGrad,"detach host inputs explicitly before transfer")
-  require(x.shape.len == 2 and x.shape[1] == m.widths[0] and
+  let sample = sampleShape(m.widths,m.cnn)
+  require(x.shape.len == sample.len+1 and x.shape[1..^1] == sample and
           (allowEmpty or x.shape[0] > 0),"invalid input/sample dimensions")
   hostFinite(x)
 
@@ -179,7 +237,6 @@ proc pair(m: OpenClModel; x,y: Tensor; batchSize: int) =
   hostTargets(y,x.shape[0],m.widths[^1],m.objective)
 
 proc predict*(m: OpenClModel; x: OpenClTensor): OpenClTensor =
-  ## Always raw linear outputs, including logits for classification.
   live(m)
   predict(m.engine,x)
 
@@ -221,7 +278,8 @@ proc trainStep*(m: OpenClModel; x,y: OpenClTensor;
 proc evaluate*(m: OpenClModel; x,y: OpenClTensor): EvalResult =
   live(m)
   let width = if m.objective == oclMse: m.widths[^1] else: 1
-  require(x.shape.len == 2 and x.shape[0] > 0 and
+  let sample = sampleShape(m.widths,m.cnn)
+  require(x.shape.len == sample.len+1 and x.shape[1..^1] == sample and x.shape[0] > 0 and
           y.shape == @[x.shape[0],width],"invalid evaluation targets")
   var prediction,loss,accuracy: OpenClTensor
   try:
@@ -285,7 +343,6 @@ proc fit*(m: OpenClModel; x,y: OpenClTensor; epochs: int;
 proc fit*(m: OpenClModel; x,y: Tensor; epochs: int; batchSize=32;
           learningRate=0.01'f32; shuffle=true; seed=42'u64;
           valX: Tensor=nil; valY: Tensor=nil): History =
-  ## Existing loader and transactional step; classification labels stay [N,1].
   pair(m,x,y,batchSize)
   require((valX == nil) == (valY == nil),"supply valX and valY together")
   if valX != nil: pair(m,valX,valY,batchSize)

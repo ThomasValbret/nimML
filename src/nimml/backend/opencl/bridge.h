@@ -29,7 +29,8 @@ int nml_cl_matmul(nml_cl_buffer*, nml_cl_buffer*, int, int, int, nml_cl_buffer**
 int nml_cl_bias(nml_cl_buffer*, nml_cl_buffer*, int, int, char*, size_t);
 /* Pure training operations; on failure *out is NULL, all inputs unchanged.
  * op: 0 transpose, 1 row sum, 2 ReLU VJP, 3 mean MSE VJP,
- *     4 SGD candidate, 5 mean squared-error partials, 6 nonfinite partials.
+ *     4 SGD candidate, 5 mean squared-error partials, 6 nonfinite partials,
+ *     7 element-preserving device copy (shape metadata belongs to Nim).
  * rows/cols used only by 0/1; partial blocks contain at most 256 elements. */
 int nml_cl_train(nml_cl_buffer*, nml_cl_buffer*, int, int, int, float,
                  nml_cl_buffer**, char*, size_t);

@@ -1,35 +1,40 @@
-# High-level Model integration with OpenCL — lots 90–91
+# High-level Model integration with OpenCL — lots 90–96
 
 The optional `nimml/gpu` facade accepts an ordinary CPU `Model`, trains its
 independent device snapshot, and writes the existing CPU inference checkpoint
-format. It reuses `OpenClMlp`, `History`, `EvalResult`, `Dataset` and `DataLoader`.
-`import nimml` alone remains CPU-only, with no OpenCL loader dependency.
+format. It reuses the common resident engine, `History`, `EvalResult`,
+`Dataset` and `DataLoader`. `import nimml` alone remains CPU-only.
 
 ## Supported contract
 
-The model must be a nonempty Sequential chain `Dense (ReLU Dense)*`, with
-FP32 built-in Dense layers, trainable independent weights and a linear
-output. Shared/frozen parameters, functional graphs, custom subclasses,
-mixed precision, incompatible shapes and other activations are rejected
-before allocating device parameters. A private activation factory identity
-prevents a renamed `tanh` object from being mistaken for a ReLU.
+The original Dense contract is a nonempty Sequential `Dense (ReLU Dense)*`
+chain with FP32 built-in layers, trainable independent weights and a linear
+output. Lot 96 additionally accepts `(Conv2D ReLU)+ Flatten` before that
+Dense tail, with an explicit `inputShape=[C,H,W]`; see
+[high-level CNN models](GPU_CNN_MODELS.md) for spatial constraints and v3
+training checkpoints. Pooling, residual graphs and arbitrary custom layers
+are not accepted.
+
+Shared/frozen parameters, functional graphs, custom subclasses, mixed
+precision and incompatible shapes are rejected before device parameter
+allocation. Private activation factory identity prevents renamed `tanh`
+objects from being mistaken for ReLU.
 
 `toOpenCl(source, context)` snapshots structure, names and parameter values.
 It neither moves nor binds CPU storage. Later modifications/training on
 either side do not affect the other. CPU optimizer, pending gradients,
 autograd graphs and activation-checkpoint policy are not transferred.
-Configured/bound/checkpointed models are rejected unless the caller sets
-`discardTrainingState=true`, explicitly requesting a weights-only snapshot.
-This permission does not modify or erase the source model's state.
+Configured/bound/checkpointed models require `discardTrainingState=true`,
+explicitly requesting a weights-only snapshot without erasing CPU state.
 
-The accelerator context still requires a GPU by default, with no fallback.
-Only explicit `oclCpuTest` chooses a CPU OpenCL implementation for testing.
-Linux, FP32 and synchronous exclusive use remain the supported boundaries.
+The context requires a GPU by default, with no silent fallback. Only explicit
+`oclCpuTest` chooses a CPU OpenCL implementation. Linux, FP32 and synchronous
+exclusive use remain the supported boundaries.
 
 ## Train and save
 
-The complete executable is [gpu_model.nim](../examples/gpu_model.nim). With
-rank-2 `x` and `y` defined, the core flow is:
+The complete Dense example is [gpu_model.nim](../examples/gpu_model.nim).
+With rank-2 `x` and `y` defined, the core flow is:
 
 ```nim
 import nimml
@@ -45,64 +50,58 @@ let predictions = predict(model, testX)
 saveModel(model, "model.safetensors")
 close(model)
 close(ctx)
-
-let restored = loadModel("model.safetensors") # ordinary CPU inference
+let restored = loadModel("model.safetensors")
 ```
 
-Training uses mean MSE and defaults to plain SGD. Lot 91 adds explicit
-`optimizer=openClAdam()` or `optimizer=openClAdamW()` to `toOpenCl`,
-`newOpenClMlp` and `loadOpenClModel`; see [GPU optimizers](GPU_OPTIMIZERS.md)
-for equations, memory costs and transactional moments. The CPU `configure`
-state is not transferred. Arbitrary losses/metrics, schedulers, callbacks,
-AMSGrad and early stopping remain unsupported; options are not silently ignored.
+Mean MSE and plain SGD remain defaults. Select `optimizer=openClAdam()` or
+`openClAdamW()` explicitly; see [GPU optimizers](GPU_OPTIMIZERS.md). Select
+`lossKind=oclSparseCrossEntropy` for sparse multiclasse classification with
+linear logits and exact integer labels; see [classification](GPU_CLASSIFICATION.md).
+The CPU `configure` state is not transferred. Arbitrary losses/metrics,
+schedulers, callbacks, AMSGrad and early stopping remain unsupported.
 
 Host tensor mode uploads one mini-batch at a time using the existing
-synchronous DataLoader. Weights, gradients and optimizer moments remain
-on the device. It retains the partial last batch, uses a local seeded PCG
-stream, and starts a fresh loader on each call. `valX` and `valY` must be
-supplied together. All host input/target shapes and finite values are checked
-before the first update. Tracked host tensors must be explicitly detached.
+synchronous DataLoader, retaining the incomplete last batch and a local
+seeded PCG stream. Each `fit` call starts a fresh loader. All host data/target
+shapes, finite values and labels are checked before the first update.
+Tracked host tensors require explicit detachment. `valX` and `valY` must be
+supplied together. CNN host input uses NCHW rather than rank 2.
 
 Resident mode accepts previously uploaded `OpenClTensor` inputs and targets:
-`fit(model, deviceX, deviceY, epochs=20, learningRate=0.01'f32)` performs one
-full-batch step per epoch. Resident `predict` returns a device tensor;
-`predict` with a CPU tensor performs explicit upload and output readback.
+`fit(model, deviceX, deviceY, epochs=20)` performs one full-batch step per
+epoch. Resident `predict` returns a device tensor; CPU-input `predict`
+performs upload and output readback. Prediction stays linear;
+`predictProbabilities` explicitly applies softmax for a classifier.
 
-`History.trainLoss` is sample-weighted PRE-update MSE over the epoch's
-batches, not loss recomputed after the epoch. Validation uses the current
-post-epoch model. `evaluate` returns global mean MSE and RMSE, correctly
-weighted for partial batches and multiple output columns. Accuracy fields
-remain zero/empty, since this is regression. No update occurs in evaluation.
+`History.trainLoss` is sample-weighted PRE-update loss over committed batches,
+not loss recomputed after the epoch. Validation uses the post-epoch model.
+`evaluate` returns global mean MSE/RMSE or mean cross-entropy/accuracy,
+correctly weighted across incomplete batches. It performs no update.
 
 ## Ownership, failure and checkpoints
 
-The engine retains transactional per-step updates. An error in a later batch
-does not undo preceding successful batches or whole epochs. No host tensor,
-original CPU model, or caller-owned device batch is mutated. The model must
-not be used concurrently with training, close or snapshot. Device temporaries
-are closed on success and exception paths. Closing the adapter leaves its
-context and CPU source alive.
+All model parameters and moments update transactionally per step. A later
+batch error does not undo preceding successful batches. Caller tensors and
+the source CPU model are not mutated. Do not use a model concurrently with
+training, close or snapshots. Device temporaries clean up on success/failure;
+closing a model leaves its context and CPU source alive.
 
 `toCpuModel` returns a fresh unconfigured Model in evaluation mode, with
-independent FP32 storage and zero gradients. Construction does not draw
-random weights. `saveModel` delegates to existing checkpoint serialization;
-`loadOpenClModel(ctx,path)` imports such a supported model back to OpenCL.
-These are **inference/weights snapshots**, not complete GPU training state:
-optimizer moments and steps restart at zero, DataLoader RNG/position is not
-restored, and the optimizer must be chosen anew (default SGD). With plain
-stateless SGD and an explicitly identical learning rate/batch, continuation
-can be checked. Adam/AdamW stateful continuation is NOT provided by saveModel.
+independent FP32 storage and zero gradients, without drawing random weights.
+`saveModel`/`loadOpenClModel` are inference/weights snapshots: optimizer moments
+and steps restart at zero, and objective is selected explicitly. CNN imports
+also require inputShape again. Complete model/optimizer continuation uses
+[training checkpoints](GPU_CHECKPOINTS.md); data order, rate, cursor and RNG
+continuation uses [training sessions](GPU_SESSIONS.md). CNN spatial topology
+and objective are included in those training formats.
 
 ## Qualification
 
-`tests/test_opencl_models.nim` covers CPU/OpenCL prediction and mini-batch
-training parity, partial-batch metrics, deterministic shuffling, resident
-vs host mode, ordinary save/load and next-SGD-step parity, independent snapshots,
-explicit training-state reset, rejected architectures/aliases/subclasses,
-invalid/nonfinite inputs, budget failures, foreign contexts and cleanup.
-It runs in release and with bounds/overflow checks. The workflow retains
-all previous inference and independent FP64 training checks and adds the
-[Adam/AdamW qualification](GPU_OPTIMIZERS.md).
+The existing Dense suite retains prediction/mini-batch parity, partial-batch
+metrics, deterministic shuffling, resident vs host mode, ordinary save/load,
+independent snapshots, reset permissions, invalid architectures/aliases and
+resource cleanup. It runs in release and bounds/overflow builds. Separate
+CNN, optimizer, classification, checkpoint and session suites extend it.
 
 ```sh
 nim c --path:src --threads:on --mm:atomicArc -d:release --passL:-lm -o:build/gpu_model examples/gpu_model.nim
@@ -110,9 +109,6 @@ build/gpu_model             # physical GPU required
 build/gpu_model --cpu-test  # explicit PoCL CPU qualification only
 ```
 
-The JSON receipt records device, commit and whether a physical GPU was used.
-PoCL results establish actual OpenCL execution on CPU, not vendor GPU
-compatibility or speed. The physical-GPU job remains manual-only.
-
-Related: [backend](GPU_OPENCL.md), [resident training](GPU_TRAINING.md),
-[GPU optimizers](GPU_OPTIMIZERS.md), [public workflows](PUBLIC_WORKFLOWS.md).
+Receipts record the exact revision and device. PoCL results establish actual
+OpenCL computation on CPU, not vendor GPU compatibility or speed. The
+physical-GPU job remains manual-only.

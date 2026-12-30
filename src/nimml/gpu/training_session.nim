@@ -58,12 +58,13 @@ proc datasetKey(x,y: Tensor): string =
   sha256(signature)
 
 proc ownedSessionData(x,y: Tensor; widths: seq[int]; maxDataBytes: int;
-                      objective=oclMse): tuple[x,y: Tensor,key: string] =
+                      objective=oclMse; cnn=OpenClCnnSpec()): tuple[x,y: Tensor,key: string] =
   checkTensor(x)
   checkTensor(y)
   require(not x.requiresGrad and not y.requiresGrad,"detach session data explicitly")
-  require(x.shape.len == 2 and y.shape.len == 2 and
-    x.shape[0] > 0 and x.shape[0] <= sessionRowLimit and x.shape[1] == widths[0],
+  let sample = sampleShape(widths,cnn)
+  require(x.shape.len == sample.len+1 and y.shape.len == 2 and
+    x.shape[0] > 0 and x.shape[0] <= sessionRowLimit and x.shape[1..^1] == sample,
     "invalid session dataset shape/row limit")
   require(maxDataBytes >= 4 and x.numel <= maxDataBytes div 4 and
     y.numel <= maxDataBytes div 4-x.numel,"session host data budget")
@@ -85,15 +86,16 @@ proc sessionLoader(x,y: Tensor; size: int; shuffle: bool; random: Rng): DataLoad
 proc newOpenClTrainingSession*(source: OpenClModel; x,y: Tensor;
     batchSize=32; learningRate=0.01'f32; shuffle=true; seed=42'u64;
     maxDataBytes=256*1024*1024): OpenClTrainingSession =
-  ## Independent copy INCLUDING optimizer history and objective.
+  ## Independent copy INCLUDING optimizer history, topology and objective.
   live(source)
   sessionRate(learningRate)
   require(batchSize > 0,"session batchSize must be positive")
-  let data = ownedSessionData(x,y,source.widths,maxDataBytes,source.objective)
+  let data = ownedSessionData(x,y,source.widths,maxDataBytes,source.objective,source.cnn)
   let dl = sessionLoader(data.x,data.y,min(batchSize,x.shape[0]),shuffle,newRng(seed))
   prepareEpoch(dl)
   let owned = OpenClModel(owner:source.owner,widths:source.widths,
-    modelName:source.modelName,layerNames:source.layerNames,objective:source.objective)
+    modelName:source.modelName,layerNames:source.layerNames,objective:source.objective,
+    cnn:copyCnnSpec(source.cnn))
   let state = OpenClSessionState(model:owned,dataX:data.x,dataY:data.y,
     loader:dl,dataKey:data.key,initialStep:trainingSteps(source),rate:learningRate)
   result = OpenClTrainingSession(state:state)
@@ -118,7 +120,7 @@ proc setLearningRate*(s: OpenClTrainingSession; rate: float32) =
   state.rate = rate
 
 proc sessionStateToJson*(s: OpenClTrainingSession): JsonNode =
-  ## Detached progress diagnostics; objective lives in the nested model.
+  ## Detached progress diagnostics; objective/topology live in the nested model.
   let state = liveSession(s)
   let dl = state.loader
   %*{"schema":OpenClSessionSchema,"x_shape":state.dataX.shape,

@@ -1,0 +1,106 @@
+name: OpenCL CNN model qualification
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/gpu.nim'
+      - 'src/nimml/gpu/**'
+      - 'src/nimml/backend/opencl/**'
+      - 'src/nimml/core/**'
+      - 'src/nimml/nn/**'
+      - 'src/nimml/data/**'
+      - 'src/nimml/io/**'
+      - 'tests/test_opencl_cnn_models.nim'
+      - 'tests/test_opencl_reshape_bridge.c'
+      - 'tests/support/opencl_cnn_oracle.nim'
+      - 'tests/support/opencl_mock.c'
+      - 'examples/gpu_cnn.nim'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+      - '.github/workflows/opencl-cnn-models.yml'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Also run on a configured physical OpenCL GPU runner'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pocl-cnn-models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Owned reshape failures and cleanup (non-computing mock)
+        run: |
+          mkdir -p build
+          flags=(-std=c11 -O1 -g -Wall -Wextra -Werror -fno-omit-frame-pointer -fsanitize=address,undefined)
+          cc "${flags[@]}" -fPIC -shared tests/support/opencl_mock.c -o build/cnn-mock.so
+          cc "${flags[@]}" tests/test_opencl_reshape_bridge.c src/nimml/backend/opencl/bridge.c -ldl -pthread -o build/test_opencl_reshape_bridge
+          ASAN_OPTIONS=detect_leaks=1 build/test_opencl_reshape_bridge "$PWD/build/cnn-mock.so"
+      - name: Install PoCL CPU (not physical GPU qualification)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+          clinfo > build/opencl-cnn-device.txt
+      - name: Complete CNN against scalar FP64; atomic updates and resume
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_CNN_REPORT: build/opencl-cnn-cpu.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_cnn_models tests/test_opencl_cnn_models.nim
+      - name: Same suite with bounds and overflow checks
+        env:
+          NIMML_OPENCL_TEST_DEVICE: cpu
+          NIMML_OPENCL_CNN_REPORT: build/opencl-cnn-bounds.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_cnn_models_bounds tests/test_opencl_cnn_models.nim
+      - name: Two-process CNN resume and synthetic holdout
+        env:
+          NIMML_OPENCL_CNN_PROCESS_REPORT: build/opencl-cnn-process.json
+          POCL_MAX_PTHREAD_COUNT: '2'
+        run: |
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_cnn examples/gpu_cnn.nim
+          build/gpu_cnn save build/cnn-restart --cpu-test
+          build/gpu_cnn resume build/cnn-restart --cpu-test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-cnn-models-cpu-${{ github.run_attempt }}
+          path: |
+            build/opencl-cnn-cpu.json
+            build/opencl-cnn-bounds.json
+            build/opencl-cnn-process.json
+            build/opencl-cnn-device.txt
+          if-no-files-found: warn
+  gpu-cnn-models:
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    runs-on: [self-hosted, linux, gpu, opencl]
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Require actual GPU for CNN model qualification
+        env:
+          NIMML_OPENCL_TEST_DEVICE: gpu
+          NIMML_OPENCL_CNN_REPORT: build/opencl-cnn-gpu.json
+          NIMML_OPENCL_CNN_PROCESS_REPORT: build/opencl-cnn-process-gpu.json
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_cnn_models tests/test_opencl_cnn_models.nim
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/gpu_cnn examples/gpu_cnn.nim
+          build/gpu_cnn save build/cnn-restart-gpu
+          build/gpu_cnn resume build/cnn-restart-gpu
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-cnn-models-hardware-${{ github.run_attempt }}
+          path: |
+            build/opencl-cnn-gpu.json
+            build/opencl-cnn-process-gpu.json
+          if-no-files-found: warn
