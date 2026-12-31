@@ -357,3 +357,25 @@ proc decode*(s: OpenClDecoderSession; ids: OpenClTensor): OpenClTensor =
 
 proc decodeEmbeddings*(s: OpenClDecoderSession; x: OpenClTensor): OpenClTensor =
   decodeChunk(s,x,true)
+
+proc nativeGreedyLast(x: ptr NativeBuffer; batch,tokens,vocab: cint;
+    y: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_greedy_last",header:decoderHeader,raises:[].}
+
+proc greedyNextTokens*(logits: OpenClTensor): OpenClTensor =
+  ## Resident [B,T,V] -> [B,1] exact FP32 token IDs. Only the final token
+  ## row of each batch participates. Ties choose the lowest index.
+  ## Nonfinite values in any selected row fail; earlier rows are ignored.
+  requireTensor(logits)
+  decoderRequire(logits.dims.len==3,"Greedy selection requires [B,T,V]")
+  let (b,t,v)=(logits.dims[0],logits.dims[1],logits.dims[2])
+  decoderRequire(b>0 and t>0 and v>0 and v<=16777216,"Invalid greedy logits geometry")
+  var error: ErrorBuffer
+  try:
+    result=outputTensor(logits.owner,[b,1])
+    checked(nativeGreedyLast(logits.native,cint(b),cint(t),cint(v),
+      addr result.native,addr error[0],csize_t(error.len)),error)
+    requireFinite(result)
+  except:
+    close(result)
+    raise

@@ -115,10 +115,11 @@ proc decodeScalar(dtype: string, raw: string, byteOff: int): float32 =
     trCheck(false, "unsupported dtype decode")
     0'f32
 
-proc loadF32*(path: string, maxBytes = 256*1024*1024,
-              maxHeader = 4*1024*1024): Table[string, Tensor] =
-  ## Charge un checkpoint SafeTensors en tenseurs F32.
-  ## Accepte les dtypes F32, F16 et BF16 (ces derniers convertis en F32).
+proc loadF32Impl(path: string; maxBytes,maxHeader,maxDecodedBytes: int;
+                 required,optional: Table[string,seq[int]];
+                 strictSchema: bool): Table[string, Tensor] =
+  ## Shared parser. Schema validation, when requested, precedes every tensor
+  ## allocation; maxDecodedBytes counts decoded F32 tensor payload, not RSS.
   let size = getFileSize(path)
   trCheck(maxBytes >= 8 and maxHeader > 0 and size >= 8 and size <= int64(maxBytes),
           "checkpoint size")
@@ -136,6 +137,10 @@ proc loadF32*(path: string, maxBytes = 256*1024*1024,
       seenKeys.incl(key)
     let header = parseJson(headerRaw)
     trCheck(header.kind == JObject, "header object")
+    if strictSchema:
+      trCheck(header.len == seenKeys.len, "duplicate decoded tensor key")
+      trCheck(maxDecodedBytes >= 0, "negative decoded payload budget")
+    var decodedBytes = 0
     let bytes = int(size)-8-int(h)
     trCheck(bytes >= 0, "negative payload")
     var entries: seq[TensorEntry]
@@ -161,6 +166,23 @@ proc loadF32*(path: string, maxBytes = 256*1024*1024,
       e.first = boundedInt(offsets[0], bytes)
       e.last = boundedInt(offsets[1], bytes)
       trCheck(e.last >= e.first, "reversed offsets")
+      if strictSchema:
+        trCheck(required.hasKey(name) or optional.hasKey(name),
+                "unexpected tensor: " & name)
+        let expected = if required.hasKey(name): required[name] else: optional[name]
+        trCheck(e.shape == expected, "tensor schema shape: " & name)
+        # Check dimensions against remaining F32 payload BEFORE numel/empty.
+        var nChecked = 1
+        for dim in e.shape:
+          if dim == 0: nChecked = 0
+        if nChecked != 0:
+          for dim in e.shape:
+            trCheck(nChecked <= (maxDecodedBytes-decodedBytes) div 4 div dim,
+                    "decoded F32 payload exceeds budget")
+            nChecked *= dim
+        let decoded = checkedPayloadBytes(nChecked,4)
+        trCheck(decoded <= maxDecodedBytes-decodedBytes, "decoded F32 payload exceeds budget")
+        decodedBytes += decoded
       let n = numel(e.shape)
       let need = checkedPayloadBytes(n, elemSize)
       trCheck(e.last - e.first == need, "tensor byte count")
@@ -168,6 +190,9 @@ proc loadF32*(path: string, maxBytes = 256*1024*1024,
       entries.add(e)
       dtypes[name] = dtype
     trCheck(entries.len <= 100_000, "too many tensors")
+    if strictSchema:
+      for name in required.keys:
+        trCheck(dtypes.hasKey(name), "required tensor missing: " & name)
     entries.sort(proc(a, b: TensorEntry): int =
       let c = cmp(a.first, b.first)
       if c == 0: cmp(a.last, b.last) else: c)
@@ -188,6 +213,22 @@ proc loadF32*(path: string, maxBytes = 256*1024*1024,
     var extra: char
     trCheck(f.readBuffer(addr extra, 1) == 0, "file grew while reading")
   finally: close(f)
+
+proc loadF32*(path: string, maxBytes = 256*1024*1024,
+              maxHeader = 4*1024*1024): Table[string, Tensor] =
+  ## Existing trusted-local loader; F32/F16/BF16 decoded to F32.
+  loadF32Impl(path,maxBytes,maxHeader,high(int),
+    initTable[string,seq[int]](),initTable[string,seq[int]](),false)
+
+proc loadF32Checked*(path: string; required,optional: Table[string,seq[int]];
+                    maxBytes=256*1024*1024; maxHeader=4*1024*1024;
+                    maxDecodedBytes=512*1024*1024): Table[string, Tensor] =
+  ## One trusted immutable local SafeTensors file. Reject unexpected,
+  ## missing or incorrectly shaped tensors and over-budget decoded F32
+  ## payload before allocating tensors. Does not bound all host RSS.
+  for name in optional.keys:
+    trCheck(not required.hasKey(name), "overlapping required/optional tensor schema")
+  loadF32Impl(path,maxBytes,maxHeader,maxDecodedBytes,required,optional,true)
 
 proc loadF32Index*(indexPath: string, maxBytes = 256*1024*1024,
                    maxHeader = 4*1024*1024): Table[string, Tensor] =
