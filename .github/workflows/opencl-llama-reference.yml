@@ -65,10 +65,20 @@ jobs:
           python -m pip install -r tools/opencl_llama_requirements.txt
           python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip freeze > build/opencl-llama-versions.txt
-      - name: Reload actual Transformers checkpoints and compare full/cached greedy logits
+      - uses: actions/checkout@v4
+        with:
+          ref: 68efa07772243fab48b4f11820b214e7454b1f3a
+          path: .lot106-baseline
+          persist-credentials: false
+      - name: Compile exact merged lot 106 on the same runner
+        working-directory: .lot106-baseline
         run: |
-          nim c --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/opencl_llama_reference tools/opencl_llama_reference.nim
-          python tools/opencl_llama_reference.py --worker build/opencl_llama_reference --output build/opencl-llama-reference
+          test "$(git rev-parse HEAD)" = 68efa07772243fab48b4f11820b214e7454b1f3a
+          nim c --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm --nimcache:../build/lot106-nimcache -o:../build/lot106_opencl_llama_reference tools/opencl_llama_reference.nim
+      - name: Compare Transformers and exact lot 106, bitwise results and command counts
+        run: |
+          nim c --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm --nimcache:build/lot107-nimcache -o:build/opencl_llama_reference tools/opencl_llama_reference.nim
+          python tools/opencl_llama_reference.py --worker build/opencl_llama_reference --baseline-worker build/lot106_opencl_llama_reference --output build/opencl-llama-reference
       - uses: actions/upload-artifact@v4
         if: always()
         with:

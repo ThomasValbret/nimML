@@ -31,36 +31,41 @@ proc normShape(x,scale: OpenClTensor; epsilon: float32): tuple[rows,width: int] 
   if result.rows>int(high(cint)):
     raise newException(OpenClError,"Normalization row count exceeds int32")
 
-proc normPrepare(x: OpenClTensor; rows,width,mode: int; epsilon: float32):
-    tuple[z,inv: OpenClTensor] =
+proc normPrepare(x: OpenClTensor; rows,width,mode: int; epsilon: float32;
+                 validateResult=true): tuple[z,inv: OpenClTensor] =
   var error: ErrorBuffer
   try:
     result.z=outputTensor(x.owner,x.dims)
     result.inv=outputTensor(x.owner,[rows])
     checked(nativeNormPrepare(x.native,cint(rows),cint(width),cint(mode),epsilon,
       addr result.z.native,addr result.inv.native,addr error[0],csize_t(error.len)),error)
-    requireFiniteGroup([result.z,result.inv])
+    if validateResult: requireFiniteGroup([result.z,result.inv])
   except:
     close(result.z)
     close(result.inv)
     raise
 
-proc normForward(x,scale,bias: OpenClTensor; epsilon: float32; mode: int): OpenClTensor =
+proc normForward(x,scale,bias: OpenClTensor; epsilon: float32; mode: int;
+                 inputsValidated=false): OpenClTensor =
   let (rows,width)=normShape(x,scale,epsilon)
   if mode==0:
     requirePair(x,bias)
     if bias.dims!=scale.dims:
       raise newException(OpenClError,"Normalization bias shape mismatch")
-    requireFiniteGroup([x,scale,bias])
-  else: requireFiniteGroup([x,scale])
-  let p=normPrepare(x,rows,width,mode,epsilon)
+    if not inputsValidated: requireFiniteGroup([x,scale,bias])
+  elif not inputsValidated: requireFiniteGroup([x,scale])
+  # Only the private immutable decoder reuses a finite input proof.
+  # Affine uses fixed validated geometry, not data-dependent indexing.
+  # Its output AND both statistics are still checked before publication.
+  let p=normPrepare(x,rows,width,mode,epsilon,validateResult=not inputsValidated)
   var error: ErrorBuffer
   try:
     result=outputTensor(x.owner,x.dims)
     let b=if mode==0: bias.native else: nil
     checked(nativeNormAffine(p.z.native,scale.native,b,cint(rows),cint(width),cint(mode),
       addr result.native,addr error[0],csize_t(error.len)),error)
-    requireFinite(result)
+    if inputsValidated: requireFiniteGroup([p.z,p.inv,result])
+    else: requireFinite(result)
   except:
     close(result)
     raise

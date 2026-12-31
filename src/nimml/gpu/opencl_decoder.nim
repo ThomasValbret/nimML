@@ -146,6 +146,30 @@ proc headLayout(x: OpenClTensor; batch,tokens,heads,width: int;
     close(result)
     raise
 
+proc takeOwnedShape(x: var OpenClTensor; dims: openArray[int]): OpenClTensor =
+  ## PRIVATE ownership transfer only: x is a fresh, unpublished intermediate.
+  ## No aliases escape the decoder. Never retag a caller-supplied tensor.
+  requireTensor(x)
+  decoderRequire(checkedCount(dims)==x.count,"Decoder owned reshape count")
+  x.dims= @dims
+  result=x
+  x=nil
+
+proc takeHeadLayout(x: var OpenClTensor; batch,tokens,heads,width: int;
+                    unpack: bool): OpenClTensor =
+  # Swapping T and H does not change flat order if either is 1. Consume the
+  # private projection/attention result rather than copy it on that path.
+  if tokens==1 or heads==1:
+    let flat=[batch*tokens,heads*width]
+    let packed=[batch,heads,tokens,width]
+    requireTensor(x)
+    decoderRequire(x.dims == (if unpack: @packed else: @flat),"Decoder head layout shape")
+    result=takeOwnedShape(x,if unpack: @flat else: @packed)
+  else:
+    result=headLayout(x,batch,tokens,heads,width,unpack)
+    close(x)
+    x=nil
+
 proc decoderGate(gate,up: OpenClTensor): OpenClTensor =
   sameShape(gate,up)
   var error: ErrorBuffer
@@ -197,36 +221,39 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
   var norm,q,k,v,qh,kh,vh,rq,rk,attended,merged,projected,residual,
       norm2,gate,up,gated,down: OpenClTensor
   try:
-    norm=rmsNorm(x,l.norm1,c.epsilon)
+    # x is the checked embedding (or previous checked residual), and
+    # norm weights are private finite copies checked at model construction.
+    norm=normForward(x,l.norm1,nil,c.epsilon,1,inputsValidated=true)
     q=matmul(norm,l.wq)
     k=matmul(norm,l.wk)
     v=matmul(norm,l.wv)
     requireFiniteGroup([q,k,v])
     close(norm)
-    qh=headLayout(q,batch,tokens,c.queryHeads,hd,false)
-    close(q)
-    kh=headLayout(k,batch,tokens,c.kvHeads,hd,false)
-    close(k)
-    vh=headLayout(v,batch,tokens,c.kvHeads,hd,false)
-    close(v)
-    rq=rotaryEmbedding(qh,m.rope,offset)
+    qh=takeHeadLayout(q,batch,tokens,c.queryHeads,hd,false)
+    kh=takeHeadLayout(k,batch,tokens,c.kvHeads,hd,false)
+    vh=takeHeadLayout(v,batch,tokens,c.kvHeads,hd,false)
+    # Layout is an exact copy/retag of already checked Q/K/V. The following
+    # attention call validates the rotated triple BEFORE any KV write.
+    rq=ropeOperation(qh,m.rope,offset,false,inputsValidated=true,
+                     deferResultValidation=true)
     close(qh)
-    rk=rotaryEmbedding(kh,m.rope,offset)
+    rk=ropeOperation(kh,m.rope,offset,false,inputsValidated=true,
+                     deferResultValidation=true)
     close(kh)
     if cache==nil:
       attended=scaledDotProductAttention(rq,rk,vh,true)
     else:
       attended=stageKvAttention(cache,rq,rk,vh)
     close(rq); close(rk); close(vh)
-    merged=headLayout(attended,batch,tokens,c.queryHeads,hd,true)
-    close(attended)
+    merged=takeHeadLayout(attended,batch,tokens,c.queryHeads,hd,true)
     projected=matmul(merged,l.wo)
     close(merged)
-    requireFinite(projected)
+    # IEEE FP32 addition with a finite residual cannot hide NaN or Inf.
+    # Check the residual sum instead of scanning the projection twice.
     residual=add(x,projected)
     close(projected)
     requireFinite(residual)
-    norm2=rmsNorm(residual,l.norm2,c.epsilon)
+    norm2=normForward(residual,l.norm2,nil,c.epsilon,1,inputsValidated=true)
     gate=matmul(norm2,l.gate)
     up=matmul(norm2,l.up)
     close(norm2)
@@ -234,7 +261,7 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
     close(gate); close(up)
     down=matmul(gated,l.down)
     close(gated)
-    requireFinite(down)
+    # Same nonfinite-propagation argument for the second residual.
     result=add(residual,down)
     requireFinite(result)
   except:
@@ -258,12 +285,14 @@ proc decoderRun(m: OpenClDecoder; x: OpenClTensor; batch,tokens,offset: int;
       let next=decoderBlock(m,l,hidden,batch,tokens,offset,cache)
       close(hidden)
       hidden=next
-    normal=rmsNorm(hidden,m.finalNorm,m.config.epsilon)
+    normal=normForward(hidden,m.finalNorm,nil,m.config.epsilon,1,inputsValidated=true)
     close(hidden)
     logits=matmul(normal,m.lmHead)
     close(normal)
     requireFinite(logits)
-    result=reshapeCopy(logits,[batch,tokens,m.config.vocabSize])
+    # Own the only handle. Retag the fresh logits without a vocabulary-sized
+    # device copy. Host shape allocation still precedes the session commit.
+    result=takeOwnedShape(logits,[batch,tokens,m.config.vocabSize])
   except:
     close(result)
     raise

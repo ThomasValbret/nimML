@@ -61,14 +61,17 @@ proc newOpenClRope*(ctx: OpenClContext; rotaryDim,maxPositions: int;
     raise
 
 proc ropeOperation(x: OpenClTensor; r: OpenClRope; positionOffset: int;
-                   inverse: bool): OpenClTensor =
+                   inverse: bool; inputsValidated=false;
+                   deferResultValidation=false): OpenClTensor =
   if r == nil: raise newException(OpenClError,"Nil RoPE table")
   requirePair(x,r.table)
   if x.dims.len!=4 or x.dims[1]<=0 or x.dims[3]<r.rotaryWidth or
       positionOffset<0 or positionOffset>r.positions or
       x.dims[2]>r.positions-positionOffset:
     raise newException(OpenClError,"Invalid RoPE shape or position range")
-  requireFinite(x)
+  # Private decoder may reuse its finite Q/K projection proof. It must
+  # validate all rotated Q/K/V together BEFORE attention reads or stages KV.
+  if not inputsValidated: requireFinite(x)
   var error: ErrorBuffer
   try:
     result=outputTensor(x.owner,x.dims)
@@ -76,7 +79,7 @@ proc ropeOperation(x: OpenClTensor; r: OpenClRope; positionOffset: int;
       cint(x.dims[2]),cint(x.dims[3]),cint(r.rotaryWidth),cint(r.positions),
       cint(positionOffset),cint(ord(r.layout)),cint(ord(inverse)),addr result.native,
       addr error[0],csize_t(error.len)),error)
-    requireFinite(result)
+    if not deferResultValidation: requireFinite(result)
   except:
     close(result)
     raise

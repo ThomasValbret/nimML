@@ -274,6 +274,8 @@ try:
     testModel(openClDecoderConfig(8,2,2,11,13,7),1,1,@[7],cacheOn)
     testModel(openClDecoderConfig(16,4,2,13,17,9),2,3,@[2,1,2,1,1],cacheOn)
     testModel(openClDecoderConfig(12,3,1,9,11,6),1,2,@[1,1,1,1,1,1],cacheOn)
+    # Both layout axes can be singleton, with multiple batches and chunks.
+    testModel(openClDecoderConfig(4,1,1,7,9,5),2,2,@[2,1,2],cacheOn)
     if cacheOn: doAssert bufferCacheSnapshot(ctx).reuses>0
     trimBufferCache(ctx)
     doAssert bufferCacheSnapshot(ctx).reservedBytes==0
@@ -324,6 +326,93 @@ try:
     close(s); close(twin); close(m)
     doAssert deviceBytes(ctx)==0
     inc cases
+
+  block deferredValidationRollback:
+    # First layer stages its suffix. Force nonfinites in the second layer
+    # at boundaries whose validation is grouped/moved by lot 107.
+    # A zero prefill is safe even with the huge (finite) weights.
+    for cacheOn in [false,true]:
+      setBufferCacheLimit(ctx,if cacheOn: 1024*1024 else: 0)
+      for fault in ["norm1","qkv","rope","projected","norm2","gate","down"]:
+        let c=openClDecoderConfig(4,2,1,3,3,4)
+        var w=makeWeights(c,2)
+        for i in 0..<2:
+          w.layers[i].norm1=ones([4])
+          w.layers[i].norm2=ones([4])
+          w.layers[i].wq=zeros([4,4])
+          w.layers[i].wk=zeros([4,2])
+          w.layers[i].wv=zeros([4,2])
+          w.layers[i].wo=zeros([4,4])
+          w.layers[i].gate=zeros([4,3])
+          w.layers[i].up=zeros([4,3])
+          w.layers[i].down=zeros([3,4])
+        # Make the first layer's newly staged keys/values nonzero for
+        # nonzero inputs, while its residual stays an identity.
+        w.layers[0].wk=full([4,2],0.125'f32)
+        w.layers[0].wv=full([4,2],0.25'f32)
+        let badHost=ones([1,1,4])
+        case fault
+        of "norm1":
+          w.layers[1].norm1=full([4],3e38'f32)
+          for j in 1..<4: badHost.basePtr[j]=0
+        of "qkv":
+          w.layers[1].wq=full([4,4],3e38'f32)
+        of "rope":
+          # At position one, Q is finite before rotation; cos(1)+sin(1)
+          # makes the second component overflow. K/V remain zero.
+          for j in 0..<4: w.layers[1].wq.basePtr[j*4+j]=3e38'f32
+        of "projected":
+          w.layers[1].wv=full([4,2],0.25'f32)
+          w.layers[1].wo=full([4,4],3e38'f32)
+        of "norm2":
+          w.layers[1].norm2=full([4],3e38'f32)
+          for j in 1..<4: badHost.basePtr[j]=0
+        of "gate":
+          w.layers[1].gate=full([4,3], -3e38'f32)
+        of "down":
+          w.layers[1].gate=ones([4,3])
+          w.layers[1].up=ones([4,3])
+          w.layers[1].down=full([3,4],3e38'f32)
+        else: doAssert false
+        let m=newOpenClDecoder(ctx,c,w)
+        let s=newOpenClDecoderSession(m,1,4)
+        let twin=newOpenClDecoderSession(m,1,4)
+        let good=toDevice(ctx,zeros([1,1,4]))
+        let bad=toDevice(ctx,badHost)
+        close(decodeEmbeddings(s,good))
+        close(decodeEmbeddings(twin,good))
+        var keys,vals: seq[Tensor]
+        for i in 0..<2:
+          let prefix=decoderCacheSnapshot(s,i)
+          keys.add(toCpu(prefix.key)); vals.add(toCpu(prefix.value))
+          close(prefix.key); close(prefix.value)
+        let before=deviceBytes(ctx)
+        var failed=false
+        try: close(decodeEmbeddings(s,bad))
+        except OpenClNumericalError: failed=true
+        doAssert failed,"Expected overflow rejection at " & fault
+        doAssert decoderLength(s)==1 and deviceBytes(ctx)==before
+        for i in 0..<2:
+          let prefix=decoderCacheSnapshot(s,i)
+          exact(toCpu(prefix.key),keys[i]); exact(toCpu(prefix.value),vals[i])
+          close(prefix.key); close(prefix.value)
+        let recovered=decodeEmbeddings(s,good)
+        let expected=decodeEmbeddings(twin,good)
+        exact(toCpu(recovered),toCpu(expected))
+        doAssert decoderLength(s)==2
+        for i in 0..<2:
+          let a=decoderCacheSnapshot(s,i)
+          let b=decoderCacheSnapshot(twin,i)
+          exact(toCpu(a.key),toCpu(b.key)); exact(toCpu(a.value),toCpu(b.value))
+          for t in [a.key,a.value,b.key,b.value]: close(t)
+        exact(toCpu(bad),badHost)
+        for t in [recovered,expected,good,bad]: close(t)
+        close(s); close(twin); close(m)
+        doAssert deviceBytes(ctx)==0
+        inc cases
+      trimBufferCache(ctx)
+      doAssert bufferCacheSnapshot(ctx).reservedBytes==0
+    setBufferCacheLimit(ctx,0)
 
   block memoryRollback:
     let c=openClDecoderConfig(8,2,1,9,11,5)
@@ -440,6 +529,7 @@ try:
     "is_gpu":info.isGpu,"hardware_qualified":info.isGpu,
     "independent_fp64_logits_and_kv":true,"chunked_vs_full_bitwise":true,
     "multi_layer_atomic_commit":true,"cache_on_off":true,
+    "deferred_validation_faults":14,"singleton_layouts":true,
     "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
   let path=getEnv("NIMML_OPENCL_DECODER_REPORT")
   if path.len>0: writeFile(path,$report)
