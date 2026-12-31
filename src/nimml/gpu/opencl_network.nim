@@ -48,8 +48,7 @@ proc newOpenClMlp*(ctx: OpenClContext; weights,biases: openArray[Tensor];
     for i in 0..<weights.len:
       result.weightsDev.add(toDevice(ctx,weights[i]))
       result.biasesDev.add(toDevice(ctx,biases[i]))
-      requireFinite(result.weightsDev[^1])
-      requireFinite(result.biasesDev[^1])
+      requireFiniteGroup([result.weightsDev[^1],result.biasesDev[^1]])
   except:
     close(result)
     raise
@@ -125,8 +124,7 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
   checkRate(learningRate)
   if model.stepsDone == high(int):
     raise newException(OpenClError,"OpenCL training step counter overflow")
-  requireFinite(x)
-  requireFinite(target)
+  requireFiniteGroup([x,target])
   var inputs,outputs,temporaries: seq[OpenClTensor]
   var spatial = newSeq[OpenClTensor](model.cnn.layers.len)
   var nextWeights = newSeq[OpenClTensor](model.weightsDev.len)
@@ -150,7 +148,9 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
       requireFinite(current)
       if i < model.cnn.layers.len:
         if model.cnn.layers[i].pooling:
-          current=pool2d(current,model.cnn.layers[i].pool)
+          # Current convolution/ReLU output was checked immediately above.
+          current=poolOperation(current,nil,model.cnn.layers[i].pool,
+                                false,inputsValidated=true)
           temporaries.add(current)
         spatial[i]=current
     let loss = if lossKind == oclMse: mseLoss(current,target)
@@ -169,7 +169,11 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
           upstream=reshapeCopy(upstream,spatial[i].dims)
           temporaries.add(upstream)
         if model.cnn.layers[i].pooling:
-          upstream=pool2dBackward(outputs[i],upstream,model.cnn.layers[i].pool)
+          # outputs[i] was checked during forward and is still owned/unchanged.
+          # The preceding layer gradient was checked as a group; an optional
+          # reshape is an exact copy. Pool output is still checked below.
+          upstream=poolOperation(outputs[i],upstream,model.cnn.layers[i].pool,
+                                 true,inputsValidated=true)
           temporaries.add(upstream)
         let cg=conv2dBackward(inputs[i],model.weightsDev[i],upstream,
                              model.cnn.layers[i].config,activation=outputs[i])
@@ -180,14 +184,11 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
       temporaries.add(grad.input)
       temporaries.add(grad.weight)
       temporaries.add(grad.bias)
-      requireFinite(grad.input)
-      requireFinite(grad.weight)
-      requireFinite(grad.bias)
+      requireFiniteGroup([grad.input,grad.weight,grad.bias])
       if model.optimizer.kind == oclSgd:
         nextWeights[i]=sgdCandidate(model.weightsDev[i],grad.weight,learningRate)
         nextBiases[i]=sgdCandidate(model.biasesDev[i],grad.bias,learningRate)
-        requireFinite(nextWeights[i])
-        requireFinite(nextBiases[i])
+        requireFiniteGroup([nextWeights[i],nextBiases[i]])
       else:
         let weight=adamCandidate(model.weightsDev[i],grad.weight,
           oldMoment(model.adamState.mw,i),oldMoment(model.adamState.vw,i),

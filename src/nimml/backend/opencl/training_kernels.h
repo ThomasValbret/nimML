@@ -34,3 +34,4 @@
 #include "classification_kernels.h"
 #include "convolution_kernels.h"
 #include "pooling_kernels.h"
+#include "finite_group_kernels.h"

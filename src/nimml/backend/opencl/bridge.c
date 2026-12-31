@@ -51,6 +51,7 @@ struct nml_cl_context {
   Api api;
   pthread_mutex_t lock;
   H context, queue, program, kernels[6];
+  H finite_group; /* lazily created, protected by the queue mutex */
   size_t refs, used, limit;
   uint64_t max_alloc;
   int closed, tiled, profiling;
@@ -166,6 +167,7 @@ int nml_cl_probe(const char *lib,int cpu_test,int index,nml_cl_info *info,int *t
   dlclose(a.lib); return status;
 }
 static void dispose(nml_cl_context *c) {
+  if (c->finite_group) c->api.release_kernel(c->finite_group);
   for (int i=0;i<6;++i) if (c->kernels[i]) c->api.release_kernel(c->kernels[i]);
   if (c->program) c->api.release_program(c->program);
   if (c->queue) c->api.release_queue(c->queue);
