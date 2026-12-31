@@ -131,3 +131,46 @@ runner is not a GPU benchmark; all receipts label `is_gpu` explicitly.
 References: [Khronos event profiling](https://registry.khronos.org/OpenCL/specs/unified/refpages/man/html/clGetEventProfilingInfo.html)
 and [OpenCL API specification](https://registry.khronos.org/OpenCL/specs/unified/html/OpenCL_API.html).
 No actual pass or performance result is asserted by this guide before CI.
+
+## Lot 100 — grouped finite validation
+
+The public single-tensor `allFinite` remains unchanged. New
+`allFiniteGroup([a,b,c])` checks 1–3 live same-context FP32 tensors of
+arbitrary shapes, with a single scalar result. For 2–3 tensors the device
+checks matching blocks of up to 256 coefficients across each operand,
+ORs their nonfinite flags, and reduces the flags with the existing ordered
+reduction. Its partial buffer has the size of the **largest** operand's
+old check, not the sum; empty operands have no reads and an all-empty group
+requires no device command. The new kernel is lazily cached per context
+under the queue lock and released with the context.
+
+Training groups input/target, each layer's three gradients, SGD candidates
+and each Adam/AdamW candidate triple. Parameter and moment finitude is
+still checked before the existing network-wide commit. Pooling's public
+primitives keep strict input/output validation. Only the private training
+engine reuses an immediately preceding finite proof for unchanged
+convolution outputs and validated upstream gradients (including exact
+reshape copies); the pooling result is always checked. No numerical
+kernel equations, optimization semantics, checkpoint formats, or CPU
+facade changes. Numerical errors still abort the current step, with all
+staged parameters and moments discarded. Commands remain synchronous;
+there is no CPU fallback or relaxed finite-check mode.
+
+The same 8-image CNN diagnostic from lot 99 supplies a deterministic
+resource-count regression guard (not a wall-clock performance threshold).
+Historical counts and new ceilings per measured step:
+
+| Counter | Lot 99 | Lot 100 ceiling |
+|---|---:|---:|
+| Kernel enqueues | 124 | 74 |
+| Scalar downloads | 46 | 21 |
+| Resident allocations/releases | 135 | 85 allocations |
+| Streamed allocations | 137 | 87 |
+
+All existing numerical and transaction tests still apply. The new suite
+checks mismatched contexts, empty and closed tensors, each operand's
+NaN/Inf/tail, exact grouped profile counts, scratch size, failure of
+the second allocation and retry. A native non-computing mock checks
+allocation, lazy kernel construction, argument/dispatch failures and
+cache lifetime under ASan/UBSan. Wall timings are observational and may
+vary by device; lower command counts do not establish physical GPU speed.

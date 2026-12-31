@@ -73,6 +73,13 @@ proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool):
         doAssert p.kernels.commands>0
         doAssert p.uploads.bytes == (if streaming: uint64((x.numel+y.numel)*4) else: 0'u64)
         doAssert p.downloads.bytes==4*p.downloads.commands
+        if not gemm:
+          # Lot 99 measured 124 kernels, 46 scalar reads and 135 resident
+          # allocations per step on this exact workload. These deterministic
+          # ceilings guard the grouped-validation change, not latency.
+          doAssert p.kernels.commands<=74
+          doAssert p.downloads.commands<=21
+          doAssert p.allocations<=(if streaming: 87'u64 else: 85'u64)
         profiles.add(%p)
   # Correctness checks/readbacks are outside every recorded scope.
   if gemm:
@@ -118,6 +125,10 @@ proc main() =
   let report = %*{"schema":"nimml-opencl-profile-benchmark/v1","success":true,
     "commit":getEnv("GITHUB_SHA","local"),"nim_version":NimVersion,
     "profiled_vs_plain_bitwise":true,"rows":rows,
+    "lot99_reference_counts":{"kernels":124,"scalar_reads":46,
+      "resident_allocations":135,"streamed_allocations":137},
+    "lot100_count_ceilings":{"kernels":74,"scalar_reads":21,
+      "resident_allocations":85,"streamed_allocations":87},
     "notes":"Single-host diagnostic; no timing threshold. Device events and host clocks are distinct. Startup and validation readbacks excluded. Profile overhead included in profiled wall timings."}
   writeFile(args[0],$report)
   echo "PASS OpenCL diagnostic: six scoped runs; all profiled/plain results identical"

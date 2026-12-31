@@ -73,9 +73,7 @@ proc adamCandidate(value,gradient,moment,variance: OpenClTensor;
       config.beta2,config.epsilon,config.weightDecay,c1,c2,cint(config.kind==oclAdamW),
       addr result.value.native,addr result.moment.native,addr result.variance.native,
       addr error[0],csize_t(error.len)),error)
-    requireFinite(result.value)
-    requireFinite(result.moment)
-    requireFinite(result.variance)
+    requireFiniteGroup([result.value,result.moment,result.variance])
   except:
     close(result.value)
     close(result.moment)

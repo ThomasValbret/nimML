@@ -86,8 +86,43 @@ proc allFinite*(x: OpenClTensor): bool =
     close(flag)
     close(chunks)
 
+const finiteGroupHeader = currentSourcePath().parentDir / "../backend/opencl/finite_group.h"
+proc nativeFiniteGroup(a,b,d: ptr NativeBuffer; output: ptr ptr NativeBuffer;
+                       err: ptr char; cap: csize_t): cint
+  {.cdecl,header:finiteGroupHeader,importc:"nml_cl_finite_group",raises:[].}
+
+proc allFiniteGroup*(values: openArray[OpenClTensor]): bool =
+  ## One device scan and one reduction, one scalar readback for 2–3 tensors.
+  ## Shapes may differ. All handles (including empty ones) must be live and
+  ## belong to the same context. No host tensor copy, no skipped invalid slot.
+  if values.len notin 1..3:
+    raise newException(OpenClError,"Finite group requires 1..3 tensors")
+  var maximum=0
+  for value in values:
+    requirePair(values[0],value)
+    maximum=max(maximum,value.count)
+  if maximum == 0: return true
+  if values.len == 1: return allFinite(values[0])
+  let blocks=(maximum-1) div 256+1
+  let chunks=outputTensor(values[0].owner,[blocks,1])
+  var flag: OpenClTensor
+  var error: ErrorBuffer
+  let third=if values.len==3: values[2].native else: nil
+  try:
+    checked(nativeFiniteGroup(values[0].native,values[1].native,third,
+                              addr chunks.native,addr error[0],csize_t(error.len)),error)
+    flag=sumRows(chunks)
+    result=readScalar(flag)==0'f32
+  finally:
+    close(flag)
+    close(chunks)
+
 proc requireFinite(x: OpenClTensor) =
   if not allFinite(x):
+    raise newException(OpenClNumericalError,"Nonfinite OpenCL training value")
+
+proc requireFiniteGroup(values: openArray[OpenClTensor]) =
+  if not allFiniteGroup(values):
     raise newException(OpenClNumericalError,"Nonfinite OpenCL training value")
 
 include ./opencl_classification

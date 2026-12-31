@@ -44,15 +44,18 @@ proc pool2dOutputShape*(inputShape: openArray[int]; config: OpenClPool2dConfig):
   discard checkedCount(result)
 
 proc poolOperation(x,upstream: OpenClTensor; config: OpenClPool2dConfig;
-                   backward: bool): OpenClTensor =
+                   backward: bool; inputsValidated=false): OpenClTensor =
   requireTensor(x)
   let outputShape = pool2dOutputShape(x.dims,config)
   if backward:
     requirePair(x,upstream)
     if upstream.dims != outputShape:
       raise newException(OpenClError,"Pooling upstream shape mismatch")
-  requireFinite(x)
-  if backward: requireFinite(upstream)
+  # Only the private training engine may reuse its immediately preceding
+  # finite proof for unchanged inputs. Public calls always validate.
+  if not inputsValidated:
+    if backward: requireFiniteGroup([x,upstream])
+    else: requireFinite(x)
   var spec = NativePoolSpec(n:cint(x.dims[0]),c:cint(x.dims[1]),h:cint(x.dims[2]),
     w:cint(x.dims[3]),kh:cint(config.kernelH),kw:cint(config.kernelW),
     sh:cint(config.strideH),sw:cint(config.strideW),mode:cint(ord(config.kind)))

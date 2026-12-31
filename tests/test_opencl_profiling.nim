@@ -1,5 +1,5 @@
 ## Actual OpenCL profiling contracts; no latency threshold or GPU fallback.
-import std/[os,json]
+import std/[os,json,math]
 import nimml
 import nimml/gpu
 
@@ -95,6 +95,83 @@ try:
     let p=profileSnapshot(ctx)
     doAssert p.timingsComplete and p.allocations==0 and p.frees==0
     doAssert p.kernels.commands==0 and p.uploads.commands==0 and p.downloads.commands==0
+    inc cases
+  block groupedFinite:
+    let a=toDevice(ctx,ones([257]))
+    let b=toDevice(ctx,ones([3,171]))
+    let c=toDevice(ctx,ones([1]))
+    let e=toDevice(ctx,zeros([0,5]))
+    let other=newOpenClContext(deviceKind=kind)
+    let foreign=toDevice(other,zeros([0]))
+    try:
+      for group in [@[a,b],@[a,b,c],@[e,b,e],@[e,e,c],@[a,a,b]]:
+        let used=deviceBytes(ctx)
+        resetProfile(ctx)
+        doAssert allFiniteGroup(group)
+        let p=profileSnapshot(ctx)
+        doAssert p.timingsComplete and p.kernels.commands==2
+        doAssert p.downloads.commands==1 and p.downloads.bytes==4
+        doAssert p.allocations==2 and p.frees==2
+        doAssert p.uploads.commands==0 and p.liveBytes==uint64(used)
+        # Partial scratch uses maximum blocks, not combined lengths.
+        var maxCount=0
+        for value in group: maxCount=max(maxCount,value.numel)
+        doAssert p.allocatedBytes==uint64(4*((maxCount-1) div 256+2))
+        doAssert deviceBytes(ctx)==used
+      resetProfile(ctx)
+      let before=profileSnapshot(ctx)
+      doAssert allFiniteGroup([e,e,e])
+      rejected: discard allFiniteGroup(newSeq[OpenClTensor]())
+      rejected: discard allFiniteGroup([a,b,c,e])
+      rejected: discard allFiniteGroup([a,OpenClTensor(nil)])
+      rejected: discard allFiniteGroup([e,foreign])
+      doAssert profileSnapshot(ctx)==before
+      # Validate every slot, including tails and nonfinite entries in a
+      # tensor shorter than the largest operand.
+      for bad in [NaN.float32,Inf.float32,NegInf.float32]:
+        for slot in 0..<3:
+          for position in [0,255,256]:
+            let host=ones([257])
+            host.basePtr[position]=bad
+            let invalid=toDevice(ctx,host)
+            try:
+              var group=[a,b,c]
+              group[slot]=invalid
+              doAssert not allFiniteGroup(group)
+              doAssert not allFinite(invalid)
+            finally: close(invalid)
+      doAssert allFiniteGroup([a])
+      doAssert allFiniteGroup([e])
+      close(e)
+      rejected: discard allFiniteGroup([a,e])
+    finally:
+      close(foreign); close(other)
+      close(e); close(c); close(b); close(a)
+    doAssert deviceBytes(ctx)==0
+    inc cases
+  block finiteGroupBudget:
+    # First partial allocation fits, the final scalar does not. No result or
+    # temporary survives; retry succeeds once a four-byte ballast is released.
+    let limited=newProfiledOpenClContext(deviceKind=kind,memoryLimit=16)
+    let a=toDevice(limited,ones([1]))
+    let b=toDevice(limited,ones([1]))
+    let ballast=toDevice(limited,ones([1]))
+    try:
+      resetProfile(limited)
+      var failed=false
+      try: discard allFiniteGroup([a,b])
+      except OpenClMemoryError: failed=true
+      doAssert failed and deviceBytes(limited)==12
+      let p=profileSnapshot(limited)
+      doAssert p.allocationFailures==1 and p.allocations==1 and p.frees==1
+      close(ballast)
+      resetProfile(limited)
+      doAssert allFiniteGroup([a,b])
+      doAssert deviceBytes(limited)==8
+      exact(toCpu(a),ones([1]))
+      exact(toCpu(b),ones([1]))
+    finally:
+      close(ballast); close(b); close(a); close(limited)
     inc cases
   block scalarMatmulReference:
     let a=empty([9,17])
