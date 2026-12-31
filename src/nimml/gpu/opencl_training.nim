@@ -177,3 +177,4 @@ include ./opencl_cnn_spec
 include ./opencl_network
 include ./opencl_profiling
 include ./opencl_buffer_cache
+include ./opencl_normalization
