@@ -1,20 +1,20 @@
 ## Independent scalar FP64 interpreter/adjoint. No NimML numerical operators,
-## no OpenCL calls, and no reuse of the device topology or packing routines.
+## no OpenCL calls, and no reuse of device geometry/packing routines.
 import std/math
 import nimml/core/tensor
 import nimml/nn/[model,layer]
-import nimml/nn/layers/[convolution,linear,activation,flatten]
+import nimml/nn/layers/[convolution,linear,activation,flatten,pooling]
 from nimml/gpu import OpenClOptimizerConfig, OpenClLossKind, oclMse, oclSgd, oclAdam
 
 type
   Host64* = object
     shape*: seq[int]
     data*: seq[float64]
-  NodeKind = enum rConv,rRelu,rFlatten,rDense
+  NodeKind = enum rConv,rRelu,rFlatten,rDense,rMaxPool,rAvgPool
   Node = object
     kind: NodeKind
     parameter: int
-    sh,sw,ph,pw: int
+    sh,sw,ph,pw,kh,kw: int
   CnnOracle* = object
     nodes: seq[Node]
     weights*,biases*,mw*,vw*,mb*,vb*: seq[Host64]
@@ -34,6 +34,44 @@ proc host64*(t: Tensor): Host64 =
   result = hostZeros(t.shape)
   for i in 0..<t.numel: result.data[i] = float64(c.basePtr[i])
 
+proc poolForward64*(x: Host64; kh,kw,sh,sw: int; maximum: bool): Host64 =
+  let (n,c,h,w) = (x.shape[0],x.shape[1],x.shape[2],x.shape[3])
+  let oh = (h-kh) div sh+1
+  let ow = (w-kw) div sw+1
+  result = hostZeros([n,c,oh,ow])
+  for nc in 0..<n*c:
+    for y in 0..<oh:
+      for z in 0..<ow:
+        var value = if maximum: x.data[nc*h*w+y*sh*w+z*sw] else: 0.0
+        for ky in 0..<kh:
+          for kx in 0..<kw:
+            let v = x.data[nc*h*w+(y*sh+ky)*w+z*sw+kx]
+            if maximum:
+              if v > value: value = v
+            else: value += v
+        result.data[(nc*oh+y)*ow+z] = if maximum: value else: value/float64(kh*kw)
+
+proc poolBackward64*(x,g: Host64; kh,kw,sh,sw: int; maximum: bool): Host64 =
+  ## Scatter oracle, independent of the device's per-input gather algorithm.
+  let (n,c,h,w) = (x.shape[0],x.shape[1],x.shape[2],x.shape[3])
+  let (oh,ow) = (g.shape[2],g.shape[3])
+  result = hostZeros(x.shape)
+  for nc in 0..<n*c:
+    for y in 0..<oh:
+      for z in 0..<ow:
+        let gradient = g.data[(nc*oh+y)*ow+z]
+        if maximum:
+          var best = nc*h*w+y*sh*w+z*sw
+          for ky in 0..<kh:
+            for kx in 0..<kw:
+              let at = nc*h*w+(y*sh+ky)*w+z*sw+kx
+              if x.data[at] > x.data[best]: best = at
+          result.data[best] += gradient
+        else:
+          for ky in 0..<kh:
+            for kx in 0..<kw:
+              result.data[nc*h*w+(y*sh+ky)*w+z*sw+kx] += gradient/float64(kh*kw)
+
 proc initOracle*(m: Model): CnnOracle =
   for l in m.layers:
     if l of ConvLayer:
@@ -49,6 +87,12 @@ proc initOracle*(m: Model): CnnOracle =
       result.biases.add(host64(d.b))
     elif l of FlattenLayer:
       result.nodes.add(Node(kind:rFlatten))
+    elif l of MaxPoolLayer:
+      let p = MaxPoolLayer(l)
+      result.nodes.add(Node(kind:rMaxPool,kh:p.kH,kw:p.kW,sh:p.sH,sw:p.sW))
+    elif l of AvgPoolLayer:
+      let p = AvgPoolLayer(l)
+      result.nodes.add(Node(kind:rAvgPool,kh:p.kH,kw:p.kW,sh:p.sH,sw:p.sW))
     else:
       doAssert l of ActivationLayer and ActivationLayer(l).canonicalActivationName == "relu"
       result.nodes.add(Node(kind:rRelu))
@@ -71,6 +115,8 @@ proc forward64*(net: CnnOracle; x: Host64): seq[Host64] =
     of rRelu:
       output = hostZeros(input.shape)
       for i,v in input.data: output.data[i] = max(v,0.0)
+    of rMaxPool,rAvgPool:
+      output = poolForward64(input,node.kh,node.kw,node.sh,node.sw,node.kind == rMaxPool)
     of rDense:
       let weight = net.weights[node.parameter]
       let bias = net.biases[node.parameter]
@@ -148,6 +194,8 @@ proc gradients64*(net: CnnOracle; x,y: Host64; kind: OpenClLossKind): OracleGrad
     of rRelu:
       for i,value in input.data:
         previous.data[i] = if value > 0: gradient.data[i] else: 0.0
+    of rMaxPool,rAvgPool:
+      previous = poolBackward64(input,gradient,node.kh,node.kw,node.sh,node.sw,node.kind == rMaxPool)
     of rDense:
       let p = node.parameter
       let weight = net.weights[p]

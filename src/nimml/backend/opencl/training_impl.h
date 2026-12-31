@@ -46,3 +46,4 @@ int nml_cl_train(nml_cl_buffer *a,nml_cl_buffer *b,int op,int rows,int cols,
 #include "adam_impl.h"
 #include "classification_impl.h"
 #include "convolution_impl.h"
+#include "pooling_impl.h"
