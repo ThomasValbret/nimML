@@ -1,0 +1,2 @@
+-r cpu_external_requirements.txt
+safetensors==0.6.2
