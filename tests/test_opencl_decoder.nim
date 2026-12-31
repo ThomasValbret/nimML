@@ -1,0 +1,447 @@
+## Actual OpenCL end-to-end decoder qualification, independent FP64 oracle.
+import std/[math,os,json]
+import nimml/core/tensor
+import nimml/gpu
+
+template rejected(body: untyped) =
+  block:
+    var failed=false
+    try: body
+    except OpenClError: failed=true
+    doAssert failed
+
+proc fixture(shape: openArray[int]; salt=0; scale=0.125'f32): Tensor =
+  result=empty(shape)
+  for i in 0..<result.numel:
+    result.basePtr[i]=float32((i*7+salt) mod 29-14)*scale/16'f32
+
+proc makeWeights(c: OpenClDecoderConfig; depth: int): OpenClDecoderWeights =
+  let d=c.modelDim
+  let k=c.kvHeads*(d div c.queryHeads)
+  let f=c.hiddenDim
+  result.embedding=fixture([c.vocabSize,d],1,1'f32)
+  result.finalNorm=ones([d])
+  result.lmHead=fixture([d,c.vocabSize],3,0.5'f32)
+  for i in 0..<d: result.finalNorm.basePtr[i]+=float32(i mod 5-2)/32'f32
+  for i in 0..<depth:
+    var l=OpenClDecoderLayerWeights(norm1:ones([d]),norm2:ones([d]),
+      wq:fixture([d,d],i*3+1),wk:fixture([d,k],i*3+2),
+      wv:fixture([d,k],i*3+3),wo:fixture([d,d],i*3+4),
+      gate:fixture([d,f],i*3+5),up:fixture([d,f],i*3+6),
+      down:fixture([f,d],i*3+7))
+    for j in 0..<d:
+      l.norm1.basePtr[j]+=float32((j+i) mod 5-2)/16'f32
+      l.norm2.basePtr[j]+=float32((j+i+1) mod 7-3)/32'f32
+    result.layers.add(l)
+
+proc idsFixture(batch,tokens,vocab: int; salt=0): Tensor =
+  result=empty([batch,tokens])
+  for i in 0..<result.numel: result.basePtr[i]=float32((i*3+salt) mod vocab)
+
+proc exact(a,b: Tensor) =
+  doAssert a.shape==b.shape
+  let ac=a.contiguous
+  let bc=b.contiguous
+  for i in 0..<a.numel:
+    doAssert cast[uint32](ac.basePtr[i])==cast[uint32](bc.basePtr[i]), $i
+
+proc values(t: Tensor): seq[float64] =
+  let c=t.contiguous
+  result=newSeq[float64](c.numel)
+  for i in 0..<c.numel: result[i]=float64(c.basePtr[i])
+
+proc check(t: Tensor; expected: seq[float64]; atol=5e-5; rtol=5e-4) =
+  let a=values(t)
+  doAssert a.len==expected.len
+  for i in 0..<a.len:
+    doAssert classify(a[i]) notin {fcNan,fcInf,fcNegInf}
+    doAssert abs(a[i]-expected[i])<=atol+rtol*abs(expected[i]),
+      "coefficient " & $i & ": " & $a[i] & " vs " & $expected[i]
+
+proc referenceLinear(x: seq[float64]; w: Tensor): seq[float64] =
+  let (n,m)=(w.shape[0],w.shape[1])
+  let rows=x.len div n
+  let weights=values(w)
+  result=newSeq[float64](rows*m)
+  for i in 0..<rows:
+    for j in 0..<m:
+      for k in 0..<n: result[i*m+j]+=x[i*n+k]*weights[k*m+j]
+
+proc referenceNorm(x: seq[float64]; weight: Tensor; eps: float64): seq[float64] =
+  let s=values(weight)
+  let d=s.len
+  result=newSeq[float64](x.len)
+  for i in 0..<(x.len div d):
+    var sum=0.0
+    for j in 0..<d: sum+=x[i*d+j]*x[i*d+j]
+    let inv=1.0/sqrt(sum/float64(d)+eps)
+    for j in 0..<d: result[i*d+j]=x[i*d+j]*inv*s[j]
+
+proc referenceRope(x: var seq[float64]; batch,tokens,heads,hd: int; base: float64) =
+  let halfdim=hd div 2
+  for b in 0..<batch:
+    for t in 0..<tokens:
+      for h in 0..<heads:
+        let offset=((b*tokens+t)*heads+h)*hd
+        for j in 0..<halfdim:
+          let angle=float64(t)/pow(base,2.0*float64(j)/float64(hd))
+          let u=x[offset+j]
+          let v=x[offset+j+halfdim]
+          x[offset+j]=u*cos(angle)-v*sin(angle)
+          x[offset+j+halfdim]=u*sin(angle)+v*cos(angle)
+
+proc headMajor(x: seq[float64]; batch,heads,tokens,hd: int): seq[float64] =
+  result=newSeq[float64](x.len)
+  for b in 0..<batch:
+    for h in 0..<heads:
+      for t in 0..<tokens:
+        for j in 0..<hd:
+          result[((b*heads+h)*tokens+t)*hd+j]=x[((b*tokens+t)*heads+h)*hd+j]
+
+type OracleResult = object
+  logits: seq[float64]
+  keys,vals: seq[seq[float64]]
+
+proc oracle(c: OpenClDecoderConfig; w: OpenClDecoderWeights; ids: Tensor): OracleResult =
+  let (batch,tokens)=(ids.shape[0],ids.shape[1])
+  let d=c.modelDim
+  let hd=d div c.queryHeads
+  let hq=c.queryHeads
+  let hkv=c.kvHeads
+  let emb=values(w.embedding)
+  let tokenValues=values(ids)
+  var x=newSeq[float64](batch*tokens*d)
+  for row in 0..<tokenValues.len:
+    let id=int(tokenValues[row])
+    for j in 0..<d: x[row*d+j]=emb[id*d+j]
+  for l in w.layers:
+    let a=referenceNorm(x,l.norm1,float64(c.epsilon))
+    var q=referenceLinear(a,l.wq)
+    var k=referenceLinear(a,l.wk)
+    let v=referenceLinear(a,l.wv)
+    referenceRope(q,batch,tokens,hq,hd,c.ropeBase)
+    referenceRope(k,batch,tokens,hkv,hd,c.ropeBase)
+    result.keys.add(headMajor(k,batch,hkv,tokens,hd))
+    result.vals.add(headMajor(v,batch,hkv,tokens,hd))
+    var attention=newSeq[float64](x.len)
+    for b in 0..<batch:
+      for t in 0..<tokens:
+        for h in 0..<hq:
+          let group=h div (hq div hkv)
+          let qi=((b*tokens+t)*hq+h)*hd
+          var scores=newSeq[float64](t+1)
+          var maximum=NegInf
+          for j in 0..t:
+            let ki=((b*tokens+j)*hkv+group)*hd
+            for f in 0..<hd: scores[j]+=q[qi+f]*k[ki+f]
+            scores[j]/=sqrt(float64(hd))
+            maximum=max(maximum,scores[j])
+          var den=0.0
+          for j in 0..t:
+            scores[j]=exp(scores[j]-maximum)
+            den+=scores[j]
+          for j in 0..t:
+            let vi=((b*tokens+j)*hkv+group)*hd
+            for f in 0..<hd: attention[qi+f]+=scores[j]/den*v[vi+f]
+    let proj=referenceLinear(attention,l.wo)
+    for i in 0..<x.len: x[i]+=proj[i]
+    let n=referenceNorm(x,l.norm2,float64(c.epsilon))
+    let g=referenceLinear(n,l.gate)
+    var u=referenceLinear(n,l.up)
+    for i in 0..<u.len:
+      u[i]*=g[i]/(1.0+exp(-g[i]))
+    let down=referenceLinear(u,l.down)
+    for i in 0..<x.len: x[i]+=down[i]
+  result.logits=referenceLinear(referenceNorm(x,w.finalNorm,float64(c.epsilon)),w.lmHead)
+
+proc embedHost(w: OpenClDecoderWeights; ids: Tensor): Tensor =
+  let d=w.embedding.shape[1]
+  result=empty([ids.shape[0],ids.shape[1],d])
+  let ic=ids.contiguous
+  let e=w.embedding.contiguous
+  for i in 0..<ids.numel:
+    for j in 0..<d: result.basePtr[i*d+j]=e.basePtr[int(ic.basePtr[i])*d+j]
+
+let selection=getEnv("NIMML_OPENCL_TEST_DEVICE","gpu")
+doAssert selection in ["cpu","gpu"]
+let kind=if selection=="cpu": oclCpuTest else: oclGpu
+let ctx=newProfiledOpenClContext(deviceKind=kind,memoryLimit=32*1024*1024)
+let info=ctx.deviceInfo
+doAssert info.isGpu==(kind==oclGpu)
+var cases=0
+let profiles=newJArray()
+
+proc testModel(c: OpenClDecoderConfig; batch,depth: int; chunks: seq[int]; cacheOn: bool) =
+  var tokens=0
+  for t in chunks: tokens+=t
+  let w=makeWeights(c,depth)
+  let ids=idsFixture(batch,tokens,c.vocabSize,2)
+  let reference=oracle(c,w,ids)
+  let m=newOpenClDecoder(ctx,c,w)
+  let storage=deviceBytes(ctx)
+  resetProfile(ctx)
+  let s=newOpenClDecoderSession(m,batch,c.maxPositions)
+  let creation=profileSnapshot(ctx)
+  let capacityBytes=8*batch*c.kvHeads*c.maxPositions*(c.modelDim div c.queryHeads)*depth
+  doAssert creation.uploads.commands==0 and creation.downloads.commands==0
+  doAssert creation.kernels.commands==0
+  doAssert creation.allocations==uint64(2*depth)
+  doAssert creation.allocatedBytes==uint64(capacityBytes)
+  doAssert deviceBytes(ctx)==storage+capacityBytes
+  let twin=newOpenClDecoderSession(m,batch,c.maxPositions)
+  let xd=toDevice(ctx,ids)
+  let embeddings=toDevice(ctx,embedHost(w,ids))
+  var full,other: OpenClTensor
+  try:
+    doAssert decoderConfig(m)==c and decoderLayerCount(m)==depth
+    doAssert decoderLength(s)==0 and decoderCapacity(s)==c.maxPositions
+    doAssert decoderLength(twin)==0
+    resetProfile(ctx)
+    full=predict(m,xd)
+    let p=profileSnapshot(ctx)
+    doAssert p.timingsComplete and p.uploads.commands==0
+    doAssert p.downloads.bytes==4*p.downloads.commands
+    doAssert full.shape == @[batch,tokens,c.vocabSize]
+    let expected=toCpu(full)
+    check(expected,reference.logits)
+    check(predict(m,ids),reference.logits)
+    other=predictEmbeddings(m,embeddings)
+    exact(toCpu(other),expected)
+    close(other)
+    # Source tensors may be mutated after construction; private model is unchanged.
+    let old=w.lmHead.basePtr[0]
+    w.lmHead.basePtr[0]=old+10'f32
+    other=predict(m,xd)
+    exact(toCpu(other),expected)
+    close(other)
+    w.lmHead.basePtr[0]=old
+    var offset=0
+    var singleBytes:uint64
+    for length in chunks:
+      let chunk=toDevice(ctx,ids.slice(1,offset,offset+length))
+      let before=deviceBytes(ctx)
+      resetProfile(ctx)
+      let y=decode(s,chunk)
+      let p=profileSnapshot(ctx)
+      doAssert p.timingsComplete and p.uploads.commands==0
+      doAssert p.downloads.commands>0 and p.downloads.bytes==4*p.downloads.commands
+      doAssert p.liveBytes==uint64(before+4*y.numel)
+      doAssert decoderLength(s)==offset+length and decoderLength(twin)==0
+      exact(toCpu(y),expected.slice(1,offset,offset+length))
+      if length==1:
+        if singleBytes==0: singleBytes=p.allocatedBytes
+        else: doAssert singleBytes==p.allocatedBytes
+        profiles.add(%*{"batch":batch,"query_heads":c.queryHeads,"kv_heads":c.kvHeads,
+          "depth":depth,"prefix":offset+1,"cache_on":cacheOn,"kernel_commands":p.kernels.commands,
+          "scalar_bytes":p.downloads.bytes,"uploads":p.uploads.commands,
+          "logical_allocations":p.allocations,"allocated_bytes":p.allocatedBytes})
+      close(y); close(chunk)
+      offset+=length
+    # Compare complete K/V contents, not merely logits.
+    for i in 0..<depth:
+      let prefix=decoderCacheSnapshot(s,i)
+      doAssert prefix.key.shape == @[batch,c.kvHeads,tokens,c.modelDim div c.queryHeads]
+      check(toCpu(prefix.key),reference.keys[i])
+      check(toCpu(prefix.value),reference.vals[i])
+      close(prefix.key); close(prefix.value)
+      let emptyPrefix=decoderCacheSnapshot(twin,i)
+      doAssert emptyPrefix.key.shape[2]==0 and emptyPrefix.value.shape[2]==0
+      close(emptyPrefix.key); close(emptyPrefix.value)
+    # Independent sessions can use shared immutable weights.
+    other=decodeEmbeddings(twin,embeddings)
+    exact(toCpu(other),expected)
+    close(other)
+    let saved=decoderCacheSnapshot(s,0)
+    resetDecoderSession(s)
+    doAssert decoderLength(s)==0 and decoderLength(twin)==tokens
+    other=decode(s,xd)
+    exact(toCpu(other),expected)
+    close(other)
+    let current=decoderCacheSnapshot(s,0)
+    exact(toCpu(saved.key),toCpu(current.key))
+    exact(toCpu(saved.value),toCpu(current.value))
+    close(saved.key); close(saved.value); close(current.key); close(current.value)
+    exact(toCpu(xd),ids)
+  finally:
+    for t in [full,other,xd,embeddings]: close(t)
+    close(twin); close(s); close(m)
+  doAssert deviceBytes(ctx)==0
+  inc cases
+
+try:
+  for cacheOn in [false,true]:
+    setBufferCacheLimit(ctx,if cacheOn: 2*1024*1024 else: 0)
+    testModel(openClDecoderConfig(8,2,2,11,13,7),1,1,@[7],cacheOn)
+    testModel(openClDecoderConfig(16,4,2,13,17,9),2,3,@[2,1,2,1,1],cacheOn)
+    testModel(openClDecoderConfig(12,3,1,9,11,6),1,2,@[1,1,1,1,1,1],cacheOn)
+    if cacheOn: doAssert bufferCacheSnapshot(ctx).reuses>0
+    trimBufferCache(ctx)
+    doAssert bufferCacheSnapshot(ctx).reservedBytes==0
+  setBufferCacheLimit(ctx,0)
+
+  block lateLogitFailure:
+    # Two layers stage real KV writes. Residual identity guarantees that
+    # only the final projection overflows on an all-ones input.
+    let c=openClDecoderConfig(4,2,1,3,3,4)
+    var w=makeWeights(c,2)
+    w.finalNorm=ones([4])
+    w.lmHead=full([4,3],3e38'f32)
+    for i in 0..<w.layers.len:
+      w.layers[i].wo=zeros([4,4])
+      w.layers[i].down=zeros([3,4])
+    let m=newOpenClDecoder(ctx,c,w)
+    let s=newOpenClDecoderSession(m,1,4)
+    let twin=newOpenClDecoderSession(m,1,4)
+    let good=toDevice(ctx,zeros([1,1,4]))
+    let bad=toDevice(ctx,ones([1,1,4]))
+    let a=decodeEmbeddings(s,good)
+    let b=decodeEmbeddings(twin,good)
+    close(a); close(b)
+    var beforeKeys,beforeVals: seq[Tensor]
+    for i in 0..<2:
+      let snapshot=decoderCacheSnapshot(s,i)
+      beforeKeys.add(toCpu(snapshot.key)); beforeVals.add(toCpu(snapshot.value))
+      close(snapshot.key); close(snapshot.value)
+    let before=deviceBytes(ctx)
+    var numerical=false
+    try: close(decodeEmbeddings(s,bad))
+    except OpenClNumericalError: numerical=true
+    doAssert numerical and decoderLength(s)==1 and deviceBytes(ctx)==before
+    for i in 0..<2:
+      let snapshot=decoderCacheSnapshot(s,i)
+      exact(toCpu(snapshot.key),beforeKeys[i]); exact(toCpu(snapshot.value),beforeVals[i])
+      close(snapshot.key); close(snapshot.value)
+    let recovered=decodeEmbeddings(s,good)
+    let expected=decodeEmbeddings(twin,good)
+    exact(toCpu(recovered),toCpu(expected))
+    doAssert decoderLength(s)==2 and decoderLength(twin)==2
+    for i in 0..<2:
+      let x=decoderCacheSnapshot(s,i)
+      let y=decoderCacheSnapshot(twin,i)
+      exact(toCpu(x.key),toCpu(y.key)); exact(toCpu(x.value),toCpu(y.value))
+      for t in [x.key,x.value,y.key,y.value]: close(t)
+    for t in [recovered,expected,good,bad]: close(t)
+    close(s); close(twin); close(m)
+    doAssert deviceBytes(ctx)==0
+    inc cases
+
+  block memoryRollback:
+    let c=openClDecoderConfig(8,2,1,9,11,5)
+    let w=makeWeights(c,2)
+    let ids=idsFixture(1,2,c.vocabSize,1)
+    let m=newOpenClDecoder(ctx,c,w)
+    let modelBytes=deviceBytes(ctx)
+    let s=newOpenClDecoderSession(m,1,5)
+    let x=toDevice(ctx,ids)
+    resetProfile(ctx)
+    let y=decode(s,x)
+    let peak=int(profileSnapshot(ctx).peakBytes)
+    let expected=toCpu(y)
+    close(y); close(x); close(s); close(m)
+    let small=newOpenClContext(deviceKind=kind,memoryLimit=peak)
+    try:
+      let a=newOpenClDecoder(small,c,w)
+      let z=newOpenClDecoderSession(a,1,5)
+      let input=toDevice(small,ids)
+      let ballast=toDevice(small,ones([1]))
+      let before=deviceBytes(small)
+      var failed=false
+      try: close(decode(z,input))
+      except OpenClMemoryError: failed=true
+      doAssert failed and decoderLength(z)==0 and deviceBytes(small)==before
+      close(ballast)
+      let recovered=decode(z,input)
+      exact(toCpu(recovered),expected)
+      doAssert decoderLength(z)==2
+      close(recovered); close(input); close(z); close(a)
+      doAssert deviceBytes(small)==0
+    finally: close(small)
+    # First layer's K/V fits but the second layer's V cannot be allocated.
+    let cachePerLayer=8*5*(c.modelDim div c.queryHeads)
+    let limited=newOpenClContext(deviceKind=kind,memoryLimit=modelBytes+cachePerLayer+cachePerLayer div 2)
+    try:
+      let a=newOpenClDecoder(limited,c,w)
+      doAssert deviceBytes(limited)==modelBytes
+      var failed=false
+      try: close(newOpenClDecoderSession(a,1,5))
+      except OpenClMemoryError: failed=true
+      doAssert failed and deviceBytes(limited)==modelBytes
+      close(a)
+      doAssert deviceBytes(limited)==0
+    finally: close(limited)
+    inc cases
+
+  block invalidInputs:
+    let c=openClDecoderConfig(8,2,1,9,11,4)
+    var w=makeWeights(c,2)
+    rejected: discard openClDecoderConfig(7,2,1,9,11,4)
+    rejected: discard openClDecoderConfig(8,2,3,9,11,4)
+    rejected: discard openClDecoderConfig(6,2,1,9,11,4)
+    rejected: discard openClDecoderConfig(8,2,1,9,16777217,4)
+    rejected: discard openClDecoderConfig(8,2,1,9,11,4,epsilon=0'f32)
+    rejected: discard openClDecoderConfig(8,2,1,9,11,4,ropeBase=Inf)
+    rejected: discard newOpenClDecoder(ctx,c,w,maxRopeTableBytes=1)
+    let old=w.layers[1].down
+    w.layers[1].down=zeros([2,8])
+    resetProfile(ctx)
+    rejected: discard newOpenClDecoder(ctx,c,w)
+    doAssert profileSnapshot(ctx).allocations==0
+    w.layers[1].down=old
+    let original=w.finalNorm.basePtr[0]
+    w.finalNorm.basePtr[0]=NaN.float32
+    rejected: discard newOpenClDecoder(ctx,c,w)
+    doAssert profileSnapshot(ctx).allocations==0
+    w.finalNorm.basePtr[0]=original
+    let m=newOpenClDecoder(ctx,c,w)
+    rejected: discard newOpenClDecoderSession(m,0,4)
+    rejected: discard newOpenClDecoderSession(m,1,5)
+    let s=newOpenClDecoderSession(m,1,4)
+    let valid=toDevice(ctx,idsFixture(1,2,c.vocabSize))
+    let wrongBatch=toDevice(ctx,zeros([2,2]))
+    let tooLong=toDevice(ctx,zeros([1,5]))
+    let emptyIds=toDevice(ctx,zeros([1,0]))
+    let badRank=toDevice(ctx,zeros([1,2,1]))
+    let wrongWidth=toDevice(ctx,zeros([1,2,7]))
+    let other=newOpenClContext(deviceKind=kind)
+    let foreign=toDevice(other,zeros([1,2]))
+    let before=deviceBytes(ctx)
+    rejected: discard decode(s,wrongBatch)
+    rejected: discard decode(s,tooLong)
+    rejected: discard decode(s,emptyIds)
+    rejected: discard decode(s,badRank)
+    rejected: discard decodeEmbeddings(s,wrongWidth)
+    rejected: discard decode(s,foreign)
+    rejected: discard decoderCacheSnapshot(s,-1)
+    rejected: discard decoderCacheSnapshot(s,2)
+    for bad in [-1'f32,11'f32,0.5'f32,1e30'f32,NaN.float32,Inf.float32]:
+      let x=toDevice(ctx,full([1,2],bad))
+      rejected: discard decode(s,x)
+      rejected: discard predict(m,x)
+      close(x)
+    doAssert decoderLength(s)==0 and deviceBytes(ctx)==before
+    let y=decode(s,valid)
+    close(y)
+    let x=decode(s,valid)
+    close(x)
+    rejected: discard decode(s,valid)
+    doAssert decoderLength(s)==4
+    close(foreign); close(other)
+    for t in [valid,wrongBatch,tooLong,emptyIds,badRank,wrongWidth]: close(t)
+    close(m)
+    rejected: discard decoderLength(s)
+    close(s)
+    doAssert deviceBytes(ctx)==0
+    inc cases
+
+  doAssert deviceBytes(ctx)==0 and bufferCacheSnapshot(ctx).reservedBytes==0
+  let report = %*{"schema":"nimml-opencl-decoder/v1","success":true,
+    "commit":getEnv("GITHUB_SHA","local"),"nim_version":NimVersion,"cases":cases,
+    "device":info.name,"platform":info.platform,"version":info.version,
+    "is_gpu":info.isGpu,"hardware_qualified":info.isGpu,
+    "independent_fp64_logits_and_kv":true,"chunked_vs_full_bitwise":true,
+    "multi_layer_atomic_commit":true,"cache_on_off":true,
+    "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
+  let path=getEnv("NIMML_OPENCL_DECODER_REPORT")
+  if path.len>0: writeFile(path,$report)
+  echo "PASS OpenCL decoder: ",cases," groups; hardware GPU: ",info.isGpu
+finally: close(ctx)
