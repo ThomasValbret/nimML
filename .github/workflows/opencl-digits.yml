@@ -1,0 +1,106 @@
+name: OpenCL real-image and PyTorch reference
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/gpu.nim'
+      - 'src/nimml/gpu/**'
+      - 'src/nimml/backend/opencl/**'
+      - 'src/nimml/core/**'
+      - 'src/nimml/data/**'
+      - 'src/nimml/io/**'
+      - 'src/nimml/nn/layers/**'
+      - 'tools/opencl_digits*'
+      - 'tools/test_opencl_digits_reference.py'
+      - 'tools/cpu_external_requirements.txt'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+      - '.github/workflows/opencl-digits.yml'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Also require a physical GPU on an already configured runner'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pocl-digits:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      POCL_MAX_PTHREAD_COUNT: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install external CPU reference and explicit PoCL CPU device
+        run: |
+          python -m venv "$RUNNER_TEMP/nimml-digits-venv"
+          echo "$RUNNER_TEMP/nimml-digits-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/nimml-digits-venv/bin/python" -m pip install -r tools/opencl_digits_requirements.txt
+          "$RUNNER_TEMP/nimml-digits-venv/bin/python" -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+          mkdir -p build
+          clinfo > build/opencl-digits-device.txt
+      - name: Verify the external checker fails closed (not native evidence)
+        run: |
+          python -m pip freeze > build/opencl-digits-versions.txt
+          python tools/test_opencl_digits_reference.py
+      - name: Compile the real-data native consumer with runtime checks
+        run: |
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --boundChecks:on --overflowChecks:on --passC:-O3 --passL:-lm -o:build/opencl_digits_reference tools/opencl_digits_reference.nim
+      - name: External steps, real holdout, CPU export and second-process resume
+        run: |
+          python tools/opencl_digits_reference.py --worker build/opencl_digits_reference --output build/opencl-digits --device cpu
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-digits-cpu-${{ github.run_attempt }}
+          path: |
+            build/opencl-digits/
+            build/opencl-digits-device.txt
+            build/opencl-digits-versions.txt
+          if-no-files-found: warn
+  gpu-digits:
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    runs-on: [self-hosted, linux, gpu, opencl]
+    timeout-minutes: 25
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Isolated CPU reference dependencies (GPU driver must already exist)
+        run: |
+          python -m venv "$RUNNER_TEMP/nimml-digits-venv"
+          echo "$RUNNER_TEMP/nimml-digits-venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/nimml-digits-venv/bin/python" -m pip install -r tools/opencl_digits_requirements.txt
+          "$RUNNER_TEMP/nimml-digits-venv/bin/python" -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Require actual GPU for the full campaign
+        run: |
+          mkdir -p build
+          python -m pip freeze > build/opencl-digits-versions.txt
+          python tools/test_opencl_digits_reference.py
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --boundChecks:on --overflowChecks:on --passC:-O3 --passL:-lm -o:build/opencl_digits_reference tools/opencl_digits_reference.nim
+          python tools/opencl_digits_reference.py --worker build/opencl_digits_reference --output build/opencl-digits --device gpu
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-digits-hardware-${{ github.run_attempt }}
+          path: |
+            build/opencl-digits/
+            build/opencl-digits-versions.txt
+          if-no-files-found: warn
