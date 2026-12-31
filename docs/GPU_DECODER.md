@@ -44,7 +44,8 @@ batch and capacity to the immutable model, with independent per-layer
 cache storage. Multiple sessions can share the model's weights and
 RoPE table. decode appends a nonempty resident token chunk and returns
 owned logits. The caller selects/samples tokens; no tokenizer, sampling
-policy, HF loading convenience or automatic generation loop yet.
+policy or automatic generation loop here. See [local Llama import and
+greedy selection](GPU_LLAMA.md).
 Close sessions before closing the model; explicit model/context close
 invalidates sessions. Close returned tensors. Device buffer ARC also
 reclaims unreferenced objects. Cache snapshots are compact independent
@@ -55,8 +56,8 @@ device tensors; their explicit download is outside inference.
 For every append, all layer cache lengths start at the shared committed
 position. Each attention stages only the new suffix into its private
 capacity-strided K/V buffers. No layer advances its committed length.
-Only after the final projection, finite checks and final logits copy
-succeed does the session publish the new length in all layers. Errors
+Only after the final projection, finite checks and owned logits shape
+transfer succeed does the session publish the new length in all layers. Errors
 leave every committed prefix and the shared position unchanged;
 uncommitted suffix bytes are inaccessible and overwritten on retry.
 No host or full-prefix copy. Exclusive access to sessions and model
@@ -91,3 +92,42 @@ Profiling reports exact capacity allocation, no internal host uploads,
 scalar-only readbacks, and constant one-token allocation traffic for
 fixed geometry across tested prefixes. PoCL CPU is explicitly not
 physical GPU qualification; hardware workflow is manual-only.
+
+## Lot 107 — decoder proof reuse and owned metadata transfers
+
+No numerical kernel, public primitive, weight format, or cache transaction
+equation changes. The private decoder has three proven finite input sources:
+the checked token embedding / caller embedding copy, checked residual sums,
+and immutable weights and RoPE table validated at construction. Only this
+path reuses those proofs. RMSNorm validates its normalized coefficients,
+inverse scales and affine output together (the affine kernel has fixed
+validated indices). The public forward and backward validation order is
+unchanged. Projected Q/K/V are still checked before rotary operations;
+exact layout copies preserve this proof. Rotated Q/K and V are validated
+together by the existing attention entry point, BEFORE staging any new
+KV. A nonfinite projection cannot become finite when added to a finite
+residual, so check the sum instead of both the projection and sum.
+The guarded SwiGLU output, attention output, and final logits remain
+checked. No unchecked public fast mode or deferred commit.
+
+Fresh unpublished projections and attention results are consumed by a
+private shape-transfer helper. If T=1 or H=1, the [B,T,H,D] and [B,H,T,D]
+orders coincide and no device permutation is needed. Otherwise the
+existing layout kernel remains. The fresh final [B*T,V] logits are
+retagged [B,T,V] without a vocabulary-sized copy. The old variable is
+cleared to prevent double close. No caller buffer is retagged, no public
+view alias, and reshapeCopy still returns its own allocation.
+
+The external reference workflow compiles the exact merged lot 106
+(68efa07772243fab48b4f11820b214e7454b1f3a) in a separate checkout on the
+same runner. Both versions consume the same three actual SafeTensors
+checkpoints and prompt; all observations must be bitwise equal in both
+allocator-cache modes and continue to match PyTorch. The six measured
+steps per case/mode have prior counts 136 kernels, 42 scalar reads and
+139 logical allocations; new structural ceilings are 83 kernels,
+20 scalar reads (80 bytes) and 86 allocations, with lower allocated
+payload and zero internal uploads. No timing threshold or speed claim.
+New overflow cases at norm, Q/K/V, rotation, both residual branches and
+SwiGLU verify prefix preservation in both layers and retry in both
+allocator-cache modes, including nonempty first-layer staged writes.
+Existing late final-logit and budget failure tests remain enabled.

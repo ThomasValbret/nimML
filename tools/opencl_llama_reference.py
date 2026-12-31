@@ -29,6 +29,12 @@ CASES = (
 PROMPT = [[1, 7, 3, 11, 1], [2, 9, 4, 9, 6]]
 CHUNKS = [2, 1, 2]
 STEPS = 6
+# Exact previous lot, not a moving branch. Counts are structural, not timing.
+BASELINE_COMMIT = "68efa07772243fab48b4f11820b214e7454b1f3a"
+BASELINE_COUNTS = {"kernel_commands": 136, "scalar_bytes": 168,
+                   "logical_allocations": 139}
+OPTIMIZED_CEILINGS = {"kernel_commands": 83, "scalar_bytes": 80,
+                      "logical_allocations": 86}
 
 
 def write_json(path, value):
@@ -119,7 +125,7 @@ def compare(expected, actual):
     return maximum
 
 
-def run_case(root, worker, case, source_commit):
+def run_case(root, worker, case, source_commit, baseline_worker=None):
     name, dtype, kv, tied = case
     directory = root / name
     directory.mkdir()
@@ -130,6 +136,7 @@ def run_case(root, worker, case, source_commit):
     save_file(expected, directory / "reference.safetensors")
     observations = []
     rows = []
+    paired = []
     for mode in ("off", "on"):
         output = directory / f"native-{mode}"
         completed = subprocess.run(
@@ -144,8 +151,39 @@ def run_case(root, worker, case, source_commit):
         assert len(receipt["profiles"]) == STEPS
         assert all(p["uploads"] == 0 and p["scalar_bytes"] > 0
                    for p in receipt["profiles"])
+        for p in receipt["profiles"]:
+            for key, ceiling in OPTIMIZED_CEILINGS.items():
+                assert 0 < p[key] <= ceiling, (key, p[key], ceiling)
         actual = load_file(output.with_suffix(".safetensors"))
         err = compare(expected, actual)
+        if baseline_worker is not None:
+            baseline_output = directory / f"baseline-{mode}"
+            baseline_env = dict(os.environ, GITHUB_SHA=BASELINE_COMMIT)
+            old_run = subprocess.run(
+                [str(baseline_worker), str(directory), str(baseline_output), mode],
+                env=baseline_env, check=True, capture_output=True, text=True, timeout=180,
+            )
+            (directory / f"baseline-{mode}.log").write_text(old_run.stdout + old_run.stderr)
+            old = json.loads(baseline_output.with_suffix(".json").read_text())
+            assert old["success"] is True and old["commit"] == BASELINE_COMMIT
+            assert old["cache_on"] == receipt["cache_on"]
+            assert old["device"] == receipt["device"] and old["is_gpu"] == receipt["is_gpu"]
+            assert old["outstanding_device_bytes"] == 0
+            assert len(old["profiles"]) == STEPS
+            old_actual = load_file(baseline_output.with_suffix(".safetensors"))
+            compare(expected, old_actual)
+            for key in expected:
+                assert torch.equal(actual[key].view(torch.int32),
+                                   old_actual[key].view(torch.int32)), key
+            for before, after in zip(old["profiles"], receipt["profiles"], strict=True):
+                assert before["step"] == after["step"]
+                assert before["uploads"] == after["uploads"] == 0
+                for key, count in BASELINE_COUNTS.items():
+                    assert before[key] == count, (key, before[key], count)
+                    assert after[key] < before[key], key
+                assert after["allocated_bytes"] < before["allocated_bytes"]
+                paired.append({"cache": mode, "step": after["step"],
+                               "before": before, "after": after})
         observations.append(actual)
         rows.append({"cache": mode, "max_abs_logit_error": err,
                      "device": receipt["device"], "is_gpu": receipt["is_gpu"]})
@@ -158,7 +196,9 @@ def run_case(root, worker, case, source_commit):
               "greedy_steps": STEPS, "generated_ids": generated,
               "minimum_reference_argmax_margin": margin,
               "weights_sha256": digest(directory / "model.safetensors"),
-              "config_sha256": digest(directory / "config.json"), "results": rows}
+              "config_sha256": digest(directory / "config.json"), "results": rows,
+              "paired_lot106_profiles": paired,
+              "baseline_bitwise": baseline_worker is not None}
     write_json(directory / "comparison.json", result)
     print("PASS", name, "greedy tokens and logits", rows, flush=True)
     return result
@@ -168,7 +208,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--baseline-worker", type=Path)
     args = parser.parse_args()
+    if args.baseline_worker is not None:
+        assert digest(args.baseline_worker) != digest(args.worker), "same executable"
     args.output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
@@ -176,13 +219,19 @@ def main():
     commit = os.environ.get("GITHUB_SHA") or subprocess.check_output(
         ["git", "rev-parse", "HEAD"], text=True).strip()
     os.environ["GITHUB_SHA"] = commit
-    results = [run_case(args.output, args.worker.resolve(), case, commit) for case in CASES]
+    baseline = args.baseline_worker.resolve() if args.baseline_worker else None
+    results = [run_case(args.output, args.worker.resolve(), case, commit, baseline)
+               for case in CASES]
     write_json(args.output / "summary.json", {
         "schema": "nimml-opencl-llama-external/v1", "success": True,
         "source_commit": commit, "seed": SEED, "atol": ATOL, "rtol": RTOL,
         "python": sys.version, "torch": torch.__version__, "numpy": np.__version__,
         "transformers": transformers.__version__, "safetensors": safetensors.__version__,
         "worker_sha256": digest(args.worker), "cases": results,
+        "baseline_commit": BASELINE_COMMIT if baseline else None,
+        "baseline_worker_sha256": digest(baseline) if baseline else None,
+        "baseline_counts": BASELINE_COUNTS,
+        "optimized_count_ceilings": OPTIMIZED_CEILINGS,
         "origin": "seeded untrained Transformers models, serialized then reloaded",
     })
     write_json(args.output / "sha256.json", {
