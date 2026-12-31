@@ -1,5 +1,5 @@
 ## Actual OpenCL profiling contracts; no latency threshold or GPU fallback.
-import std/[os,json,math]
+import std/[os,json,math,tempfiles]
 import nimml
 import nimml/gpu
 
@@ -17,7 +17,7 @@ proc exact(a,b: Tensor) =
   for i in 0..<a.numel:
     doAssert cast[uint32](ac.basePtr[i]) == cast[uint32](bc.basePtr[i]), $i
 
-proc equalState(a,b: OpenClModel) =
+proc equalState[T: OpenClModel|OpenClMlp|OpenClTrainingSession](a,b: T) =
   let pa=parametersToCpu(a)
   let pb=parametersToCpu(b)
   let oa=optimizerStateToCpu(a)
@@ -222,45 +222,184 @@ try:
     close(z); close(y); close(x); close(other)
     inc cases
 
-  for cnn in [false,true]:
-    for objective in [oclMse,oclSparseCrossEntropy]:
-      for optimizer in [openClSgd(),openClAdam(),openClAdamW()]:
-        let cpu=source(cnn)
-        let inputShape=if cnn: @[1,4,4] else: newSeq[int]()
-        let a=toOpenCl(cpu,ctx,inputShape=inputShape,optimizer=optimizer,lossKind=objective)
-        let b=toOpenCl(cpu,plain,inputShape=inputShape,optimizer=optimizer,lossKind=objective)
-        let x=empty(if cnn: @[5,1,4,4] else: @[5,5])
-        for i in 0..<x.numel: x.basePtr[i]=float32(i mod 13+1)*0.07'f32
-        let y=if objective==oclMse: full([5,3],0.2'f32) else: zeros([5,1])
-        if objective==oclSparseCrossEntropy:
-          for i in 0..<5: y[i,0]=float32(i mod 3)
-        let ax=toDevice(ctx,x)
-        let ay=toDevice(ctx,y)
-        let bx=toDevice(plain,x)
-        let by=toDevice(plain,y)
-        for step in 0..<4:
-          resetProfile(ctx)
-          let lossA=trainStep(a,ax,ay,learningRate=0.01'f32)
-          let p=profileSnapshot(ctx)
-          doAssert p.timingsComplete and p.allocationFailures==0
-          doAssert p.kernels.commands>0 and p.uploads.commands==0
-          # Finite flags and loss only: every internal read is one FP32 scalar.
-          doAssert p.downloads.commands>0 and p.downloads.bytes==4*p.downloads.commands
-          doAssert p.liveBytes==uint64(deviceBytes(ctx)) and p.peakBytes>=p.liveBytes
-          let lossB=trainStep(b,bx,by,learningRate=0.01'f32)
-          doAssert cast[uint32](lossA)==cast[uint32](lossB)
-          equalState(a,b)
-        exact(predict(a,x),predict(b,x))
-        close(by); close(bx); close(ay); close(ax); close(b); close(a)
-        doAssert deviceBytes(ctx)==0 and deviceBytes(plain)==0
-        doAssert profileSnapshot(ctx).liveBuffers==0
-        inc cases
+  block cachedOverwrites:
+    setBufferCacheLimit(ctx,64*1024)
+    try:
+      # Stale data must never leak to a freshly published logical tensor.
+      let poison=toDevice(ctx,full([3,2],NaN.float32))
+      close(poison)
+      let a=toDevice(ctx,zeros([3,0]))
+      let b=toDevice(ctx,zeros([0,2]))
+      let before=bufferCacheSnapshot(ctx)
+      let product=matmul(a,b)
+      doAssert bufferCacheSnapshot(ctx).reuses==before.reuses+1
+      exact(toCpu(product),zeros([3,2]))
+      close(product); close(b); close(a)
+      let stale=toDevice(ctx,full([257],Inf.float32))
+      close(stale)
+      let host=full([257],-2'f32)
+      let beforeUpload=bufferCacheSnapshot(ctx)
+      let x=toDevice(ctx,host)
+      doAssert bufferCacheSnapshot(ctx).reuses==beforeUpload.reuses+1
+      let fresh=relu(x)
+      exact(toCpu(x),host)
+      exact(toCpu(fresh),zeros([257]))
+      doAssert allFiniteGroup([x,fresh])
+      close(x)
+      let reshaped=reshapeCopy(fresh,[257,1])
+      exact(toCpu(reshaped),zeros([257,1]))
+      close(reshaped); close(fresh)
+      doAssert deviceBytes(ctx)==0 and bufferCacheSnapshot(ctx).cachedBytes>0
+      let saved=bufferCacheSnapshot(ctx)
+      resetProfile(ctx)
+      doAssert bufferCacheSnapshot(ctx)==saved
+      trimBufferCache(ctx)
+      doAssert bufferCacheSnapshot(ctx).reservedBytes==0
+      doAssert bufferCacheSnapshot(ctx).limitBytes==64*1024
+      rejected: discard toCpu(poison)
+      rejected: setBufferCacheLimit(ctx,-1)
+    finally: setBufferCacheLimit(ctx,0)
+    inc cases
+  block cacheBudget:
+    let small=newOpenClContext(deviceKind=kind,memoryLimit=64)
+    try:
+      setBufferCacheLimit(small,64)
+      let a=toDevice(small,ones([8]))
+      close(a)
+      let b=toDevice(small,full([12],3'f32))
+      let s=bufferCacheSnapshot(small)
+      doAssert s.cachedBytes==0 and s.reservedBytes==48 and s.evictions==1
+      rejected: discard toDevice(small,ones([5]))
+      exact(toCpu(b),full([12],3'f32))
+      close(b)
+      doAssert bufferCacheSnapshot(small).cachedBytes==48
+      setBufferCacheLimit(small,0)
+      doAssert bufferCacheSnapshot(small).reservedBytes==0
+    finally: close(small)
+    rejected: discard bufferCacheSnapshot(small)
+    inc cases
+  block cachedNumericalRollback:
+    setBufferCacheLimit(ctx,64*1024)
+    try:
+      let model=newOpenClMlp(ctx,[zeros([1,1]),ones([1,1])],
+                           [ones([1]),zeros([1])],optimizer=openClAdam())
+      let twin=newOpenClMlp(plain,[zeros([1,1]),ones([1,1])],
+                           [ones([1]),zeros([1])],optimizer=openClAdam())
+      let zero=toDevice(ctx,zeros([1,1]))
+      let one=toDevice(ctx,ones([1,1]))
+      let huge=toDevice(ctx,full([1,1],1e20'f32))
+      let z2=toDevice(plain,zeros([1,1]))
+      let o2=toDevice(plain,ones([1,1]))
+      discard trainStep(model,zero,one)
+      discard trainStep(twin,z2,o2)
+      equalState(model,twin)
+      let used=deviceBytes(ctx)
+      var numerical=false
+      try: discard trainStep(model,huge,zero)
+      except OpenClNumericalError: numerical=true
+      doAssert numerical and deviceBytes(ctx)==used
+      equalState(model,twin)
+      doAssert cast[uint32](trainStep(model,one,one))==
+               cast[uint32](trainStep(twin,o2,o2))
+      equalState(model,twin)
+      close(huge); close(one); close(zero); close(o2); close(z2)
+      close(model); close(twin)
+      doAssert deviceBytes(ctx)==0 and deviceBytes(plain)==0
+    finally: setBufferCacheLimit(ctx,0)
+    inc cases
+  block cachedSessionResume:
+    let dir=createTempDir("nimml-opencl-cache-","")
+    setBufferCacheLimit(ctx,1024*1024)
+    var a,b: OpenClTrainingSession
+    try:
+      let cpu=source(true)
+      let m=toOpenCl(cpu,ctx,inputShape=[1,4,4],optimizer=openClAdamW(),
+                     lossKind=oclSparseCrossEntropy)
+      let n=toOpenCl(cpu,plain,inputShape=[1,4,4],optimizer=openClAdamW(),
+                     lossKind=oclSparseCrossEntropy)
+      let x=empty([5,1,4,4])
+      let y=zeros([5,1])
+      for i in 0..<x.numel: x.basePtr[i]=float32(i mod 17+1)/32'f32
+      for i in 0..<5: y[i,0]=float32(i mod 3)
+      a=newOpenClTrainingSession(m,x,y,batchSize=2,seed=17)
+      b=newOpenClTrainingSession(n,x,y,batchSize=2,seed=17)
+      close(m); close(n)
+      for step in 0..<8:
+        if step==2:
+          saveTrainingSessionCheckpoint(a,dir / "pause")
+          close(a)
+          trimBufferCache(ctx)
+          a=loadOpenClTrainingSession(ctx,dir / "pause",x,y)
+        if step==4:
+          setLearningRate(a,0.004'f32)
+          setLearningRate(b,0.004'f32)
+        let ra=trainNextBatch(a)
+        let rb=trainNextBatch(b)
+        doAssert cast[uint32](ra.loss)==cast[uint32](rb.loss)
+        doAssert sessionStateToJson(a)==sessionStateToJson(b)
+        equalState(a,b)
+      exact(predict(a,x),predict(b,x))
+    finally:
+      close(a); close(b)
+      setBufferCacheLimit(ctx,0)
+      removeDir(dir)
+    doAssert deviceBytes(ctx)==0 and deviceBytes(plain)==0
+    inc cases
+  for cacheEnabled in [false,true]:
+    setBufferCacheLimit(ctx,if cacheEnabled: 1024*1024 else: 0)
+    for cnn in [false,true]:
+      for objective in [oclMse,oclSparseCrossEntropy]:
+        for optimizer in [openClSgd(),openClAdam(),openClAdamW()]:
+          let cpu=source(cnn)
+          let inputShape=if cnn: @[1,4,4] else: newSeq[int]()
+          let a=toOpenCl(cpu,ctx,inputShape=inputShape,optimizer=optimizer,lossKind=objective)
+          let b=toOpenCl(cpu,plain,inputShape=inputShape,optimizer=optimizer,lossKind=objective)
+          let x=empty(if cnn: @[5,1,4,4] else: @[5,5])
+          for i in 0..<x.numel: x.basePtr[i]=float32(i mod 13+1)*0.07'f32
+          let y=if objective==oclMse: full([5,3],0.2'f32) else: zeros([5,1])
+          if objective==oclSparseCrossEntropy:
+            for i in 0..<5: y[i,0]=float32(i mod 3)
+          let ax=toDevice(ctx,x)
+          let ay=toDevice(ctx,y)
+          let bx=toDevice(plain,x)
+          let by=toDevice(plain,y)
+          for step in 0..<4:
+            resetProfile(ctx)
+            let beforeCache=bufferCacheSnapshot(ctx)
+            let lossA=trainStep(a,ax,ay,learningRate=0.01'f32)
+            let p=profileSnapshot(ctx)
+            let afterCache=bufferCacheSnapshot(ctx)
+            let nativeCreates=afterCache.nativeCreates-beforeCache.nativeCreates
+            let reuses=afterCache.reuses-beforeCache.reuses
+            doAssert nativeCreates+reuses==p.allocations
+            doAssert not afterCache.countersSaturated and not afterCache.reuseBlocked
+            doAssert afterCache.releaseErrors==0 and afterCache.reservedBytes<=8'u64*1024*1024
+            if cacheEnabled: doAssert reuses>0
+            else: doAssert reuses==0 and nativeCreates==p.allocations
+            doAssert p.timingsComplete and p.allocationFailures==0
+            doAssert p.kernels.commands>0 and p.uploads.commands==0
+            # Finite flags and loss only: every internal read is one FP32 scalar.
+            doAssert p.downloads.commands>0 and p.downloads.bytes==4*p.downloads.commands
+            doAssert p.liveBytes==uint64(deviceBytes(ctx)) and p.peakBytes>=p.liveBytes
+            let lossB=trainStep(b,bx,by,learningRate=0.01'f32)
+            doAssert cast[uint32](lossA)==cast[uint32](lossB)
+            equalState(a,b)
+          exact(predict(a,x),predict(b,x))
+          close(by); close(bx); close(ay); close(ax); close(b); close(a)
+          doAssert deviceBytes(ctx)==0 and deviceBytes(plain)==0
+          doAssert profileSnapshot(ctx).liveBuffers==0
+          trimBufferCache(ctx)
+          doAssert bufferCacheSnapshot(ctx).reservedBytes==0
+          inc cases
+  setBufferCacheLimit(ctx,0)
   let report = %*{"schema":"nimml-opencl-profiling-tests/v1","success":true,
     "commit":getEnv("GITHUB_SHA","local"),"nim_version":NimVersion,"cases":cases,
     "device":info.name,"platform":info.platform,"version":info.version,
     "is_gpu":info.isGpu,"hardware_qualified":info.isGpu,
     "timer_resolution_ns":profileSnapshot(ctx).timerResolutionNs,
     "profiled_vs_plain_training_bitwise":true,"resident_scalar_readbacks_only":true,
+    "cache_on_off_training_bitwise":true,"cache_session_resume_bitwise":true,
+    "cache_reserved_bytes_after_trim":bufferCacheSnapshot(ctx).reservedBytes,
     "outstanding_device_bytes":deviceBytes(ctx)}
   let path=getEnv("NIMML_OPENCL_PROFILE_REPORT")
   if path.len>0: writeFile(path,$report)

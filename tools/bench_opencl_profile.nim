@@ -1,5 +1,5 @@
 ## Diagnostic scoped timings, not a CPU/GPU speed comparison.
-## Usage: bench_opencl_profile OUTPUT.json [--cpu-test]
+## Usage: bench_opencl_profile OUTPUT.json [--cpu-test] [--cache]
 import std/[os,json,monotimes,times,algorithm]
 import nimml
 import nimml/gpu
@@ -15,11 +15,12 @@ proc appendBits(signature: var seq[uint32]; t: Tensor) =
   let c=t.contiguous
   for i in 0..<t.numel: signature.add(cast[uint32](c.basePtr[i]))
 
-proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool):
+proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool; cacheEnabled=false):
              tuple[report:JsonNode,signature:seq[uint32]] =
   let ctx=if profiled: newProfiledOpenClContext(deviceKind=kind,memoryLimit=64*1024*1024)
           else: newOpenClContext(deviceKind=kind,memoryLimit=64*1024*1024)
   defer: close(ctx)
+  if cacheEnabled: setBufferCacheLimit(ctx,1024*1024)
   let info=ctx.deviceInfo
   doAssert info.isGpu == (kind==oclGpu)
   let gemm=scenario=="gemm_resident"
@@ -44,8 +45,10 @@ proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool):
   const repeats=7
   var samples: seq[int64]
   let profiles=newJArray()
+  let cacheSamples=newJArray()
   for i in 0..<warmup+repeats:
     if profiled: resetProfile(ctx)
+    let beforeCache=bufferCacheSnapshot(ctx)
     let started=getMonoTime()
     var loss=0'f32
     if gemm:
@@ -67,6 +70,16 @@ proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool):
     if i>=warmup:
       doAssert ns>0
       samples.add(ns)
+      let afterCache=bufferCacheSnapshot(ctx)
+      doAssert not afterCache.countersSaturated and not afterCache.reuseBlocked
+      doAssert afterCache.releaseErrors==0
+      let creates=afterCache.nativeCreates-beforeCache.nativeCreates
+      let reuses=afterCache.reuses-beforeCache.reuses
+      let releases=afterCache.releaseCalls-beforeCache.releaseCalls
+      doAssert afterCache.createCalls-beforeCache.createCalls==creates
+      cacheSamples.add(%*{"native_creates":creates,"reuses":reuses,"release_calls":releases,
+        "cached_bytes":afterCache.cachedBytes,"cached_buffers":afterCache.cachedBuffers,
+        "reserved_bytes":afterCache.reservedBytes,"peak_reserved_bytes":afterCache.peakReservedBytes})
       if profiled:
         let p=profileSnapshot(ctx)
         doAssert p.timingsComplete and p.allocationFailures==0
@@ -80,6 +93,11 @@ proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool):
           doAssert p.kernels.commands<=74
           doAssert p.downloads.commands<=21
           doAssert p.allocations<=(if streaming: 87'u64 else: 85'u64)
+        doAssert creates+reuses==p.allocations
+        if cacheEnabled:
+          doAssert creates*2<=p.allocations # structural count gate, never wall time
+          doAssert reuses>0
+        else: doAssert creates==p.allocations and reuses==0
         profiles.add(%p)
   # Correctness checks/readbacks are outside every recorded scope.
   if gemm:
@@ -101,7 +119,12 @@ proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool):
   close(dy); close(dx); close(model)
   doAssert deviceBytes(ctx)==0
   if profiled: doAssert profileSnapshot(ctx).liveBuffers==0
-  result.report = %*{"scenario":scenario,"profiled":profiled,
+  let idle=bufferCacheSnapshot(ctx)
+  trimBufferCache(ctx)
+  doAssert bufferCacheSnapshot(ctx).reservedBytes==0
+  result.report = %*{"scenario":scenario,"profiled":profiled,"cache_enabled":cacheEnabled,
+    "cache_samples":cacheSamples,"idle_bytes_before_trim":idle.cachedBytes,
+    "reserved_bytes_after_trim":bufferCacheSnapshot(ctx).reservedBytes,
     "warmup":warmup,"repeats":repeats,"wall_samples_ns":samples,
     "wall_median_ns":median,"wall_p90_ns":p90,"profiles":profiles,
     "device":info.name,"platform":info.platform,"version":info.version,
@@ -110,28 +133,39 @@ proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool):
 
 proc main() =
   let args=commandLineParams()
-  doAssert args.len in 1..2
-  let cpu=args.len==2
-  if cpu: doAssert args[1]=="--cpu-test"
+  doAssert args.len in 1..3
+  var cpu,cacheMode: bool
+  for i in 1..<args.len:
+    case args[i]
+    of "--cpu-test":
+      doAssert not cpu
+      cpu=true
+    of "--cache":
+      doAssert not cacheMode
+      cacheMode=true
+    else: raise newException(ValueError,"Unknown benchmark option")
   let kind=if cpu: oclCpuTest else: oclGpu
   let rows=newJArray()
   for index,scenario in ["gemm_resident","cnn_train_resident","cnn_train_streaming"]:
     # Alternating pair order avoids always warming the driver for the profiler.
-    let first=measure(kind,scenario,index mod 2==0)
-    let second=measure(kind,scenario,index mod 2!=0)
-    doAssert first.signature==second.signature,"profiling changed numerical state: " & scenario
+    let first=if cacheMode: measure(kind,scenario,true,index mod 2==0)
+              else: measure(kind,scenario,index mod 2==0)
+    let second=if cacheMode: measure(kind,scenario,true,index mod 2!=0)
+               else: measure(kind,scenario,index mod 2!=0)
+    doAssert first.signature==second.signature,"instrumentation/cache changed numerical state: " & scenario
     rows.add(first.report)
     rows.add(second.report)
-  let report = %*{"schema":"nimml-opencl-profile-benchmark/v1","success":true,
+  let schema=if cacheMode: "nimml-opencl-cache-benchmark/v1" else: "nimml-opencl-profile-benchmark/v1"
+  let report = %*{"schema":schema,"success":true,"cache_comparison":cacheMode,
     "commit":getEnv("GITHUB_SHA","local"),"nim_version":NimVersion,
-    "profiled_vs_plain_bitwise":true,"rows":rows,
+    "profiled_vs_plain_bitwise":not cacheMode,"cache_on_off_bitwise":cacheMode,"rows":rows,
     "lot99_reference_counts":{"kernels":124,"scalar_reads":46,
       "resident_allocations":135,"streamed_allocations":137},
     "lot100_count_ceilings":{"kernels":74,"scalar_reads":21,
       "resident_allocations":85,"streamed_allocations":87},
     "notes":"Single-host diagnostic; no timing threshold. Device events and host clocks are distinct. Startup and validation readbacks excluded. Profile overhead included in profiled wall timings."}
   writeFile(args[0],$report)
-  echo "PASS OpenCL diagnostic: six scoped runs; all profiled/plain results identical"
+  echo "PASS OpenCL diagnostic: six scoped runs; all paired results identical"
 
 main()
 shutdownPool()

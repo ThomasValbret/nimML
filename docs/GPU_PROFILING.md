@@ -174,3 +174,13 @@ the second allocation and retry. A native non-computing mock checks
 allocation, lazy kernel construction, argument/dispatch failures and
 cache lifetime under ASan/UBSan. Wall timings are observational and may
 vary by device; lower command counts do not establish physical GPU speed.
+
+## Lot 101 — physical allocations and optional buffer reuse
+
+The logical allocation counters above are unchanged even when a context
+explicitly enables the [bounded buffer cache](GPU_BUFFER_CACHE.md). Use
+`bufferCacheSnapshot` to distinguish physical `clCreateBuffer` calls,
+exact-size reuse, and live plus idle reserved payload. The ordinary context
+still does not cache by default. The separate `--cache` diagnostic compares
+two profiled contexts with and without reuse, with identical data and
+numerical signatures; it never equates retained memory with freed memory.

@@ -121,7 +121,7 @@ proc openClAvailable*(deviceKind=oclGpu; libraryPath=""): bool =
 proc newOpenClContext*(deviceIndex=0; deviceKind=oclGpu; memoryLimit=0;
                        libraryPath=""): OpenClContext =
   ## Default selection requires an actual GPU. All commands are synchronous.
-  ## memoryLimit bounds live device buffer bytes, not driver/program overhead.
+  ## memoryLimit bounds live plus idle cached device-buffer payload, not driver overhead.
   if deviceIndex < 0 or deviceIndex > int(high(cint)) or memoryLimit < 0:
     raise newException(OpenClError,"Invalid OpenCL device index or memory limit")
   new(result)
@@ -149,7 +149,8 @@ proc isClosed*(ctx: OpenClContext): bool =
   ctx == nil or ctx.native == nil or ctx.closed
 
 proc deviceBytes*(ctx: OpenClContext): int =
-  ## Remains readable after close; buffers release their allocations separately.
+  ## Live logical payload only (excludes optional idle cache). Remains readable
+  ## after close; outstanding buffers release their allocations separately.
   if ctx == nil or ctx.native == nil: return 0
   int(nativeUsed(ctx.native))
 
