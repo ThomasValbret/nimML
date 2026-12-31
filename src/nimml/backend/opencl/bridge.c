@@ -2,6 +2,7 @@
  * Commands finish before returning. Buffers retain the context and loader.
  * Queue use is serialized; callers must not concurrently close shared handles. */
 #include "bridge.h"
+#include "profiling.h"
 #include "kernels.h"
 #include <dlfcn.h>
 #include <pthread.h>
@@ -42,6 +43,9 @@ typedef struct Api {
   I (*read)(H,H,U,size_t,size_t,void*,U,const H*,H*);
   I (*run)(H,H,U,const size_t*,const size_t*,const size_t*,U,const H*,H*);
   I (*finish)(H);
+  /* Resolved only for the explicit profiling factory. */
+  I (*event_profile)(H,U,size_t,void*,size_t*);
+  I (*release_event)(H);
 } Api;
 struct nml_cl_context {
   Api api;
@@ -49,7 +53,8 @@ struct nml_cl_context {
   H context, queue, program, kernels[6];
   size_t refs, used, limit;
   uint64_t max_alloc;
-  int closed, tiled;
+  int closed, tiled, profiling;
+  nml_cl_profile profile;
 };
 struct nml_cl_buffer { nml_cl_context *owner; H memory; size_t count; };
 
@@ -62,6 +67,7 @@ static int native(I rc,const char *op,char *err,size_t cap) {
   return fail(err,cap,(rc==-4 || rc==-5 || rc==-6)?NML_CL_MEMORY:NML_CL_RUNTIME,
               "%s failed (OpenCL %d)",op,(int)rc);
 }
+#include "profiling_impl.h"
 static int load_api(Api *a,const char *path,char *err,size_t cap) {
   memset(a,0,sizeof(*a));
   if (path && *path) a->lib=dlopen(path,RTLD_NOW|RTLD_LOCAL);
@@ -137,8 +143,8 @@ static int device_info(Api *a,H dev,H platform,nml_cl_info *out,char *err,size_t
   memset(out,0,sizeof(*out)); int status;
   if ((status=info_string(a,dev,0x102B,0,out->name,err,cap))) return status;
   if ((status=info_string(a,dev,0x102C,0,out->vendor,err,cap))) return status;
-  if ((status=info_string(a,dev,0x102F,0,out->version,err,cap))) return status;
   if ((status=info_string(a,platform,0x0902,1,out->platform,err,cap))) return status;
+  if ((status=info_string(a,dev,0x102F,0,out->version,err,cap))) return status;
   UL kind=0;
   I rc=a->device_info(dev,0x1000,sizeof(kind),&kind,NULL);
   if (!rc) rc=a->device_info(dev,0x101F,sizeof(out->global_bytes),&out->global_bytes,NULL);
@@ -167,8 +173,8 @@ static void dispose(nml_cl_context *c) {
   if (c->api.lib) dlclose(c->api.lib);
   pthread_mutex_destroy(&c->lock); free(c);
 }
-int nml_cl_open(const char *lib,int cpu_test,int index,size_t limit,nml_cl_context **out,
-                nml_cl_info *info,char *err,size_t cap) {
+static int open_context(const char *lib,int cpu_test,int index,size_t limit,int profiling,
+                nml_cl_context **out,nml_cl_info *info,char *err,size_t cap) {
   if (!out || !info || index<0 || (cpu_test!=0 && cpu_test!=1))
     return fail(err,cap,NML_CL_INVALID,"Invalid OpenCL context arguments");
   *out=NULL;
@@ -177,6 +183,7 @@ int nml_cl_open(const char *lib,int cpu_test,int index,size_t limit,nml_cl_conte
   if (pthread_mutex_init(&c->lock,NULL)) { free(c); return fail(err,cap,NML_CL_RUNTIME,"Mutex initialization failed"); }
   int status=load_api(&c->api,lib,err,cap); H dev=NULL,platform=NULL; int total;
   if (status) goto failed;
+  if (profiling && (status=load_profile_api(c,err,cap))) goto failed;
   status=select_device(&c->api,cpu_test,index,&dev,&platform,&total,err,cap);
   if (status) goto failed;
   if (!dev) { status=fail(err,cap,NML_CL_UNAVAILABLE,"No matching OpenCL %s device (index %d)",cpu_test?"CPU test":"GPU",index); goto failed; }
@@ -186,10 +193,17 @@ int nml_cl_open(const char *lib,int cpu_test,int index,size_t limit,nml_cl_conte
   if (!rc) rc=c->api.device_info(dev,0x1028,sizeof(compiler),&compiler,NULL);
   if (rc) { status=native(rc,"OpenCL availability",err,cap); goto failed; }
   if (!available || !compiler) { status=fail(err,cap,NML_CL_UNAVAILABLE,"Device or OpenCL source compiler unavailable"); goto failed; }
+  if (profiling) {
+    size_t resolution=0;
+    rc=c->api.device_info(dev,0x1025,sizeof(resolution),&resolution,NULL);
+    if (rc || !resolution) { status=native(rc?rc:-30,"OpenCL profiling timer resolution",err,cap); goto failed; }
+    c->profile.timer_resolution_ns=(uint64_t)resolution;
+    c->profiling=1;
+  }
   Prop properties[]={0x1084,(Prop)platform,0};
   c->context=c->api.context(properties,1,&dev,NULL,NULL,&rc);
   if (rc || !c->context) { status=native(rc?rc:-34,"clCreateContext",err,cap); goto failed; }
-  c->queue=c->api.queue(c->context,dev,0,&rc);
+  c->queue=c->api.queue(c->context,dev,profiling?2:0,&rc); /* CL_QUEUE_PROFILING_ENABLE */
   if (rc || !c->queue) { status=native(rc?rc:-36,"clCreateCommandQueue",err,cap); goto failed; }
   const char *source=nml_cl_source; size_t length=sizeof(nml_cl_source)-1;
   c->program=c->api.program(c->context,1,&source,&length,&rc);
@@ -214,6 +228,14 @@ int nml_cl_open(const char *lib,int cpu_test,int index,size_t limit,nml_cl_conte
   c->refs=1; c->limit=limit; c->max_alloc=info->max_alloc_bytes; *out=c; return 0;
 failed:
   dispose(c); return status;
+}
+int nml_cl_open(const char *lib,int cpu_test,int index,size_t limit,nml_cl_context **out,
+                nml_cl_info *info,char *err,size_t cap) {
+  return open_context(lib,cpu_test,index,limit,0,out,info,err,cap);
+}
+int nml_cl_open_profiled(const char *lib,int cpu_test,int index,size_t limit,nml_cl_context **out,
+                         nml_cl_info *info,char *err,size_t cap) {
+  return open_context(lib,cpu_test,index,limit,1,out,info,err,cap);
 }
 static int live(nml_cl_context *c,char *err,size_t cap) {
   return c->closed ? fail(err,cap,NML_CL_INVALID,"OpenCL context is closed") : 0;
@@ -241,7 +263,7 @@ size_t nml_cl_used(nml_cl_context *c) {
   pthread_mutex_lock(&c->lock); size_t used=c->used; pthread_mutex_unlock(&c->lock); return used;
 }
 /* Caller holds context lock. The initial context or input buffer retains c. */
-static int allocate(nml_cl_context *c,size_t count,nml_cl_buffer **out,char *err,size_t cap) {
+static int allocate_raw(nml_cl_context *c,size_t count,nml_cl_buffer **out,char *err,size_t cap) {
   *out=NULL;
   if (count>SIZE_MAX/sizeof(float)) return fail(err,cap,NML_CL_MEMORY,"Device byte size overflow");
   size_t bytes=count*sizeof(float);
@@ -258,10 +280,28 @@ static int allocate(nml_cl_context *c,size_t count,nml_cl_buffer **out,char *err
   }
   b->owner=c; b->count=count; c->used+=bytes; ++c->refs; *out=b; return 0;
 }
+static int allocate(nml_cl_context *c,size_t count,nml_cl_buffer **out,char *err,size_t cap) {
+  int status=allocate_raw(c,count,out,err,cap);
+  if (c->profiling) {
+    if (status) profile_add(c,&c->profile.allocation_failures,1);
+    else if (count) {
+      profile_add(c,&c->profile.allocations,1);
+      profile_add(c,&c->profile.allocated_bytes,(uint64_t)(count*sizeof(float)));
+      profile_add(c,&c->profile.live_buffers,1);
+      if ((uint64_t)c->used>c->profile.peak_bytes) c->profile.peak_bytes=(uint64_t)c->used;
+    }
+  }
+  return status;
+}
 static void free_locked(nml_cl_buffer *b) {
   nml_cl_context *c=b->owner;
   if (b->memory) c->api.release_buffer(b->memory);
-  c->used-=b->count*sizeof(float); --c->refs; free(b);
+  c->used-=b->count*sizeof(float);
+  if (c->profiling && b->count) {
+    profile_add(c,&c->profile.frees,1);
+    --c->profile.live_buffers;
+  }
+  --c->refs; free(b);
 }
 void nml_cl_buffer_release(nml_cl_buffer *b) {
   if (!b) return;
@@ -275,19 +315,31 @@ int nml_cl_upload(nml_cl_context *c,const float *src,size_t count,nml_cl_buffer 
   if (!c || (count && !src)) return fail(err,cap,NML_CL_INVALID,"Invalid upload arguments");
   pthread_mutex_lock(&c->lock); int status=live(c,err,cap); nml_cl_buffer *b=NULL;
   if (!status) status=allocate(c,count,&b,err,cap);
-  if (!status && count) status=native(c->api.write(c->queue,b->memory,1,0,count*sizeof(float),src,0,NULL,NULL),"clEnqueueWriteBuffer",err,cap);
+  if (!status && count) {
+    H event=NULL;
+    I rc=c->api.write(c->queue,b->memory,1,0,count*sizeof(float),src,0,NULL,c->profiling?&event:NULL);
+    profile_command(c,&c->profile.uploads,rc,event,count*sizeof(float));
+    status=native(rc,"clEnqueueWriteBuffer",err,cap);
+  }
   if (status && b) free_locked(b); else *out=b;
   pthread_mutex_unlock(&c->lock); return status;
 }
 int nml_cl_download(nml_cl_buffer *b,float *dst,size_t count,char *err,size_t cap) {
   if (!b || b->count!=count || (count && !dst)) return fail(err,cap,NML_CL_INVALID,"Invalid download arguments");
   nml_cl_context *c=b->owner; pthread_mutex_lock(&c->lock); int status=live(c,err,cap);
-  if (!status && count) status=native(c->api.read(c->queue,b->memory,1,0,count*sizeof(float),dst,0,NULL,NULL),"clEnqueueReadBuffer",err,cap);
+  if (!status && count) {
+    H event=NULL;
+    I rc=c->api.read(c->queue,b->memory,1,0,count*sizeof(float),dst,0,NULL,c->profiling?&event:NULL);
+    profile_command(c,&c->profile.downloads,rc,event,count*sizeof(float));
+    status=native(rc,"clEnqueueReadBuffer",err,cap);
+  }
   pthread_mutex_unlock(&c->lock); return status;
 }
 static int execute(nml_cl_context *c,H kernel,U dim,const size_t *global,const size_t *local,char *err,size_t cap) {
-  I rc=c->api.run(c->queue,kernel,dim,NULL,global,local,0,NULL,NULL);
+  H event=NULL;
+  I rc=c->api.run(c->queue,kernel,dim,NULL,global,local,0,NULL,c->profiling?&event:NULL);
   if (!rc) rc=c->api.finish(c->queue);
+  profile_command(c,&c->profile.kernels,rc,event,0);
   return native(rc,"OpenCL kernel execution",err,cap);
 }
 #define ARG(kernel,index,value) do { if (!rc) rc=c->api.arg(kernel,index,sizeof(value),&(value)); } while(0)
