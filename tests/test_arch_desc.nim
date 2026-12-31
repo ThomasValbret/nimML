@@ -1,5 +1,5 @@
 ## Descripteur d'architecture + loadModel(path) rebuild.
-import std/[os, math, json, tables]
+import std/[os, math, json, tables, tempfiles]
 import nimml
 import nimml/nn/architectures/mlp
 import nimml/nn/architectures/rnn
@@ -97,12 +97,10 @@ block graph_roundtrip:
   let m2 = rebuildFromDesc(desc)
   doAssert not m2.isSequential
   doAssert m2.layers.len == 1
-  # Same topology: forward shapes match
   var xa = zeros([2, 4])
   var xb = zeros([2, 4])
   var ins = {"a": xa, "b": xb}.toTable
   let y1 = forward(m, ins)["output"]
-  # Copy weights
   for i in 0..<m.params.len:
     m2.params[i].copyInto(m.params[i])
   let y2 = forward(m2, ins)["output"]
@@ -133,6 +131,58 @@ block dropout_activation_roundtrip:
   let m2 = loadModel(path)
   cmpParams(m, m2)
   echo "OK dropout+activation"
+
+block pool_descriptors:
+  let x = empty([2,1,7,9])
+  for i in 0..<x.numel: x.basePtr[i] = float32(i mod 37-19)*0.125'f32
+  for mean in [false,true]:
+    let layer: Layer = if mean: avgPool2d(2,3,1,2,"pool")
+                       else: maxPool2d(2,3,1,2,"pool")
+    let desc = describeLayer(layer)
+    let rebuilt = rebuildLayer(desc)
+    doAssert describeLayer(rebuilt) == desc
+    doAssert (rebuilt of AvgPoolLayer) == mean
+    let a = forwardCtx(layer,x)
+    let b = forwardCtx(rebuilt,x)
+    closeT(a.y,b.y,0)
+    let g = ones(a.y.shape)
+    closeT(backwardCtx(layer,a.ctx,g),backwardCtx(rebuilt,b.ctx,g),0)
+    for key in ["kH","kW","sH","sW"]:
+      for bad in [newJNull(),%0,%(-1),%"2",%2.5,%(int64(high(cint))+1)]:
+        let broken = parseJson($desc)
+        broken[key] = bad
+        var rejected = false
+        try: discard rebuildLayer(broken)
+        except ValueError: rejected = true
+        doAssert rejected
+      let missing = parseJson($desc)
+      missing.delete(key)
+      var rejected = false
+      try: discard rebuildLayer(missing)
+      except ValueError: rejected = true
+      doAssert rejected
+  var rejected = false
+  try: discard rebuildLayer(%*{"name":"legacy-without-type"})
+  except ValueError: rejected = true
+  doAssert rejected
+  echo "OK pooling descriptors, adjoints and malformed metadata"
+
+block pooled_sequential_roundtrip:
+  let dir = createTempDir("nimml-arch-pooling-","")
+  defer: removeDir(dir)
+  let m = sequential(conv2d(1,2,1,1,name="conv"),activationLayer("relu","act"),
+                     maxPool2d(2,2,1,2,"max"),avgPool2d(2,2,1,1,"avg"),
+                     flatten("flatten"),dense(8,3,"dense"))
+  let x = empty([2,1,4,7])
+  for i in 0..<x.numel: x.basePtr[i] = float32(i mod 19-9)*0.1'f32
+  for p in m.params: p.fill(0.1'f32)
+  let path = dir / "model.safetensors"
+  saveModel(m,path)
+  let loaded = loadModel(path)
+  doAssert architectureDesc(loaded) == architectureDesc(m)
+  cmpParams(m,loaded)
+  closeT(predict(m,x),predict(loaded,x),0)
+  echo "OK pooled Sequential native checkpoint rebuild"
 
 shutdownPool()
 echo "test_arch_desc: OK"

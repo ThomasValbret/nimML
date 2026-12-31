@@ -71,7 +71,10 @@ No previous committed minibatch is rolled back.
 
 `toCpuModel` and ordinary `saveModel` reconstruct the same built-in pool
 layers and names; a native CPU inference file still requires CHW inputShape
-and an explicit training objective when reimported into OpenCL.
+and an explicit training objective when reimported into OpenCL. The shared
+CPU architecture descriptor now serializes/rebuilds MaxPool and AvgPool;
+it previously could only save a non-rebuildable fallback for these layers.
+This addition is covered by the ordinary CPU architecture regression suite.
 
 ## Topology-safe checkpoints
 
@@ -96,7 +99,7 @@ states plus forward intermediates require extra memory.
 `tests/test_opencl_pooling.nim` checks primitive forward and VJP against
 independent FP64 loops (scatter oracle versus device gather), central finite
 differences, first-maximum ties, signed zero, overlapping/gapped windows,
-255/256/257 output sizes, empty batches and noncontiguous host input.
+input widths 255/256/257, empty batches and noncontiguous host input.
 The extended scalar CNN oracle checks 18 twelve-step trajectories across
 max/average/mixed prefixes, MSE/CE and SGD/Adam/AdamW, every loss/weight/bias/
 moment, a rate change and nonzero-history checkpoint reload. Further checks
