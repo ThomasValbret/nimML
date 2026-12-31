@@ -1,9 +1,9 @@
 ## Optional Sequential <-> OpenCL adapter. Strict built-in layer subset.
-## Independent snapshots; Conv/ReLU prefix, Flatten and Dense/ReLU/linear tail.
+## Independent snapshots; Conv/ReLU/(Pool) prefix, Flatten and Dense tail.
 import std/[math, monotimes, times]
 import ../core/[tensor, autograd]
 import ../nn/[model, layer, parameter]
-import ../nn/layers/[linear, activation, convolution, flatten]
+import ../nn/layers/[linear, activation, convolution, flatten, pooling]
 import ../data/[dataset, dataloader, rng]
 from ../train/fit import History, EvalResult
 import ../io/checkpoint
@@ -13,7 +13,7 @@ export History, EvalResult
 type OpenClModel* = ref object
   engine: OpenClMlp
   owner: OpenClContext
-  widths: seq[int] # Dense tail widths, including Flatten width for a CNN.
+  widths: seq[int]
   modelName: string
   layerNames: seq[string]
   objective: OpenClLossKind
@@ -68,8 +68,7 @@ proc requireRelu(l: Layer) =
 proc toOpenCl*(source: Model; ctx: OpenClContext;
                discardTrainingState=false; optimizer=openClSgd();
                lossKind=oclMse; inputShape: openArray[int]=[]): OpenClModel =
-  ## Weights-only independent snapshot. CNNs require explicit CHW inputShape;
-  ## Dense sources keep the original interface and do not accept image metadata.
+  ## CNN prefix: (Conv ReLU [MaxPool|AvgPool])+ Flatten. Dense sources unchanged.
   require(not ctx.isClosed,"context is nil or closed")
   require(source != nil,"source model is nil")
   require(source.graph == nil,"functional graphs are not supported")
@@ -102,6 +101,25 @@ proc toOpenCl*(source: Model; ctx: OpenClContext;
     require(firstDense+1 < source.layers.len,"Conv must be followed by ReLU")
     requireRelu(source.layers[firstDense+1])
     firstDense += 2
+    if firstDense < source.layers.len:
+      let p = source.layers[firstDense]
+      let isMax = exactType(p,MaxPoolLayer())
+      let isMean = exactType(p,AvgPoolLayer())
+      if isMax or isMean:
+        require(p.params.len == 0 and p.grads.len == 0 and p.parameters.len == 0,
+                "pooling must be parameter-free")
+        var config: OpenClPool2dConfig
+        if isMax:
+          let mp = MaxPoolLayer(p)
+          require(mp.sH > 0 and mp.sW > 0,"invalid stored MaxPool stride")
+          config = openClPool2dConfig(mp.kH,mp.kW,mp.sH,mp.sW,oclMaxPool)
+        else:
+          let ap = AvgPoolLayer(p)
+          require(ap.sH > 0 and ap.sW > 0,"invalid stored AvgPool stride")
+          config = openClPool2dConfig(ap.kH,ap.kW,ap.sH,ap.sW,oclAvgPool)
+        cnn.layers[^1].pooling = true
+        cnn.layers[^1].pool = config
+        inc firstDense
   if cnn.layers.len > 0:
     require(inputShape.len == 3,"CNN requires inputShape=[channels,height,width]")
     for i in 0..<3: cnn.inputShape[i] = inputShape[i]
@@ -179,25 +197,37 @@ proc toCpuModel*(m: OpenClModel): Model =
   let params = parametersToCpu(m.engine)
   result = sequential(m.modelName)
   let nc = m.cnn.layers.len
+  var cursor = 0
   for i in 0..<nc:
     let stage = m.cnn.layers[i]
     let w = params.weights[i]
     let bias = params.biases[i]
-    let l = ConvLayer(name:m.layerNames[2*i],training:false,
+    let l = ConvLayer(name:m.layerNames[cursor],training:false,
       W:w,b:bias,inC:stage.weightShape[1],outC:stage.weightShape[0],
       kH:stage.weightShape[2],kW:stage.weightShape[3],
       sH:stage.config.strideH,sW:stage.config.strideW,
       pH:stage.config.paddingH,pW:stage.config.paddingW,kernel:ckAuto,is1d:false,
       params: @[w,bias],grads: @[zeros(w.shape),zeros(bias.shape)])
     result.add(l)
-    let act = activationLayer("relu",m.layerNames[2*i+1])
+    let act = activationLayer("relu",m.layerNames[cursor+1])
     act.training = false
     result.add(act)
-  let offset = if nc == 0: 0 else: 2*nc+1
+    cursor += 2
+    if stage.pooling:
+      let p = stage.pool
+      let layer: Layer = if p.kind == oclMaxPool:
+        maxPool2d(p.kernelH,p.kernelW,p.strideH,p.strideW,m.layerNames[cursor])
+      else:
+        avgPool2d(p.kernelH,p.kernelW,p.strideH,p.strideW,m.layerNames[cursor])
+      layer.training = false
+      result.add(layer)
+      inc cursor
   if nc > 0:
-    let f = flatten(m.layerNames[2*nc])
+    let f = flatten(m.layerNames[cursor])
     f.training = false
     result.add(f)
+    inc cursor
+  let offset = cursor
   for i in nc..<params.weights.len:
     let w = params.weights[i]
     let bias = params.biases[i]
@@ -218,7 +248,6 @@ proc saveModel*(m: OpenClModel; path: string) =
 proc loadOpenClModel*(ctx: OpenClContext; path: string;
                       optimizer=openClSgd(); lossKind=oclMse;
                       inputShape: openArray[int]=[]): OpenClModel =
-  ## Inference files have no fixed image shape: CNN callers supply CHW again.
   toOpenCl(checkpoint.loadModel(path),ctx,optimizer=optimizer,lossKind=lossKind,
            inputShape=inputShape)
 

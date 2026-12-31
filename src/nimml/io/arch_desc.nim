@@ -10,10 +10,23 @@ import ../nn/architectures/mlp
 import ../nn/architectures/rnn
 import ../nn/architectures/cnn
 import ../nn/architectures/transformer/[blocks, models]
-import ../nn/layers/[position, feedforward, sequence_norm, rope, convolution, flatten, sequence_linear]
+import ../nn/layers/[position, feedforward, sequence_norm, rope, convolution, flatten, sequence_linear, pooling]
 
 proc checkArch(ok: bool, msg: string) =
   if not ok: raise newException(ValueError, msg)
+
+proc poolDesc(kind,name: string; kh,kw,sh,sw: int): JsonNode =
+  for d in [kh,kw,sh,sw]:
+    checkArch(d > 0 and d <= int(high(cint)), "invalid pooling descriptor geometry")
+  %*{"type":kind,"kH":kh,"kW":kw,"sH":sh,"sW":sw,"name":name}
+
+proc poolGeometry(node: JsonNode): array[4,int] =
+  for i,key in ["kH","kW","sH","sW"]:
+    checkArch(node.hasKey(key) and node[key].kind == JInt,
+              "pooling descriptor requires integer " & key)
+    let value = node[key].getBiggestInt()
+    checkArch(value > 0 and value <= int64(high(cint)), "invalid pooling " & key)
+    result[i] = int(value)
 
 proc denseActName(a: DenseAct): string =
   case a
@@ -154,6 +167,12 @@ proc describeLayer*(l: Layer): JsonNode =
       "is1d":c.is1d,"kernel": $c.kernel,"name":c.name}
   if l of FlattenLayer:
     return %*{"type":"flatten","name":l.name}
+  if l of MaxPoolLayer:
+    let p = MaxPoolLayer(l)
+    return poolDesc("maxPool2d",p.name,p.kH,p.kW,p.sH,p.sW)
+  if l of AvgPoolLayer:
+    let p = AvgPoolLayer(l)
+    return poolDesc("avgPool2d",p.name,p.kH,p.kW,p.sH,p.sW)
   if l of SeqLinearLayer and not (l of TiedLmHeadLayer):
     let s=SeqLinearLayer(l)
     return %*{"type":"seqLinear","in":s.inF,"out":s.outF,"name":s.name}
@@ -226,6 +245,8 @@ proc describeLayer*(l: Layer): JsonNode =
     " (type runtime non supporté par arch_desc)")
 
 proc rebuildLayer*(node: JsonNode): Layer =
+  checkArch(node != nil and node.kind == JObject and node.hasKey("type") and
+    node["type"].kind == JString, "layer descriptor requires a string type")
   let t = node["type"].getStr()
   let name = if node.hasKey("name"): node["name"].getStr() else: ""
   case t
@@ -256,6 +277,10 @@ proc rebuildLayer*(node: JsonNode): Layer =
         node["kW"].getInt(),node["sH"].getInt(),node["sW"].getInt(),
         node["pH"].getInt(),node["pW"].getInt(),name,kernel))
   of "flatten": Layer(flatten(name))
+  of "maxPool2d", "avgPool2d":
+    let p = poolGeometry(node)
+    if t == "maxPool2d": Layer(maxPool2d(p[0],p[1],p[2],p[3],name))
+    else: Layer(avgPool2d(p[0],p[1],p[2],p[3],name))
   of "seqLinear": Layer(seqLinear(node["in"].getInt(),node["out"].getInt(),name))
   of "activation":
     Layer(activationLayer(node["act"].getStr(), name))

@@ -1,5 +1,5 @@
-## Shared resident engine. A CNN adds a Conv/ReLU prefix and one Flatten;
-## all Dense and Conv parameters use the SAME candidate/commit transaction.
+## Shared resident engine: Conv/ReLU/(Pool) prefix, Flatten and Dense tail.
+## All trainable parameters use the SAME candidate/commit transaction.
 type
   OpenClAdamState = object
     mw,vw,mb,vb: seq[OpenClTensor]
@@ -40,8 +40,6 @@ proc requireModel(model: OpenClMlp) =
 
 proc newOpenClMlp*(ctx: OpenClContext; weights,biases: openArray[Tensor];
                    optimizer=openClSgd(); cnn=OpenClCnnSpec()): OpenClMlp =
-  ## Historical Dense path is unchanged when cnn is empty. Optional convolution
-  ## stages are followed by ReLU, then Flatten and Dense (ReLU Dense)*.
   requireContext(ctx)
   validateOptimizer(optimizer)
   validateNetworkParameters(weights,biases,cnn)
@@ -103,6 +101,9 @@ proc predict*(model: OpenClMlp; x: OpenClTensor): OpenClTensor =
         intermediates.add(current)
       current=layerForward(model,i,current)
       intermediates.add(current)
+      if i < model.cnn.layers.len and model.cnn.layers[i].pooling:
+        current=pool2d(current,model.cnn.layers[i].pool)
+        intermediates.add(current)
     result=current
   finally:
     for value in intermediates:
@@ -113,8 +114,7 @@ proc oldMoment(values: seq[OpenClTensor]; i: int): OpenClTensor =
 
 proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
                 learningRate=0.01'f32; lossKind=oclMse): float32 =
-  ## Every Conv and Dense candidate commits together. Only scalar loss/finite
-  ## flags cross to CPU; recovery never exposes a partially updated network.
+  ## Every Conv and Dense candidate commits together. Pooling has no parameters.
   requireInput(model,x)
   requirePair(x,target)
   let columns = model.weightsDev[^1].dims[1]
@@ -128,13 +128,14 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
   requireFinite(x)
   requireFinite(target)
   var inputs,outputs,temporaries: seq[OpenClTensor]
+  var spatial = newSeq[OpenClTensor](model.cnn.layers.len)
   var nextWeights = newSeq[OpenClTensor](model.weightsDev.len)
   var nextBiases = newSeq[OpenClTensor](model.biasesDev.len)
   var nextAdam: OpenClAdamState
   if model.optimizer.kind != oclSgd:
     nextAdam=OpenClAdamState(mw:newSeq[OpenClTensor](model.weightsDev.len),
       vw:newSeq[OpenClTensor](model.weightsDev.len),
-      mb:newSeq[OpenClTensor](model.biasesDev.len),vb:newSeq[OpenClTensor](model.biasesDev.len))
+      mb:newSeq[OpenClTensor](model.weightsDev.len),vb:newSeq[OpenClTensor](model.weightsDev.len))
   var committed=false
   try:
     var current=x
@@ -144,9 +145,14 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
         temporaries.add(current)
       inputs.add(current)
       current=layerForward(model,i,current)
-      outputs.add(current)
+      outputs.add(current) # post-ReLU, BEFORE the optional pooling
       temporaries.add(current)
       requireFinite(current)
+      if i < model.cnn.layers.len:
+        if model.cnn.layers[i].pooling:
+          current=pool2d(current,model.cnn.layers[i].pool)
+          temporaries.add(current)
+        spatial[i]=current
     let loss = if lossKind == oclMse: mseLoss(current,target)
                else: sparseCrossEntropyLoss(current,target)
     temporaries.add(loss)
@@ -160,7 +166,10 @@ proc trainStep*(model: OpenClMlp; x,target: OpenClTensor;
       var grad: OpenClDenseGrads
       if i < model.cnn.layers.len:
         if i == model.cnn.layers.high:
-          upstream=reshapeCopy(upstream,outputs[i].dims)
+          upstream=reshapeCopy(upstream,spatial[i].dims)
+          temporaries.add(upstream)
+        if model.cnn.layers[i].pooling:
+          upstream=pool2dBackward(outputs[i],upstream,model.cnn.layers[i].pool)
           temporaries.add(upstream)
         let cg=conv2dBackward(inputs[i],model.weightsDev[i],upstream,
                              model.cnn.layers[i].config,activation=outputs[i])

@@ -1,17 +1,24 @@
-## Included after convolution primitives. Value-only CNN prefix description.
-## Dense widths remain separate; no device handles or mutable CPU layers here.
+## Value-only CNN prefix. Optional pooling follows each Conv/ReLU stage.
+include ./opencl_pooling
+
 type
   OpenClConvStage* = object
-    weightShape*: array[4,int] # OIHW
+    weightShape*: array[4,int]
     config*: OpenClConv2dConfig
+    pooling*: bool
+    pool*: OpenClPool2dConfig
   OpenClCnnSpec* = object
-    inputShape*: array[3,int] # CHW; all zero for the historical Dense-only path.
+    inputShape*: array[3,int]
     layers*: seq[OpenClConvStage]
 
 proc copyCnnSpec*(spec: OpenClCnnSpec): OpenClCnnSpec =
   result.inputShape = spec.inputShape
   result.layers = newSeq[OpenClConvStage](spec.layers.len)
   for i,stage in spec.layers: result.layers[i] = stage
+
+proc cnnPoolCount*(spec: OpenClCnnSpec): int =
+  for stage in spec.layers:
+    if stage.pooling: inc result
 
 proc validateCnnSpec*(spec: OpenClCnnSpec; flattenedWidth: int) =
   if spec.layers.len == 0:
@@ -25,11 +32,13 @@ proc validateCnnSpec*(spec: OpenClCnnSpec; flattenedWidth: int) =
     if d <= 0 or d > int(high(cint)):
       raise newException(OpenClError,"CNN input must be positive CHW int32 geometry")
   for stage in spec.layers:
-    # The current CPU ConvLayer cannot represent groups or dilation. Keep the
-    # model/export/checkpoint contract narrower than the low-level primitive.
     if stage.config.groups != 1 or stage.config.dilationH != 1 or stage.config.dilationW != 1:
       raise newException(OpenClError,"CNN model bridge requires groups=1 and unit dilation")
     shape = conv2dOutputShape(shape,stage.weightShape,stage.config)
+    if stage.pooling:
+      shape = pool2dOutputShape(shape,stage.pool)
+    elif stage.pool != OpenClPool2dConfig():
+      raise newException(OpenClError,"Inactive pooling must have canonical empty metadata")
   let width = checkedCount(shape)
   if width > int(high(cint)) or width != flattenedWidth:
     raise newException(OpenClError,"CNN Flatten width does not match the first Dense layer")
