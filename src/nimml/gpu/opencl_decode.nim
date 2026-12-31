@@ -136,10 +136,9 @@ proc resetKvCache*(c: OpenClKvCache) =
   requireCache(c)
   c.committed=0
 
-proc appendAndAttend*(c: OpenClKvCache; q,k,v: OpenClTensor): OpenClTensor =
-  ## Q/K/V projected (and rotated if appropriate) for the SAME nonempty chunk.
-  ## Append K/V in-place only beyond committed length; attend over prefix+chunk.
-  ## Publish the new length only after successful result finitude check.
+proc stageKvAttention(c: OpenClKvCache; q,k,v: OpenClTensor): OpenClTensor =
+  ## Private staging: writes only the uncommitted suffix, never advances
+  ## committed. The caller must exclusively own the cache across the step.
   requireCache(c)
   var spec=attentionSpec(q,k,v,true,0)
   let tokens=q.dims[2]
@@ -158,10 +157,14 @@ proc appendAndAttend*(c: OpenClKvCache; q,k,v: OpenClTensor): OpenClTensor =
       addr spec,cint(c.capacity),addr result.native,addr error[0],
       csize_t(error.len)),error)
     requireFinite(result)
-    c.committed=next
   except:
     close(result)
     raise
+
+proc appendAndAttend*(c: OpenClKvCache; q,k,v: OpenClTensor): OpenClTensor =
+  ## Same projected chunk for Q/K/V. Advance only after successful staging.
+  result=stageKvAttention(c,q,k,v)
+  c.committed+=q.dims[2]
 
 proc kvCacheSnapshot*(c: OpenClKvCache): tuple[key,value: OpenClTensor] =
   ## Independent, compact DEVICE snapshot of committed prefix, not live views.

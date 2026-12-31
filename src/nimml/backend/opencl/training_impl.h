@@ -51,3 +51,4 @@ int nml_cl_train(nml_cl_buffer *a,nml_cl_buffer *b,int op,int rows,int cols,
 #include "normalization_impl.h"
 #include "attention_impl.h"
 #include "decode_impl.h"
+#include "decoder_impl.h"

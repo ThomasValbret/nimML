@@ -38,3 +38,4 @@
 #include "normalization_kernels.h"
 #include "attention_kernels.h"
 #include "decode_kernels.h"
+#include "decoder_kernels.h"
