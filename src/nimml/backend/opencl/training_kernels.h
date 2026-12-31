@@ -36,3 +36,4 @@
 #include "pooling_kernels.h"
 #include "finite_group_kernels.h"
 #include "normalization_kernels.h"
+#include "attention_kernels.h"
