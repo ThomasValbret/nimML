@@ -10,6 +10,8 @@ on:
       - 'tests/test_opencl_profile_contract.nim'
       - 'tests/test_opencl_profile_bridge.c'
       - 'tests/test_opencl_finite_bridge.c'
+      - 'tests/test_opencl_cache_bridge.c'
+      - 'tools/ci/test_opencl_cache_bridge.sh'
       - 'tools/ci/test_opencl_finite_bridge.sh'
       - 'tests/support/opencl*mock.c'
       - 'tools/ci/test_opencl_profile_bridge.sh'
@@ -39,6 +41,8 @@ jobs:
         run: bash tools/ci/test_opencl_profile_bridge.sh
       - name: Grouped validation allocation and cached kernel ownership (non-computing mock)
         run: bash tools/ci/test_opencl_finite_bridge.sh
+      - name: Buffer cache ownership, budgets and driver failure paths (non-computing mock)
+        run: bash tools/ci/test_opencl_cache_bridge.sh
       - name: Profile validity and optional import without opening a runtime
         run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_profile_contract tests/test_opencl_profile_contract.nim
       - name: Install PoCL CPU (not physical GPU qualification)
@@ -59,6 +63,7 @@ jobs:
         run: |
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_opencl_profile tools/bench_opencl_profile.nim
           build/bench_opencl_profile build/opencl-profile-measurements.json --cpu-test
+          build/bench_opencl_profile build/opencl-profile-cache-measurements.json --cpu-test --cache
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -85,6 +90,7 @@ jobs:
           nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_profiling tests/test_opencl_profiling.nim
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/bench_opencl_profile tools/bench_opencl_profile.nim
           build/bench_opencl_profile build/opencl-profile-measurements-gpu.json
+          build/bench_opencl_profile build/opencl-profile-cache-measurements-gpu.json --cache
       - uses: actions/upload-artifact@v4
         if: always()
         with:
