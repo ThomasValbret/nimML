@@ -179,3 +179,4 @@ include ./opencl_profiling
 include ./opencl_buffer_cache
 include ./opencl_normalization
 include ./opencl_attention
+include ./opencl_decode

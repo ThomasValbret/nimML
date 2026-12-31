@@ -40,7 +40,7 @@ static H attn_kernel(nml_cl_context *c,int *status,char *err,size_t cap) {
 static int attn_run(nml_cl_context *c,H kernel,nml_cl_buffer *q,nml_cl_buffer *k,
     nml_cl_buffer *v,nml_cl_buffer *g,nml_cl_buffer *stats,nml_cl_buffer *delta,
     nml_cl_buffer *a,nml_cl_buffer *b,const nml_cl_attention_spec *s,
-    size_t qr,size_t kr,int op,char *err,size_t cap) {
+    size_t qr,size_t kr,int key_stride,int op,char *err,size_t cap) {
   I rc=0,hq=s->query_heads,hkv=s->kv_heads,tq=s->queries,tk=s->keys,d=s->width,
     causal=s->causal,offset=s->query_offset,operation=op;
   UL qrows=qr,krows=kr;
@@ -53,6 +53,7 @@ static int attn_run(nml_cl_context *c,H kernel,nml_cl_buffer *q,nml_cl_buffer *k
   ARG(kernel,10,hq); ARG(kernel,11,hkv); ARG(kernel,12,tq); ARG(kernel,13,tk);
   ARG(kernel,14,d); ARG(kernel,15,causal); ARG(kernel,16,offset);
   ARG(kernel,17,scale); ARG(kernel,18,operation);
+  I stride=key_stride; ARG(kernel,19,stride);
   int status=native(rc,"clSetKernelArg(attention)",err,cap);
   size_t global=op==3?kr:qr;
   return status?status:execute(c,kernel,1,&global,NULL,err,cap);
@@ -77,8 +78,8 @@ int nml_cl_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
   if(!status && qr) status=allocate(c,2*qr,&stats,err,cap);
   if(!status && qr) {
     kernel=attn_kernel(c,&status,err,cap);
-    if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,NULL,NULL,s,qr,kr,0,err,cap);
-    if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,y,NULL,s,qr,kr,1,err,cap);
+    if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,NULL,NULL,s,qr,kr,s->keys,0,err,cap);
+    if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,y,NULL,s,qr,kr,s->keys,1,err,cap);
   }
   if(kernel) c->api.release_kernel(kernel);
   if(stats) free_locked(stats);
@@ -104,9 +105,9 @@ int nml_cl_attention_backward(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v
   if(!status && qr) status=allocate(c,qr,&delta,err,cap);
   if(!status && qr) {
     kernel=attn_kernel(c,&status,err,cap);
-    if(!status) status=attn_run(c,kernel,q,k,v,g,stats,delta,NULL,NULL,s,qr,kr,0,err,cap);
-    if(!status) status=attn_run(c,kernel,q,k,v,g,stats,delta,dq,NULL,s,qr,kr,2,err,cap);
-    if(!status) status=attn_run(c,kernel,q,k,v,g,stats,delta,dk,dv,s,qr,kr,3,err,cap);
+    if(!status) status=attn_run(c,kernel,q,k,v,g,stats,delta,NULL,NULL,s,qr,kr,s->keys,0,err,cap);
+    if(!status) status=attn_run(c,kernel,q,k,v,g,stats,delta,dq,NULL,s,qr,kr,s->keys,2,err,cap);
+    if(!status) status=attn_run(c,kernel,q,k,v,g,stats,delta,dk,dv,s,qr,kr,s->keys,3,err,cap);
   } else if(!status) {
     /* Empty query rows can have nonempty KV; fully initialize both outputs. */
     status=attn_zero(c,dk,err,cap);

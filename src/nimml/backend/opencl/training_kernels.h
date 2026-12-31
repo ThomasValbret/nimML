@@ -37,3 +37,4 @@
 #include "finite_group_kernels.h"
 #include "normalization_kernels.h"
 #include "attention_kernels.h"
+#include "decode_kernels.h"

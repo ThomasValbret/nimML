@@ -1,0 +1,77 @@
+name: OpenCL decode qualification
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/gpu.nim'
+      - 'src/nimml/gpu/**'
+      - 'src/nimml/backend/opencl/**'
+      - 'src/nimml/core/**'
+      - 'tests/test_opencl_decode.nim'
+      - 'tests/test_opencl_decode_bridge.c'
+      - 'tests/support/opencl*mock.c'
+      - 'tools/ci/test_opencl_decode_bridge.sh'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+      - '.github/workflows/opencl-decode.yml'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Also run on a configured physical OpenCL GPU runner'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pocl-decode:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      NIMML_OPENCL_TEST_DEVICE: cpu
+      POCL_MAX_PTHREAD_COUNT: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Native decode ownership and fault injection (non-computing mock)
+        run: bash tools/ci/test_opencl_decode_bridge.sh
+      - name: Install PoCL CPU (not physical GPU qualification)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+          mkdir -p build
+          clinfo > build/opencl-decode-device.txt
+      - name: RoPE FP64 and chunked/full KV parity, budgets and rollback
+        env:
+          NIMML_OPENCL_DECODE_REPORT: build/opencl-decode-cpu.json
+        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_decode tests/test_opencl_decode.nim
+      - name: Same suite with bounds and overflow checks
+        env:
+          NIMML_OPENCL_DECODE_REPORT: build/opencl-decode-bounds.json
+        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_decode_bounds tests/test_opencl_decode.nim
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-decode-cpu-${{ github.run_attempt }}
+          path: build/opencl-decode-*
+          if-no-files-found: warn
+  gpu-decode:
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    runs-on: [self-hosted, linux, gpu, opencl]
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Require actual GPU for decode qualification
+        env:
+          NIMML_OPENCL_TEST_DEVICE: gpu
+          NIMML_OPENCL_DECODE_REPORT: build/opencl-decode-gpu.json
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_decode tests/test_opencl_decode.nim
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-decode-hardware-${{ github.run_attempt }}
+          path: build/opencl-decode-gpu.json
+          if-no-files-found: warn

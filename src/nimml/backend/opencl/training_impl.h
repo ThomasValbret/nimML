@@ -50,3 +50,4 @@ int nml_cl_train(nml_cl_buffer *a,nml_cl_buffer *b,int op,int rows,int cols,
 #include "finite_group_impl.h"
 #include "normalization_impl.h"
 #include "attention_impl.h"
+#include "decode_impl.h"
