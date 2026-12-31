@@ -63,11 +63,10 @@ proc rejectRopeScaling(node: JsonNode) =
   raise newException(ValueError,
     "llama: rope_scaling non supporté (attendu null/absent)")
 
-proc loadLlamaConfigJson*(path: string): LlamaConfig =
-  ## Lit un `config.json` HF Llama (champs utilisés seulement).
-  trCheck(fileExists(path), "llama config missing: " & path)
-  let root = parseJson(readFile(path))
-  trCheck(root.kind == JObject, "llama config object")
+proc parseLlamaConfig*(root: JsonNode): LlamaConfig =
+  ## Shared CPU/GPU config conversion. The GPU adapter applies its own
+  ## stricter supported-field validation before calling this parser.
+  trCheck(root != nil and root.kind == JObject, "llama config object")
   if root.hasKey("model_type"):
     trCheck(root["model_type"].kind == JString and
             root["model_type"].getStr() == "llama", "model_type != llama")
@@ -119,6 +118,11 @@ proc loadLlamaConfigJson*(path: string): LlamaConfig =
                        rmsNormEps = eps, ropeTheta = theta, hiddenAct = act,
                        tieWordEmbeddings = tie)
   validateLlamaConfig(result)
+
+proc loadLlamaConfigJson*(path: string): LlamaConfig =
+  ## Lit un `config.json` HF Llama (champs utilisés seulement).
+  trCheck(fileExists(path), "llama config missing: " & path)
+  parseLlamaConfig(parseJson(readFile(path)))
 
 proc llamaTransformerConfig*(c: LlamaConfig): TransformerConfig =
   ## Config blocs : pre-norm Llama, RMSNorm, SwiGLU, RoPE NeoX, GQA.

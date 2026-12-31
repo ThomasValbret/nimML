@@ -1,0 +1,106 @@
+name: OpenCL Llama import and generation reference
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/gpu.nim'
+      - 'src/nimml/gpu/**'
+      - 'src/nimml/backend/opencl/**'
+      - 'src/nimml/io/**'
+      - 'src/nimml/core/**'
+      - 'tests/test_opencl_llama_import.nim'
+      - 'tests/test_opencl_decoder_bridge.c'
+      - 'tests/support/opencl*mock.c'
+      - 'tools/ci/test_opencl_decoder_bridge.sh'
+      - 'tools/opencl_llama_reference.*'
+      - 'tools/opencl_llama_requirements.txt'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+      - '.github/workflows/opencl-llama-reference.yml'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Also qualify an already configured physical OpenCL GPU runner (Python reference stack required)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  pocl-llama:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 22
+    env:
+      NIMML_OPENCL_TEST_DEVICE: cpu
+      POCL_MAX_PTHREAD_COUNT: '2'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Native decoder and greedy failure ownership (non-computing mock)
+        run: bash tools/ci/test_opencl_decoder_bridge.sh
+      - name: Install PoCL CPU (not physical GPU qualification)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+          mkdir -p build
+          clinfo > build/opencl-llama-device.txt
+      - name: Strict local config and weights, tied mapping, greedy and cleanup
+        env:
+          NIMML_OPENCL_LLAMA_REPORT: build/opencl-llama-tests.json
+        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_llama_import tests/test_opencl_llama_import.nim
+      - name: Same suite with bounds and overflow checks
+        env:
+          NIMML_OPENCL_LLAMA_REPORT: build/opencl-llama-bounds.json
+        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_llama_bounds tests/test_opencl_llama_import.nim
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: tools/opencl_llama_requirements.txt
+      - name: Install pinned external CPU reference stack
+        run: |
+          python -m pip install -r tools/opencl_llama_requirements.txt
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip freeze > build/opencl-llama-versions.txt
+      - name: Reload actual Transformers checkpoints and compare full/cached greedy logits
+        run: |
+          nim c --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/opencl_llama_reference tools/opencl_llama_reference.nim
+          python tools/opencl_llama_reference.py --worker build/opencl_llama_reference --output build/opencl-llama-reference
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-llama-cpu-${{ github.run_attempt }}
+          path: build/opencl-llama-*
+          if-no-files-found: warn
+  gpu-llama:
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware
+    runs-on: [self-hosted, linux, gpu, opencl]
+    timeout-minutes: 22
+    env:
+      NIMML_OPENCL_TEST_DEVICE: gpu
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Require actual GPU for Llama import and generation
+        env:
+          NIMML_OPENCL_LLAMA_REPORT: build/opencl-llama-gpu-tests.json
+        run: |
+          mkdir -p build
+          nim c -r --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/test_opencl_llama_import tests/test_opencl_llama_import.nim
+          python -c "import torch, transformers, safetensors, numpy; assert torch.__version__.split('+')[0]=='2.8.0' and transformers.__version__=='4.55.4' and safetensors.__version__=='0.6.2' and numpy.__version__=='2.3.5'"
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release --passC:-O3 --passL:-lm -o:build/opencl_llama_reference tools/opencl_llama_reference.nim
+          python tools/opencl_llama_reference.py --worker build/opencl_llama_reference --output build/opencl-llama-gpu-reference
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: opencl-llama-hardware-${{ github.run_attempt }}
+          path: build/opencl-llama-gpu-*
+          if-no-files-found: warn

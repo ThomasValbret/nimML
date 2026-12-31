@@ -21,6 +21,7 @@ static nml_cl_buffer *upload(nml_cl_context *c,float *data,size_t count) {
 #define UNPACK() nml_cl_head_layout(x,2,2,3,2,1,&y,err,sizeof(err))
 #define GATE() nml_cl_swiglu(x,u,&y,err,sizeof(err))
 #define EMBED() nml_cl_embedding(ids,w,5,6,&y,err,sizeof(err))
+#define GREEDY() nml_cl_greedy_last(x,2,2,6,&y,err,sizeof(err))
 int main(int argc,char **argv) {
   assert(argc==2);
   void *stub=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); assert(stub);
@@ -37,6 +38,7 @@ int main(int argc,char **argv) {
       assert(UNPACK()==NML_CL_MEMORY && !y);
       assert(GATE()==NML_CL_MEMORY && !y);
       assert(EMBED()==NML_CL_MEMORY && !y);
+      assert(GREEDY()==NML_CL_MEMORY && !y);
     } else {
       const char *faults[]={"NIMML_MOCK_ARG_FAIL","NIMML_MOCK_ALLOC_FAIL",
         "NIMML_MOCK_RUN_FAIL","NIMML_MOCK_DECODER_CREATE_FAIL"};
@@ -46,6 +48,7 @@ int main(int argc,char **argv) {
         assert(UNPACK()!=0 && !y);
         assert(GATE()!=0 && !y);
         assert(EMBED()!=0 && !y);
+        assert(GREEDY()!=0 && !y);
         unsetenv(faults[i]);
         assert(nml_cl_used(c)==used && live_count()==before);
       }
@@ -57,6 +60,9 @@ int main(int argc,char **argv) {
       assert(nml_cl_embedding(ids,w,16777217,6,&y,err,sizeof(err))==NML_CL_INVALID);
       assert(nml_cl_embedding(ids,w,5,5,&y,err,sizeof(err))==NML_CL_INVALID);
       assert(nml_cl_swiglu(x,ids,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_greedy_last(x,2,0,6,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_greedy_last(x,2,2,5,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_greedy_last(x,1,1,16777217,&y,err,sizeof(err))==NML_CL_INVALID);
       nml_cl_context *other=openctx(argv[1],0);
       nml_cl_buffer *foreign=upload(other,host,24);
       assert(nml_cl_swiglu(x,foreign,&y,err,sizeof(err))==NML_CL_INVALID);
@@ -66,6 +72,7 @@ int main(int argc,char **argv) {
       assert(UNPACK()==0 && y); nml_cl_buffer_release(y); y=NULL;
       assert(GATE()==0 && y); nml_cl_buffer_release(y); y=NULL;
       assert(EMBED()==0 && y); nml_cl_buffer_release(y); y=NULL;
+      assert(GREEDY()==0 && y); nml_cl_buffer_release(y); y=NULL;
       nml_cl_buffer *empty=upload(c,NULL,0);
       assert(nml_cl_head_layout(empty,0,2,3,2,0,&y,err,sizeof(err))==0 && y);
       nml_cl_buffer_release(y); y=NULL;
@@ -79,6 +86,7 @@ int main(int argc,char **argv) {
       assert(PACK()==NML_CL_INVALID && !y);
       assert(GATE()==NML_CL_INVALID && !y);
       assert(EMBED()==NML_CL_INVALID && !y);
+      assert(GREEDY()==NML_CL_INVALID && !y);
     }
     assert(nml_cl_used(c)==used && live_count()==before);
     nml_cl_release(c);

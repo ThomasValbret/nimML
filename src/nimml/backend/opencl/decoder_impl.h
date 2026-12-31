@@ -77,3 +77,29 @@ int nml_cl_embedding(nml_cl_buffer *ids,nml_cl_buffer *weight,int vocab,int widt
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
+
+int nml_cl_greedy_last(nml_cl_buffer *x,int batch,int tokens,int vocab,
+    nml_cl_buffer **out,char *err,size_t cap) {
+  if(!out) return fail(err,cap,NML_CL_INVALID,"Nil greedy output");
+  *out=NULL; size_t rows=0,count=0;
+  if(!x || batch<=0 || tokens<=0 || vocab<=0 || vocab>16777216 ||
+     !attn_count(batch,1,tokens,vocab,&rows,&count) || x->count!=count)
+    return fail(err,cap,NML_CL_INVALID,"Invalid greedy logits geometry");
+  nml_cl_context *c=x->owner;
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap); nml_cl_buffer *y=NULL; H kernel=NULL;
+  if(!status) status=allocate(c,(size_t)batch,&y,err,cap);
+  if(!status) {
+    kernel=decode_kernel(c,"decoder_greedy_last",&status,err,cap);
+    if(!status) {
+      I rc=0,b=batch,t=tokens,v=vocab; size_t global=(size_t)batch;
+      ARG(kernel,0,x->memory); ARG(kernel,1,y->memory); ARG(kernel,2,b);
+      ARG(kernel,3,t); ARG(kernel,4,v);
+      status=native(rc,"clSetKernelArg(greedy)",err,cap);
+      if(!status) status=execute(c,kernel,1,&global,NULL,err,cap);
+    }
+  }
+  if(kernel) c->api.release_kernel(kernel);
+  if(status && y) free_locked(y); else *out=y;
+  pthread_mutex_unlock(&c->lock); return status;
+}

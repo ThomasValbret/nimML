@@ -11,4 +11,7 @@ int nml_cl_swiglu(nml_cl_buffer *gate,nml_cl_buffer *up,
  * Invalid IDs produce a NaN row, verified by the Nim wrapper. */
 int nml_cl_embedding(nml_cl_buffer *ids,nml_cl_buffer *weight,int vocab,int width,
     nml_cl_buffer **out,char *err,size_t cap);
+/* Select smallest argmax in each final-token row, [B,T,V] -> [B,1]. */
+int nml_cl_greedy_last(nml_cl_buffer *x,int batch,int tokens,int vocab,
+    nml_cl_buffer **out,char *err,size_t cap);
 #endif
