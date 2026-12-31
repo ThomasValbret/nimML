@@ -7,6 +7,7 @@ on:
       - 'src/nimml/backend/opencl/**'
       - 'src/nimml/core/**'
       - 'tests/test_opencl_profiling.nim'
+      - 'tests/test_opencl_profile_contract.nim'
       - 'tests/test_opencl_profile_bridge.c'
       - 'tests/support/opencl*mock.c'
       - 'tools/ci/test_opencl_profile_bridge.sh'
@@ -34,6 +35,8 @@ jobs:
       - uses: ./.github/actions/nim-x86-toolchain
       - name: Events, failure accounting and disabled compatibility (non-computing mock)
         run: bash tools/ci/test_opencl_profile_bridge.sh
+      - name: Profile validity and optional import without opening a runtime
+        run: nim c -r --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm -o:build/test_opencl_profile_contract tests/test_opencl_profile_contract.nim
       - name: Install PoCL CPU (not physical GPU qualification)
         run: |
           sudo apt-get update

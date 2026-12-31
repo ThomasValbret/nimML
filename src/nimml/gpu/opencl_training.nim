@@ -98,7 +98,7 @@ proc checkRate(rate: float32) =
 
 include ./opencl_optimizer
 
-proc sgdCandidate*(value,gradient: OpenClTensor; learningRate=0.01'f32): OpenClTensor =
+proc sgdCandidate*(value,gradient: OpenClTensor; learningRate: float32): OpenClTensor =
   ## Pure operation: value - learningRate*gradient, no in-place mutation.
   sameShape(value,gradient)
   checkRate(learningRate)
