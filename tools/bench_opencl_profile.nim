@@ -1,0 +1,126 @@
+## Diagnostic scoped timings, not a CPU/GPU speed comparison.
+## Usage: bench_opencl_profile OUTPUT.json [--cpu-test]
+import std/[os,json,monotimes,times,algorithm]
+import nimml
+import nimml/gpu
+
+proc source(): Model =
+  result=sequential(conv2d(1,4,3,3,pH=1,pW=1),activationLayer("relu"),maxPool2d(2,2),
+    conv2d(4,4,1,1),activationLayer("relu"),avgPool2d(2,2),flatten(),dense(16,10))
+  for i,p in result.params:
+    for j in 0..<p.numel:
+      p.basePtr[j]=if p.shape.len==1: 0.1'f32 else: float32((j+i) mod 17-8)*0.02'f32
+
+proc appendBits(signature: var seq[uint32]; t: Tensor) =
+  let c=t.contiguous
+  for i in 0..<t.numel: signature.add(cast[uint32](c.basePtr[i]))
+
+proc measure(kind: OpenClDeviceKind; scenario: string; profiled: bool):
+             tuple[report:JsonNode,signature:seq[uint32]] =
+  let ctx=if profiled: newProfiledOpenClContext(deviceKind=kind,memoryLimit=64*1024*1024)
+          else: newOpenClContext(deviceKind=kind,memoryLimit=64*1024*1024)
+  defer: close(ctx)
+  let info=ctx.deviceInfo
+  doAssert info.isGpu == (kind==oclGpu)
+  let gemm=scenario=="gemm_resident"
+  let streaming=scenario=="cnn_train_streaming"
+  let x=if gemm: ones([64,128]) else: empty([8,1,8,8])
+  let y=if gemm: full([128,64],0.5'f32) else: zeros([8,1])
+  if not gemm:
+    for i in 0..<x.numel: x.basePtr[i]=float32(i mod 31+1)/32'f32
+    for i in 0..<8: y[i,0]=float32(i mod 10)
+  var model: OpenClModel
+  if not gemm:
+    model=toOpenCl(source(),ctx,inputShape=[1,8,8],
+      optimizer=openClAdamW(weightDecay=0.001'f32),lossKind=oclSparseCrossEntropy)
+  defer: close(model)
+  var dx,dy: OpenClTensor
+  if not streaming:
+    dx=toDevice(ctx,x)
+    dy=toDevice(ctx,y)
+  defer: close(dx)
+  defer: close(dy)
+  const warmup=2
+  const repeats=7
+  var samples: seq[int64]
+  let profiles=newJArray()
+  for i in 0..<warmup+repeats:
+    if profiled: resetProfile(ctx)
+    let started=getMonoTime()
+    var loss=0'f32
+    if gemm:
+      let outp=matmul(dx,dy)
+      close(outp) # output release included in the observed scope
+    elif streaming:
+      var sx,sy: OpenClTensor
+      try:
+        sx=toDevice(ctx,x)
+        sy=toDevice(ctx,y)
+        loss=trainStep(model,sx,sy,learningRate=0.01'f32)
+      finally:
+        close(sy)
+        close(sx)
+    else:
+      loss=trainStep(model,dx,dy,learningRate=0.01'f32)
+    let ns=(getMonoTime()-started).inNanoseconds
+    if not gemm: result.signature.add(cast[uint32](loss))
+    if i>=warmup:
+      doAssert ns>0
+      samples.add(ns)
+      if profiled:
+        let p=profileSnapshot(ctx)
+        doAssert p.timingsComplete and p.allocationFailures==0
+        doAssert p.kernels.commands>0
+        doAssert p.uploads.bytes == (if streaming: uint64((x.numel+y.numel)*4) else: 0'u64)
+        doAssert p.downloads.bytes==4*p.downloads.commands
+        profiles.add(%p)
+  # Correctness checks/readbacks are outside every recorded scope.
+  if gemm:
+    let outp=matmul(dx,dy)
+    let observed=toCpu(outp)
+    close(outp)
+    for i in 0..<observed.numel: doAssert observed.basePtr[i]==64'f32
+    appendBits(result.signature,observed)
+  else:
+    doAssert trainingSteps(model)==warmup+repeats
+    let parameters=parametersToCpu(model)
+    let state=optimizerStateToCpu(model)
+    for values in [parameters.weights,parameters.biases,state.firstWeights,
+      state.secondWeights,state.firstBiases,state.secondBiases]:
+      for t in values: appendBits(result.signature,t)
+  let ordered=samples.sorted()
+  let median=ordered[ordered.len div 2]
+  let p90=ordered[(9*ordered.len+9) div 10-1]
+  close(dy); close(dx); close(model)
+  doAssert deviceBytes(ctx)==0
+  if profiled: doAssert profileSnapshot(ctx).liveBuffers==0
+  result.report = %*{"scenario":scenario,"profiled":profiled,
+    "warmup":warmup,"repeats":repeats,"wall_samples_ns":samples,
+    "wall_median_ns":median,"wall_p90_ns":p90,"profiles":profiles,
+    "device":info.name,"platform":info.platform,"version":info.version,
+    "is_gpu":info.isGpu,"hardware_qualified":info.isGpu,
+    "outstanding_device_bytes":deviceBytes(ctx)}
+
+proc main() =
+  let args=commandLineParams()
+  doAssert args.len in 1..2
+  let cpu=args.len==2
+  if cpu: doAssert args[1]=="--cpu-test"
+  let kind=if cpu: oclCpuTest else: oclGpu
+  let rows=newJArray()
+  for index,scenario in ["gemm_resident","cnn_train_resident","cnn_train_streaming"]:
+    # Alternating pair order avoids always warming the driver for the profiler.
+    let first=measure(kind,scenario,index mod 2==0)
+    let second=measure(kind,scenario,index mod 2!=0)
+    doAssert first.signature==second.signature,"profiling changed numerical state: " & scenario
+    rows.add(first.report)
+    rows.add(second.report)
+  let report = %*{"schema":"nimml-opencl-profile-benchmark/v1","success":true,
+    "commit":getEnv("GITHUB_SHA","local"),"nim_version":NimVersion,
+    "profiled_vs_plain_bitwise":true,"rows":rows,
+    "notes":"Single-host diagnostic; no timing threshold. Device events and host clocks are distinct. Startup and validation readbacks excluded. Profile overhead included in profiled wall timings."}
+  writeFile(args[0],$report)
+  echo "PASS OpenCL diagnostic: six scoped runs; all profiled/plain results identical"
+
+main()
+shutdownPool()

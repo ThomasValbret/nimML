@@ -140,3 +140,4 @@ proc denseBackward*(x,weight,upstream: OpenClTensor;
 include ./opencl_convolution
 include ./opencl_cnn_spec
 include ./opencl_network
+include ./opencl_profiling
