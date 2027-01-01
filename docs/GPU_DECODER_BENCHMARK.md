@@ -184,3 +184,64 @@ on the same runner, using the same four workloads, 900 primary timings
 and 80 diagnostic measurements; require bitwise native parity and
 unchanged PyTorch tolerances. No timing pass threshold. Keep slower
 results and report the scope of any observed speedup.
+
+## Lot 111 results and lot 112 — direct bounded validation
+
+The lot 111 paired campaign passed all 15 workflows. Its report artifact
+18376513547 (SHA256
+8095fc76858353a8b11b81b35f3b08ed3809448c648b11a404c2aeda6c1d0e17)
+has 142 verified internal hashes. Same-runner PoCL CPU AMD EPYC 7763,
+two allowed logical CPUs, all 900 primary timings and 80 diagnostic
+scopes, bitwise native parity and PyTorch reference parity.
+Cache-on median greedy+decode latency (ms) lot 110 to 111:
+3.268 to 2.970, 3.462 to 3.081, 8.895 to 6.261, 12.648 to 7.339.
+Paired median round speedups 1.10x, 1.11x, 1.42x, 1.73x.
+Isolated vector projection median speedups 1.77x–5.06x.
+Prefill was intentionally unchanged; cache-on paired median prefill
+ratios 0.975x, 1.004x, 1.002x, 1.011x. The small T16 regression is
+retained. In instrumented decode the cumulative kernel durations
+were only about 8–33% of wall time for the initial step across these
+workloads. These are aggregate measurements, not exclusive accounting
+of launch overhead; they motivate reducing avoidable reduction dispatch.
+
+Lot 112 uses a private decoder-only direct finite check on CPU OpenCL
+when the SUM of the sizes of 1–3 tensors is at most 4096 coefficients.
+A single work item scans float4 lanes and guarded scalar tails, producing
+one FP32 zero/one flag. This replaces the existing partial flags and
+ordered reduction with one dispatch and one allocation; scalar readback
+and synchronous completion remain. No changed floating-point arithmetic,
+skipped boundary, deferred validation, or weaker nonfinite policy.
+All projected/rotated tensors are still checked before KV staging,
+and all residuals/logits before the multi-layer commit. RMSNorm still
+validates normalized values, inverses and affine output together.
+Public primitives and physical GPU behavior keep their existing
+validation path. Larger groups retain the parallel reduction.
+Native kernel is cached lazily and released with context; the flag is
+independently owned and freed on all failure paths.
+
+The direct C qualification compares flags with an independent host
+classification across 1–3 inputs, empty/mixed slots, all vector lanes
+and scalar tails, NaN and infinity bit patterns, signed zeros/subnormals,
+duplicate operands and the exact sum bound. Profiling asserts one
+kernel, one allocation, one 4-byte readback and no upload per check.
+Native fault injection covers kernel creation, argument/dispatch,
+allocation failure, foreign/closed contexts and cache lifetime.
+Six isolated timing shapes compare the original two-dispatch group
+reduction with the direct path (3 warmup pairs, 15 measured pairs,
+ordinary contexts, zero new native creates).
+Decoder tests cover 4095/4096/4097 vocabulary output coefficients
+and retain all previous rollback tests. The external three-checkpoint
+Llama reference compares the exact merged lot 111 to the current
+version: expected CPU greedy+decode counts 67 to 50 kernels,
+74 to 57 logical allocations, unchanged 18 scalar reads (72 bytes).
+GPU reference counts stay 67/74/18. These are exact structural gates
+for the existing small fixture, not latency thresholds.
+
+The driver additionally accepts --lot111 and --candidate (all older
+modes preserved). The updated projection/validation workflow compares
+exact merged lot 111 b31f0e506408ae9f69e8612366c0258328e5f90e and the
+current checkout on the same runner, using the same four workloads,
+900 primary timings and 80 diagnostic scopes, bitwise parity and
+unchanged PyTorch tolerances. Previous isolated GEMM and vector
+projection regressions remain active. No speed claim until measured;
+no physical GPU qualification or universal cutoff optimum.

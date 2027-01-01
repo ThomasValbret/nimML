@@ -64,7 +64,7 @@ proc normForward(x,scale,bias: OpenClTensor; epsilon: float32; mode: int;
     let b=if mode==0: bias.native else: nil
     checked(nativeNormAffine(p.z.native,scale.native,b,cint(rows),cint(width),cint(mode),
       addr result.native,addr error[0],csize_t(error.len)),error)
-    if inputsValidated: requireFiniteGroup([p.z,p.inv,result])
+    if inputsValidated: decoderFiniteGroup([p.z,p.inv,result])
     else: requireFinite(result)
   except:
     close(result)

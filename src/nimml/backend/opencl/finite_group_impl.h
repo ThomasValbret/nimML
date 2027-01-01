@@ -45,3 +45,53 @@ int nml_cl_finite_group(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
   pthread_mutex_unlock(&c->lock);
   return status;
 }
+
+int nml_cl_finite_direct(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
+                         nml_cl_buffer **out,char *err,size_t cap) {
+  if (!out) return fail(err,cap,NML_CL_INVALID,"Nil direct finite output");
+  *out=NULL;
+  if (!a || (d && !b) || (b && b->owner!=a->owner) || (d && d->owner!=a->owner))
+    return fail(err,cap,NML_CL_INVALID,"Incompatible direct finite operands");
+  size_t remaining=NML_CL_DIRECT_FINITE_LIMIT;
+  nml_cl_buffer *values[]={a,b,d};
+  for (int i=0;i<3;++i) {
+    size_t count=values[i]?values[i]->count:0;
+    if (count>remaining) return fail(err,cap,NML_CL_INVALID,"Direct finite group exceeds bound");
+    remaining-=count;
+  }
+  nml_cl_context *ctx=a->owner;
+  pthread_mutex_lock(&ctx->lock);
+  /* ARG uses the conventional context variable c. */
+  nml_cl_context *c=ctx;
+  int status=live(c,err,cap);
+  nml_cl_buffer *flag=NULL;
+  if (!status) status=allocate(c,1,&flag,err,cap);
+  if (!status) {
+    I rc=0;
+    if (!c->finite_direct) {
+      H kernel=c->api.kernel(c->program,"finite_direct",&rc);
+      if (rc || !kernel) {
+        if (kernel) c->api.release_kernel(kernel);
+        status=native(rc?rc:-48,"clCreateKernel(direct finite)",err,cap);
+      } else c->finite_direct=kernel;
+    }
+    if (!status) {
+      H kernel=c->finite_direct;
+      /* Empty or missing arguments never read. Bind a valid memory object
+       * even for an all-empty group, to support strict ICDs. */
+      UL na=a->count,nb=b?b->count:0,nd=d?d->count:0;
+      H pa=na?a->memory:flag->memory;
+      H pb=nb?b->memory:flag->memory;
+      H pd=nd?d->memory:flag->memory;
+      ARG(kernel,0,pa); ARG(kernel,1,pb); ARG(kernel,2,pd);
+      ARG(kernel,3,na); ARG(kernel,4,nb); ARG(kernel,5,nd);
+      ARG(kernel,6,flag->memory);
+      status=native(rc,"clSetKernelArg(direct finite)",err,cap);
+      size_t global=1;
+      if (!status) status=execute(c,kernel,1,&global,NULL,err,cap);
+    }
+  }
+  if (status && flag) free_locked(flag); else *out=flag;
+  pthread_mutex_unlock(&c->lock);
+  return status;
+}
