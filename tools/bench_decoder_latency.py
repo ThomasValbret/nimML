@@ -1,0 +1,393 @@
+"""Paired latency campaign for the exact merged lots 106, 107 and 108.
+
+Models are deterministic untrained Transformers checkpoints. Ordinary-context
+host timings and separately instrumented diagnostics are never pooled.
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import statistics
+import subprocess
+import sys
+import time
+
+COMMITS = {
+    "106": "68efa07772243fab48b4f11820b214e7454b1f3a",
+    "107": "c6662bf0dd8d0e6bc7451dc2835848d35f7e3786",
+    "108": "7c3d8eee29f9bef5881a869f6b5c1d7b51ae3424",
+}
+MODELS = {
+    "small": dict(hidden_size=128, intermediate_size=256, num_hidden_layers=2,
+                  num_attention_heads=4, num_key_value_heads=2, vocab_size=512),
+    "medium": dict(hidden_size=256, intermediate_size=512, num_hidden_layers=4,
+                   num_attention_heads=8, num_key_value_heads=2, vocab_size=1024),
+}
+CASES = (
+    ("small-b1-t16", "small", 1, 16),
+    ("small-b1-t128", "small", 1, 128),
+    ("medium-b1-t64", "medium", 1, 64),
+    ("medium-b2-t64", "medium", 2, 64),
+)
+STEPS, WARMUP, REPEATS, ROUNDS = 4, 2, 3, 3
+ATOL, RTOL = 5e-5, 5e-4
+LABELS = ["106-off", "107-off", "108-off", "torch", "108-on", "107-on", "106-on"]
+
+
+def dump(path, value):
+    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for part in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(part)
+    return h.hexdigest()
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def setup_torch():
+    import torch
+    torch.set_num_threads(2)
+    torch.set_num_interop_threads(1)
+    torch.use_deterministic_algorithms(True)
+    return torch
+
+
+def create_fixtures(root):
+    import torch
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from safetensors.torch import load_file
+    models = {}
+    for i, (name, geometry) in enumerate(MODELS.items()):
+        directory = root / name
+        directory.mkdir()
+        torch.manual_seed(260109 + i)
+        config = LlamaConfig(**geometry, max_position_embeddings=256,
+                             attention_bias=False, mlp_bias=False, attention_dropout=0.0,
+                             rope_theta=10000.0, tie_word_embeddings=False)
+        config._attn_implementation = "eager"
+        model = LlamaForCausalLM(config).float().eval()
+        count = sum(p.numel() for p in model.parameters())
+        model.save_pretrained(directory, safe_serialization=True)
+        weights = directory / "model.safetensors"
+        stored = load_file(weights)
+        assert all(t.dtype == torch.float32 for t in stored.values())
+        assert sum(t.numel() for t in stored.values()) == count
+        models[name] = dict(geometry, parameters=count, seed=260109 + i,
+                            weights_sha256=digest(weights),
+                            config_sha256=digest(directory / "config.json"))
+        del stored, model
+    return models
+
+
+def torch_worker(directory, output):
+    torch = setup_torch()
+    from transformers import LlamaForCausalLM
+    from safetensors.torch import save_file
+    req = read(directory / "request.json")
+    ids = torch.tensor(req["prompt"], dtype=torch.long)
+    batch, tokens = ids.shape
+    steps = req["steps"]
+    started = time.perf_counter_ns()
+    model = LlamaForCausalLM.from_pretrained(
+        directory, local_files_only=True, trust_remote_code=False, use_safetensors=True,
+        attn_implementation="eager", torch_dtype=torch.float32).eval()
+    model_ns = time.perf_counter_ns() - started
+    rows, data = [], {}
+
+    def observe(key, value):
+        value = value.detach().float().contiguous().clone()
+        assert torch.isfinite(value).all()
+        if key in data:
+            assert torch.equal(value.view(torch.int32), data[key].view(torch.int32)), key
+        else:
+            data[key] = value
+
+    with torch.inference_mode():
+        for trial in range(WARMUP + REPEATS):
+            # HF uses a dynamic cache. Fresh prefill allocates that cache inside
+            # the measured call; NimML's fixed cache was allocated separately.
+            started = time.perf_counter_ns()
+            response = model(input_ids=ids, use_cache=True)
+            ns = time.perf_counter_ns() - started
+            cache, logits = response.past_key_values, response.logits
+            del response
+            if trial >= WARMUP:
+                rows.append(dict(phase="prefill", trial=trial-WARMUP, step=-1,
+                                 prefix_tokens=tokens, wall_ns=ns))
+                observe("prefill", logits)
+            for step in range(steps):
+                started = time.perf_counter_ns()
+                token = logits[:, -1].argmax(dim=-1, keepdim=True)
+                del logits
+                response = model(input_ids=token, past_key_values=cache, use_cache=True)
+                ns = time.perf_counter_ns() - started
+                cache, logits = response.past_key_values, response.logits
+                del response
+                if trial >= WARMUP:
+                    rows.append(dict(phase="greedy_decode", trial=trial-WARMUP, step=step,
+                                     prefix_tokens=tokens+step, wall_ns=ns))
+                    observe(f"token_{step}", token)
+                    observe(f"logits_{step}", logits)
+            del cache, logits, token
+    save_file(data, output.with_suffix(".safetensors"))
+    dump(output.with_suffix(".json"), {
+        "schema": "nimml-decoder-latency-worker/v1", "success": True,
+        "batch": batch, "prompt_tokens": tokens, "steps": steps,
+        "plain": {"profiled": False, "cache_on": None, "warmup": WARMUP,
+                  "repeats": REPEATS, "device": "PyTorch CPU eager",
+                  "is_gpu": False, "threads": torch.get_num_threads(),
+                  "model_load_ns": model_ns, "samples": rows},
+        "diagnostic": None,
+    })
+
+
+def distribution(samples):
+    assert samples and all(type(x) is int and x > 0 for x in samples)
+    s = sorted(samples)
+    return dict(n=len(s), median_ns=statistics.median(s),
+                p90_ns=s[math.ceil(0.9*len(s))-1], min_ns=s[0], max_ns=s[-1])
+
+
+def paired_ratios(samples, before, after):
+    """Within each sequentially interleaved round, ratio of medians."""
+    result = {}
+    for phase in ("prefill", "greedy_decode"):
+        ratios = []
+        for r in range(ROUNDS):
+            medians = []
+            for label in (before, after):
+                values = [x["wall_ns"] for x in samples[label]
+                          if x["round"] == r and x["phase"] == phase]
+                assert len(values) == REPEATS * (1 if phase == "prefill" else STEPS)
+                medians.append(statistics.median(values))
+            ratios.append(medians[0]/medians[1])
+        result[phase] = {"round_speedup_ratios": ratios,
+                         "median_speedup": statistics.median(ratios),
+                         "min_speedup": min(ratios), "max_speedup": max(ratios)}
+    return result
+
+
+def validate_phase(phase, tokens, repeats, profiled):
+    assert phase["profiled"] is profiled
+    assert phase["warmup"] == WARMUP and phase["repeats"] == repeats
+    expected = {(i, -1) for i in range(repeats)} | {
+        (i, j) for i in range(repeats) for j in range(STEPS)}
+    seen = set()
+    for row in phase["samples"]:
+        k = (row["trial"], row["step"])
+        assert k in expected and k not in seen
+        seen.add(k)
+        assert row["phase"] == ("prefill" if k[1] == -1 else "greedy_decode")
+        assert row["prefix_tokens"] == tokens+max(0,k[1])
+        assert type(row["wall_ns"]) is int and row["wall_ns"] > 0
+        assert ("profile" in row) is profiled
+        if profiled:
+            p = row["profile"]
+            assert p["uploads"]["commands"] == 0
+            assert p["downloads"]["bytes"] == 4*p["downloads"]["commands"]
+            assert p["kernels"]["commands"] > 0
+            assert p["allocations"] == row["native_creates"]+row["reuses"]
+    assert seen == expected
+
+
+def compare(reference, actual, *, exact=False):
+    import torch
+    assert set(reference) == set(actual)
+    maximum = 0.0
+    for key in sorted(reference):
+        a,b = actual[key],reference[key]
+        assert a.dtype == b.dtype == torch.float32 and a.shape == b.shape, key
+        assert torch.isfinite(a).all() and torch.isfinite(b).all(), key
+        if exact:
+            assert torch.equal(a.view(torch.int32), b.view(torch.int32)), key
+        elif key.startswith("token_"):
+            assert torch.equal(a, b), key
+        else:
+            torch.testing.assert_close(a,b,atol=ATOL,rtol=RTOL,msg=key)
+            maximum = max(maximum,float((a-b).abs().max()))
+    return maximum
+
+
+def order(round_index, case_index):
+    # Rotate and reverse order across blocks. One worker active at a time.
+    shift = (2*round_index + case_index) % len(LABELS)
+    labels = LABELS[shift:] + LABELS[:shift]
+    return labels[::-1] if round_index % 2 else labels
+
+
+def run_campaign(args):
+    # Inherit the same two allowed logical CPUs in every sequential worker.
+    # This is not an exclusive reservation of physical cores.
+    allowed = sorted(os.sched_getaffinity(0))
+    assert len(allowed) >= 2, "benchmark requires two available logical CPUs"
+    os.sched_setaffinity(0, set(allowed[:2]))
+    os.environ["POCL_MAX_PTHREAD_COUNT"] = "2"
+    os.environ["OMP_NUM_THREADS"] = "2"
+    os.environ["MKL_NUM_THREADS"] = "2"
+    os.environ["OPENBLAS_NUM_THREADS"] = "2"
+    torch = setup_torch()
+    import transformers, safetensors, numpy
+    from safetensors.torch import load_file
+    out, fixtures = args.output, args.fixtures
+    out.mkdir(parents=True,exist_ok=False)
+    fixtures.mkdir(parents=True,exist_ok=False)
+    workers = {key: getattr(args, "lot"+key).resolve() for key in COMMITS}
+    hashes = {key: digest(path) for key,path in workers.items()}
+    assert len(set(hashes.values())) == len(COMMITS)
+    models = create_fixtures(fixtures)
+    dump(out / "models.json", models)
+    all_cases = []
+    for case_index,(case_name,model_name,batch,tokens) in enumerate(CASES):
+        directory = fixtures / model_name
+        prompt = [[1+((b*37+t*13+case_index*7)% (MODELS[model_name]["vocab_size"]-1))
+                   for t in range(tokens)] for b in range(batch)]
+        req = {"prompt":prompt,"steps":STEPS}
+        dump(directory / "request.json", req)
+        case_dir = out / case_name
+        case_dir.mkdir()
+        dump(case_dir / "request.json", req)
+        samples = {label: [] for label in LABELS}
+        diagnostics, canonical, observations, schedule, setup = {}, {}, {}, [], {}
+        devices = set()
+        for round_index in range(ROUNDS):
+            run_order = order(round_index,case_index)
+            schedule.append(run_order)
+            for label in run_order:
+                output = case_dir / f"{label}-r{round_index}"
+                env = dict(os.environ)
+                if label == "torch":
+                    cmd = [sys.executable,str(Path(__file__).resolve()),"torch-worker",
+                           str(directory),str(output)]
+                else:
+                    lot,mode = label.split("-")
+                    env["GITHUB_SHA"] = COMMITS[lot]
+                    cmd = [str(workers[lot]),str(directory),str(output),mode,
+                           "diagnostic" if round_index == 0 else "plain"]
+                run = subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=240)
+                output.with_suffix(".log").write_text(run.stdout+run.stderr)
+                run.check_returncode()
+                receipt = read(output.with_suffix(".json"))
+                assert receipt["success"] is True
+                assert (receipt["batch"],receipt["prompt_tokens"],receipt["steps"]) == (batch,tokens,STEPS)
+                p = receipt["plain"]
+                validate_phase(p,tokens,REPEATS,False)
+                if label != "torch":
+                    assert receipt["commit"] == COMMITS[lot]
+                    assert p["cache_on"] == (mode=="on")
+                    assert p["is_gpu"] == (os.environ["NIMML_OPENCL_TEST_DEVICE"]=="gpu")
+                    devices.add((p["device"],p["platform"],p["version"],p["is_gpu"]))
+                    assert p["outstanding_device_bytes"] == p["reserved_bytes_after_trim"] == 0
+                    if round_index == 0:
+                        diag = receipt["diagnostic"]
+                        validate_phase(diag,tokens,1,True)
+                        assert diag["device"]==p["device"] and diag["cache_on"]==p["cache_on"]
+                        assert diag["outstanding_device_bytes"]==diag["reserved_bytes_after_trim"]==0
+                        diagnostics[label]=diag["samples"]
+                    else:
+                        assert receipt["diagnostic"] is None
+                else:
+                    assert p["threads"]==2 and p["is_gpu"] is False
+                sample_file=output.with_suffix(".safetensors")
+                values=load_file(sample_file)
+                assert set(values) == {"prefill"} | {
+                    key for j in range(STEPS) for key in (f"token_{j}",f"logits_{j}")}
+                if label in canonical:
+                    compare(canonical[label],values,exact=True)
+                else:
+                    canonical[label]=values
+                # Preserve raw JSON, logs and observation hash for every run;
+                # retain full observations once for CPU reference and lot108.
+                observations[output.name]=digest(sample_file)
+                if round_index!=0 or label not in ("torch","108-on"):
+                    sample_file.unlink()
+                samples[label].extend(dict(row, round=round_index) for row in p["samples"])
+                setup.setdefault(label,[]).append({key:p[key] for key in
+                    ("context_ns","model_load_ns","session_setup_ns","model_bytes","kv_capacity_bytes")
+                    if key in p})
+                print("PASS",case_name,label,"round",round_index,flush=True)
+        assert len(devices)==1
+        ref=canonical["torch"]
+        first=canonical["106-off"]
+        errors={}
+        for label in LABELS:
+            if label!="torch":
+                compare(first,canonical[label],exact=True)
+                errors[label]=compare(ref,canonical[label])
+        rows={}
+        for label,series in samples.items():
+            pre=[s["wall_ns"] for s in series if s["phase"]=="prefill"]
+            dec=[s["wall_ns"] for s in series if s["phase"]=="greedy_decode"]
+            assert len(pre)==ROUNDS*REPEATS and len(dec)==ROUNDS*REPEATS*STEPS
+            # Aggregate time includes actual batch token count, not just calls.
+            rows[label]={"prefill":distribution(pre),"greedy_decode":distribution(dec),
+                         "prefill_tokens_per_second":batch*tokens*1e9/statistics.median(pre),
+                         "decode_tokens_per_second":batch*1e9/statistics.median(dec),
+                         "decode_by_prefix":{str(tokens+j):distribution(
+                             [s["wall_ns"] for s in series if s["step"]==j])
+                             for j in range(STEPS)}}
+            if label!="torch":
+                rows[label]["prefill_native_creates"]=[s["native_creates"] for s in series if s["phase"]=="prefill"]
+                rows[label]["decode_native_creates"]=[s["native_creates"] for s in series if s["phase"]=="greedy_decode"]
+                rows[label]["max_abs_logit_error_vs_torch"]=errors[label]
+        paired={}
+        for mode in ("off","on"):
+            for old,new in (("106","107"),("107","108"),("106","108")):
+                before,after=f"{old}-{mode}",f"{new}-{mode}"
+                paired[f"{before}_to_{after}"]=paired_ratios(samples,before,after)
+        for lot in COMMITS:
+            paired[f"{lot}-off_to_{lot}-on"]=paired_ratios(samples,f"{lot}-off",f"{lot}-on")
+        result={"case":case_name,"model":model_name,"batch":batch,"prompt_tokens":tokens,
+                "decode_steps":STEPS,"order":schedule,"device":list(devices)[0],
+                "rows":rows,"setup":setup,"diagnostics":diagnostics,
+                "paired_round_speedups":paired,
+                "observation_hashes":observations,"native_versions_bitwise":True,
+                "torch_parity":True}
+        dump(case_dir / "comparison.json",result)
+        all_cases.append(result)
+    for name in models:
+        assert digest(fixtures / name / "model.safetensors")==models[name]["weights_sha256"]
+        assert digest(fixtures / name / "config.json")==models[name]["config_sha256"]
+    dump(out / "summary.json",{
+        "schema":"nimml-decoder-latency-campaign/v1","success":True,
+        "source_commit":os.environ.get("GITHUB_SHA","local"),
+        "engine_commits":COMMITS,"worker_sha256":hashes,"models":models,
+        "rounds":ROUNDS,"repeats_per_round":REPEATS,"warmups_per_round":WARMUP,
+        "atol":ATOL,"rtol":RTOL,"pocl_threads":os.environ.get("POCL_MAX_PTHREAD_COUNT"),
+        "python":sys.version,"torch":torch.__version__,"transformers":transformers.__version__,
+        "safetensors":safetensors.__version__,"numpy":numpy.__version__,
+        "platform":platform.platform(),"cpu_affinity":sorted(os.sched_getaffinity(0)),
+        "original_allowed_cpus":allowed,"cases":all_cases,
+        "notes":"Wall timings on ordinary contexts; diagnostic event durations separate. Fixed native KV allocation excluded from prefill; HF dynamic cache allocation included. No latency threshold; small untrained fixtures, not production throughput."})
+    dump(out / "sha256.json",{p.relative_to(out).as_posix():digest(p)
+                             for p in sorted(out.rglob("*")) if p.is_file()})
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    sub=parser.add_subparsers(dest="command",required=True)
+    worker=sub.add_parser("torch-worker")
+    worker.add_argument("directory",type=Path)
+    worker.add_argument("output",type=Path)
+    campaign=sub.add_parser("campaign")
+    campaign.add_argument("--output",type=Path,required=True)
+    campaign.add_argument("--fixtures",type=Path,required=True)
+    for lot in COMMITS:
+        campaign.add_argument("--lot"+lot,type=Path,required=True)
+    args=parser.parse_args()
+    if args.command=="torch-worker":
+        torch_worker(args.directory,args.output)
+    else:
+        run_campaign(args)
+
+
+if __name__=="__main__":
+    main()
