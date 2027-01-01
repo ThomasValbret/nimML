@@ -84,10 +84,10 @@ static int kv_step_impl(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
   /* Allocate before writing any tail. No committed prefix is modified.
    * Keep the copy as a separate completed command: grouped query heads
    * can consume the same KV, so cross-work-item fusion would race. */
-  fuse=attn_small_forward(s,fuse);
+  fuse=attn_forward_mode(c,s,fuse);
   if(!status) status=allocate(c,qc,&y,err,cap);
   if(!status && !fuse) status=allocate(c,2*qr,&stats,err,cap);
-  if(!status) kernel=fuse?decoder_kernel_get(c,"attention_fused_forward",&status,err,cap):
+  if(!status) kernel=fuse?decoder_kernel_get(c,attn_forward_name(fuse),&status,err,cap):
                           attn_kernel(c,&status,err,cap);
   if(!status) status=kv_copy(c,nk,nv,keys,values,kc,s->width,s->queries,
                             s->queries,capacity,s->query_offset,fuse,err,cap);
@@ -115,6 +115,11 @@ int nml_cl_decoder_kv_step(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
     nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
     int capacity,nml_cl_buffer **out,char *err,size_t cap) {
   return kv_step_impl(q,nk,nv,keys,values,s,capacity,1,out,err,cap);
+}
+int nml_cl_decoder_prefill_kv_step(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
+    nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
+    int capacity,nml_cl_buffer **out,char *err,size_t cap) {
+  return kv_step_impl(q,nk,nv,keys,values,s,capacity,2,out,err,cap);
 }
 int nml_cl_kv_snapshot(nml_cl_buffer *keys,nml_cl_buffer *values,int batch,int heads,
     int capacity,int width,int length,nml_cl_buffer **out_k,nml_cl_buffer **out_v,

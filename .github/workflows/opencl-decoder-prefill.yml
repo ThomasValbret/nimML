@@ -1,8 +1,10 @@
-name: Paired OpenCL decoder kernel reuse benchmark
+name: Paired OpenCL decoder prefill score reuse benchmark
 on:
   pull_request:
     paths:
       - 'src/nimml/gpu/opencl_decoder.nim'
+      - 'src/nimml/gpu/opencl_attention.nim'
+      - 'src/nimml/gpu/opencl_decode.nim'
       - 'src/nimml/backend/opencl/**'
       - 'tests/test_opencl_prefill_matmul.c'
       - 'tools/ci/test_opencl_prefill_matmul.sh'
@@ -48,7 +50,7 @@ permissions:
 jobs:
   benchmark:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       NIMML_OPENCL_TEST_DEVICE: cpu
       POCL_MAX_PTHREAD_COUNT: '2'
@@ -119,36 +121,36 @@ jobs:
           taskset -c "$cpus" bash tools/ci/test_opencl_decoder_kernel_cache.sh build/prefill-environment/decoder-kernel-cache.json
       - uses: actions/checkout@v4
         with:
-          ref: 2547625c07437d2db83051984aa723604dbf0dd8
-          path: .bench116
+          ref: 7178411a5d14b24b673c72f09502dde914201662
+          path: .bench117
           persist-credentials: false
-      - name: Compile identical benchmark source against lot 116 and current checkout
+      - name: Compile identical benchmark source against lot 117 and current checkout
         run: |
           set -euo pipefail
-          test "$(git -C .bench116 rev-parse HEAD)" = 2547625c07437d2db83051984aa723604dbf0dd8
+          test "$(git -C .bench117 rev-parse HEAD)" = 7178411a5d14b24b673c72f09502dde914201662
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cp tools/bench_decoder_latency.nim .bench116/tools/bench_decoder_latency.nim
-          cmp tools/bench_decoder_latency.nim .bench116/tools/bench_decoder_latency.nim
+          cp tools/bench_decoder_latency.nim .bench117/tools/bench_decoder_latency.nim
+          cmp tools/bench_decoder_latency.nim .bench117/tools/bench_decoder_latency.nim
           (
-            cd .bench116
+            cd .bench117
             nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
-              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-116 \
-              -o:../build/prefill-bench-116 tools/bench_decoder_latency.nim
+              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-117 \
+              -o:../build/prefill-bench-117 tools/bench_decoder_latency.nim
           )
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
             --passC:-O3 --passL:-lm --nimcache:build/prefill-nimcache-current \
             -o:build/prefill-bench-current tools/bench_decoder_latency.nim
           sha256sum tools/bench_decoder_latency.nim tools/bench_decoder_latency.py \
-            build/prefill-bench-116 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
-      - name: Paired end-to-end prefill and decode latency versus merged lot 116
+            build/prefill-bench-117 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
+      - name: Paired end-to-end prefill and decode latency versus merged lot 117
         run: |
           python tools/bench_decoder_latency.py campaign \
-            --lot116 build/prefill-bench-116 --candidate build/prefill-bench-current \
+            --lot117 build/prefill-bench-117 --candidate build/prefill-bench-current --long-prefill \
             --output build/prefill-report --fixtures build/prefill-fixtures
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-kernel-cache-report-${{ github.run_attempt }}
+          name: decoder-prefill-score-report-${{ github.run_attempt }}
           path: |
             build/prefill-report/
             build/prefill-environment/
@@ -156,6 +158,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-kernel-cache-fixtures-${{ github.run_attempt }}
+          name: decoder-prefill-score-fixtures-${{ github.run_attempt }}
           path: build/prefill-fixtures/
           if-no-files-found: warn

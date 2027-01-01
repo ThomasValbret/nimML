@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from bench_decoder_latency import (
-    STEPS,WARMUP,REPEATS,ROUNDS,LABELS,COMMITS,LOT110_COMMIT,LOT111_COMMIT,LOT112_COMMIT,LOT113_COMMIT,LOT114_COMMIT,LOT115_COMMIT,LOT116_COMMIT,distribution,validate_phase,paired_ratios,order,compare,engine_selection,
+    STEPS,WARMUP,REPEATS,ROUNDS,LABELS,COMMITS,LOT110_COMMIT,LOT111_COMMIT,LOT112_COMMIT,LOT113_COMMIT,LOT114_COMMIT,LOT115_COMMIT,LOT116_COMMIT,LOT117_COMMIT,distribution,validate_phase,paired_ratios,order,compare,engine_selection,
+    benchmark_cases,validate_prefill_score_profiles,
 )
 
 
@@ -237,6 +238,57 @@ class BenchmarkContracts(unittest.TestCase):
         args.candidate=None
         with self.assertRaises(AssertionError):
             engine_selection(args,commit)
+
+    def test_lot117_candidate_selection(self):
+        args=SimpleNamespace(candidate=Path("candidate"),lot108=None,
+                             lot110=None,lot111=None,lot112=None,lot113=None,
+                             lot114=None,lot115=None,lot116=None,lot117=Path("117"),
+                             lot106=None,lot107=None)
+        commit="b"*40
+        commits,workers,participants,pairs=engine_selection(args,commit)
+        self.assertEqual(commits,{"117":LOT117_COMMIT,"candidate":commit})
+        self.assertEqual(set(workers),set(commits))
+        self.assertEqual(pairs,[("117","candidate")])
+        self.assertEqual(participants,["117-off","candidate-off","torch","candidate-on","117-on"])
+        with self.assertRaises(AssertionError):
+            engine_selection(args,LOT117_COMMIT)
+        args.lot116=Path("116")
+        with self.assertRaises(AssertionError):
+            engine_selection(args,commit)
+        args.lot116=None
+        args.candidate=None
+        with self.assertRaises(AssertionError):
+            engine_selection(args,commit)
+
+    def test_long_prefill_and_profile_deltas(self):
+        normal, n = benchmark_cases(False)
+        long, m = benchmark_cases(True)
+        self.assertEqual((len(normal),n,len(long),m),(4,256,6,1024))
+        self.assertEqual(long[:4],normal)
+        self.assertEqual({x[3] for x in long[4:]},{256,512})
+        self.assertTrue(all(x[3]+STEPS<=m for x in long))
+        geometry = {"num_hidden_layers":2,"num_attention_heads":4,"hidden_size":128}
+        before = phase(True)["samples"]
+        # Construct independent receipts; exact deltas required, not just
+        # lower counts. Decode and all readbacks must remain unchanged.
+        for row in before:
+            row["profile"].update(allocatedBytes=4096,allocations=20)
+            row["profile"]["kernels"]["commands"]=30
+        after=copy.deepcopy(before)
+        after[0]["profile"]["kernels"]["commands"]-=2
+        after[0]["profile"]["allocations"]-=2
+        after[0]["profile"]["allocatedBytes"]-=2*8*1*4*16
+        diagnostics={}
+        for mode in ("off","on"):
+            diagnostics[f"117-{mode}"]=copy.deepcopy(before)
+            diagnostics[f"candidate-{mode}"]=copy.deepcopy(after)
+        rows=validate_prefill_score_profiles(diagnostics,geometry,1,16)
+        self.assertEqual(len(rows),2*(STEPS+1))
+        self.assertEqual(rows[0]["allocated_bytes_saved"],1024)
+        self.assertTrue(all(x["kernels_saved"]==0 for x in rows if x["phase"]!="prefill"))
+        diagnostics["candidate-on"][1]["profile"]["allocations"]-=1
+        with self.assertRaises(AssertionError):
+            validate_prefill_score_profiles(diagnostics,geometry,1,16)
 
     def test_reference_contract(self):
         import torch
