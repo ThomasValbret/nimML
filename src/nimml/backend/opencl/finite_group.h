@@ -13,4 +13,11 @@ int nml_cl_finite_group(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
 #define NML_CL_DIRECT_FINITE_LIMIT 4096
 int nml_cl_finite_direct(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
                          nml_cl_buffer **out,char *err,size_t cap);
+/* Private synchronous decoder validation: same bounded scan and flag
+ * allocation as finite_direct, but one blocking read dependent on the kernel
+ * event replaces the intervening clFinish. Returns only a host scalar, no
+ * published device handle. On failure *value remains -1. Missing optional
+ * event-release symbol uses the established finish/read sequence. */
+int nml_cl_finite_direct_read(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
+                              float *value,char *err,size_t cap);
 #endif

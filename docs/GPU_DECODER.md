@@ -213,3 +213,17 @@ model storage or mutable session state; a lazily cached kernel belongs
 to the context, and the temporary flag is released on success/error.
 The threshold bounds serial work, not a measured optimum. See
 [paired benchmark](GPU_DECODER_BENCHMARK.md) for the exact protocol.
+
+### Lot 113 — synchronous dependent finite read
+
+The private CPU decoder's bounded direct finite check now enqueues
+its scan and a blocking read dependent on the kernel event under
+one context lock. The explicit intermediate queue finish is removed
+on success, not the validation or its blocking semantics. The flag
+remains private until the read succeeds. Missing event-release
+support uses the established finish/read sequence. Errors fail
+closed, attempt queue drainage and block buffer reuse when command
+completion is uncertain; profiling accounting remains observable.
+Public finite APIs, physical GPU path, arithmetic, larger reductions
+and atomic KV publication are unchanged. See
+[paired benchmark](GPU_DECODER_BENCHMARK.md) for qualification.

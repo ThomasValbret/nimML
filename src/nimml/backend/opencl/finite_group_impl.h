@@ -46,10 +46,83 @@ int nml_cl_finite_group(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
   return status;
 }
 
-int nml_cl_finite_direct(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
-                         nml_cl_buffer **out,char *err,size_t cap) {
-  if (!out) return fail(err,cap,NML_CL_INVALID,"Nil direct finite output");
-  *out=NULL;
+/* Called with the queue mutex held. No other queue user can intervene.
+ * A blocking read explicitly waits for the producer event, so an errored
+ * kernel cannot be mistaken for a successful scan of reused storage.
+ * Only release_event is required on ordinary (unprofiled) contexts. */
+static int finite_event_ready(nml_cl_context *c) {
+  if (c->api.release_event) return 1;
+  if (!c->finite_event_lookup) {
+    c->finite_event_lookup=1;
+    void *symbol=dlsym(c->api.lib,"clReleaseEvent");
+    _Static_assert(sizeof(c->api.release_event)==sizeof(symbol),"event release pointer ABI");
+    if (symbol) memcpy(&c->api.release_event,&symbol,sizeof(symbol));
+  }
+  return c->api.release_event!=NULL;
+}
+static int finite_read_locked(nml_cl_context *c,H kernel,nml_cl_buffer *flag,
+                              float *value,char *err,size_t cap) {
+  size_t global=1;
+  float candidate=-1.0f;
+  if (!finite_event_ready(c)) {
+    /* Optional symbol absent: preserve the old, fully synchronous path. */
+    int status=execute(c,kernel,1,&global,NULL,err,cap);
+    if (status) return status;
+    I rc=c->api.read(c->queue,flag->memory,1,0,sizeof(candidate),&candidate,0,NULL,NULL);
+    if (rc) cache_block(c);
+    status=native(rc,"clEnqueueReadBuffer(direct finite fallback)",err,cap);
+    if (!status) *value=candidate;
+    return status;
+  }
+
+  H producer=NULL,reader=NULL;
+  I run_rc=c->api.run(c->queue,kernel,1,NULL,&global,NULL,0,NULL,&producer);
+  I read_rc=0;
+  int read_attempted=0;
+  /* A successful enqueue with no event violates the dependency contract.
+   * Do not read a possibly stale flag; fail closed and drain. */
+  if (!run_rc && !producer) run_rc=-58;
+  if (!run_rc) {
+    read_attempted=1;
+    read_rc=c->api.read(c->queue,flag->memory,1,0,sizeof(candidate),&candidate,
+                       1,&producer,c->profiling?&reader:NULL);
+  }
+  I rc=run_rc?run_rc:read_rc;
+  if (rc) {
+    /* The blocking read did not establish successful completion. Preserve
+     * the original error, attempt to drain, and prohibit buffer recycling.
+     * OpenCL retains objects referenced by accepted commands. No recovery
+     * from a broken driver or claim of physical reclamation is made. */
+    (void)c->api.finish(c->queue);
+    cache_block(c);
+  }
+
+  if (c->profiling) {
+    /* Success of the dependent blocking read proves producer completion.
+     * On failure conservatively mark the producer unsuccessful, rather
+     * than claim successful execution from enqueue status alone. */
+    profile_command(c,&c->profile.kernels,rc,producer,0);
+    if (read_attempted)
+      profile_command(c,&c->profile.downloads,read_rc,reader,sizeof(candidate));
+  } else if (producer) {
+    I dropped=c->api.release_event(producer);
+    if (dropped && !rc) {
+      cache_block(c);
+      return native(dropped,"clReleaseEvent(direct finite)",err,cap);
+    }
+  }
+  int status=native(rc,run_rc?"clEnqueueNDRangeKernel(direct finite)":
+                         "clEnqueueReadBuffer(dependent finite)",err,cap);
+  if (!status) *value=candidate;
+  return status;
+}
+
+static int finite_direct_impl(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
+                         nml_cl_buffer **out,float *value,char *err,size_t cap) {
+  if (out) *out=NULL;
+  if (value) *value=-1.0f;
+  if ((!out && !value) || (out && value))
+    return fail(err,cap,NML_CL_INVALID,"Invalid direct finite output");
   if (!a || (d && !b) || (b && b->owner!=a->owner) || (d && d->owner!=a->owner))
     return fail(err,cap,NML_CL_INVALID,"Incompatible direct finite operands");
   size_t remaining=NML_CL_DIRECT_FINITE_LIMIT;
@@ -88,10 +161,23 @@ int nml_cl_finite_direct(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
       ARG(kernel,6,flag->memory);
       status=native(rc,"clSetKernelArg(direct finite)",err,cap);
       size_t global=1;
-      if (!status) status=execute(c,kernel,1,&global,NULL,err,cap);
+      if (!status) {
+        if (value) status=finite_read_locked(c,kernel,flag,value,err,cap);
+        else status=execute(c,kernel,1,&global,NULL,err,cap);
+      }
     }
   }
-  if (status && flag) free_locked(flag); else *out=flag;
+  if (flag && (status || value)) free_locked(flag);
+  else if (out) *out=flag;
   pthread_mutex_unlock(&c->lock);
   return status;
+}
+
+int nml_cl_finite_direct(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
+                         nml_cl_buffer **out,char *err,size_t cap) {
+  return finite_direct_impl(a,b,d,out,NULL,err,cap);
+}
+int nml_cl_finite_direct_read(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
+                              float *value,char *err,size_t cap) {
+  return finite_direct_impl(a,b,d,NULL,value,err,cap);
 }

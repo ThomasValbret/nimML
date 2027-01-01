@@ -245,3 +245,56 @@ current checkout on the same runner, using the same four workloads,
 unchanged PyTorch tolerances. Previous isolated GEMM and vector
 projection regressions remain active. No speed claim until measured;
 no physical GPU qualification or universal cutoff optimum.
+
+## Lot 113 — Dependent blocking read for bounded finite validation
+
+The exact merged lot 112 (0f39904d1f78e0bf920a8553f74ebf320cf829b4)
+passed all fifteen workflows. Its paired benchmark measured CPU decode
+speedups 1.10x–1.24x against lot 111. Lot 113 targets the remaining
+explicit queue finish between a small finite scan and its scalar read.
+
+For decoder-only CPU checks of up to 4096 total coefficients, the
+native bridge allocates the same one-float flag, enqueues the same
+kernel, and makes a blocking read with the producer event in its
+explicit wait list. Successful completion of this read establishes
+completion of the producer and consumer; no intervening clFinish
+is required. The context lock covers the entire sequence. Nothing
+becomes asynchronous at the public boundary. The old finish/read
+path remains available when the optional event-release symbol
+cannot be resolved; ordinary contexts resolve it lazily, without
+requesting profiling timestamps. The public finite primitives and
+GPU dispatch are unchanged.
+
+A failed enqueue, missing producer event, failed dependent read or
+dependency execution error returns no valid scalar, attempts to
+drain the queue, and permanently blocks buffer reuse as in the
+established command-failure policy. The first operation error
+survives drainage failure. Every returned event is released once;
+a plain-context release error fails the check, while profiling
+release/timestamp errors retain their existing observable diagnostic
+semantics. No claim is made about recovery from a broken driver.
+The private flag is freed only after success or this failure path.
+All numerical validation boundaries, finite checks, and global KV
+transaction semantics are retained.
+
+The non-computing queue mock verifies the explicit dependency,
+zero clFinish calls on success, stale cached-flag overwrite,
+failure/drain and event accounting, and optional-symbol fallback.
+The actual OpenCL C suite exercises both the old and new paths
+against host classification and exact profiling counts. Six isolated
+shapes measure the original two-dispatch reduction, lot 112
+finish/read, and dependent read, rotating and reversing order
+(three warmup rounds and 15 timed rounds), with no timed native
+buffer creates. Model-level bitwise tests retain all previous
+rollback cases. The reference campaign compares exact lot 112
+with the candidate on the same runner, requiring unchanged
+50 kernels, 57 logical allocations and 18 scalar reads for the
+two-layer CPU greedy+decode fixture (GPU: 67/74/18). clFinish is
+not an enqueue or an allocation and is not included in these counts.
+
+The latency driver accepts --lot112 and --candidate, preserving
+older modes. The paired campaign retains four workloads, 900
+ordinary timings and 80 separate diagnostic scopes, exact native
+observations and unchanged PyTorch thresholds. No timing pass gate,
+no GPU performance claim and no removal of validation or rollback
+coverage.
