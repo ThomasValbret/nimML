@@ -227,3 +227,13 @@ completion is uncertain; profiling accounting remains observable.
 Public finite APIs, physical GPU path, arithmetic, larger reductions
 and atomic KV publication are unchanged. See
 [paired benchmark](GPU_DECODER_BENCHMARK.md) for qualification.
+
+## Lot 114 — private CPU small-row RMSNorm fusion
+
+For 1–7 rows and width <=4096, the CPU decoder combines the existing
+RMS preparation and affine expressions in one kernel. Inverse and
+normalized intermediate validity is encoded in the output before its
+existing finite validation; invalid values cannot be concealed by zero
+scale. The two temporary tensors are not allocated. Public LayerNorm,
+RMSNorm, VJPs, larger shapes and physical GPU behavior stay unchanged.
+No changed transaction boundary. See [paired benchmark](GPU_DECODER_BENCHMARK.md).

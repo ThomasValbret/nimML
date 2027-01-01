@@ -119,3 +119,31 @@ int nml_cl_norm_backward(nml_cl_buffer *z,nml_cl_buffer *inv,
   } else { *out_dx=dx; *out_ds=ds; *out_db=db; }
   pthread_mutex_unlock(&c->lock); return status;
 }
+
+int nml_cl_decoder_rms_affine(nml_cl_buffer *x,nml_cl_buffer *scale,
+    int rows,int width,float eps,nml_cl_buffer **out,char *err,size_t cap) {
+  if(!out) return fail(err,cap,NML_CL_INVALID,"Nil fused RMS output");
+  *out=NULL;
+  if(rows<1 || rows>=8 || width>NML_CL_RMS_FUSED_WIDTH ||
+     !norm_geometry(x,rows,width,1) || !norm_operand(x,scale,(size_t)width) ||
+     !isfinite(eps) || eps<=0.0f)
+    return fail(err,cap,NML_CL_INVALID,"Invalid fused RMS geometry or epsilon");
+  nml_cl_context *c=x->owner;
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap);
+  nml_cl_buffer *y=NULL; H k=NULL;
+  if(!status) status=allocate(c,x->count,&y,err,cap);
+  if(!status) {
+    k=norm_kernel(c,"decoder_rms_affine",&status,err,cap);
+    if(!status) {
+      I rc=0,nr=rows,nw=width; size_t global=(size_t)rows;
+      ARG(k,0,x->memory); ARG(k,1,scale->memory); ARG(k,2,y->memory);
+      ARG(k,3,nr); ARG(k,4,nw); ARG(k,5,eps);
+      status=native(rc,"clSetKernelArg(fused RMS)",err,cap);
+      if(!status) status=execute(c,k,1,&global,NULL,err,cap);
+    }
+  }
+  if(k) c->api.release_kernel(k);
+  if(status && y) free_locked(y); else *out=y;
+  pthread_mutex_unlock(&c->lock); return status;
+}

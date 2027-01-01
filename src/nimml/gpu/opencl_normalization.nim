@@ -15,6 +15,10 @@ proc nativeNormBackward(z,inv,scale,upstream: ptr NativeBuffer; rows,width,mode:
     dx,ds,db: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_norm_backward",header:normHeader,raises:[].}
 
+proc nativeDecoderRmsAffine(x,scale: ptr NativeBuffer; rows,width: cint;
+    eps: float32; y: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_rms_affine",header:normHeader,raises:[].}
+
 proc close*(g: OpenClNormGrads) =
   close(g.input)
   close(g.scale)
@@ -54,6 +58,22 @@ proc normForward(x,scale,bias: OpenClTensor; epsilon: float32; mode: int;
       raise newException(OpenClError,"Normalization bias shape mismatch")
     if not inputsValidated: requireFiniteGroup([x,scale,bias])
   elif not inputsValidated: requireFiniteGroup([x,scale])
+  # The private CPU decoder can fuse RMS preparation and affine for small
+  # row counts. The kernel checks the inverse and normalized intermediate,
+  # marking invalid rows/coefficients NaN; the output is checked before use.
+  # Public norm, backward, GPU, and larger geometries stay unchanged.
+  if inputsValidated and mode==1 and not x.owner.info.isGpu and
+      rows in 1..7 and width<=4096:
+    var error: ErrorBuffer
+    try:
+      result=outputTensor(x.owner,x.dims)
+      checked(nativeDecoderRmsAffine(x.native,scale.native,cint(rows),cint(width),
+        epsilon,addr result.native,addr error[0],csize_t(error.len)),error)
+      decoderFinite(result)
+      return
+    except:
+      close(result)
+      raise
   # Only the private immutable decoder reuses a finite input proof.
   # Affine uses fixed validated geometry, not data-dependent indexing.
   # Its output AND both statistics are still checked before publication.
