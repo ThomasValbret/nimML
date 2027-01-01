@@ -237,3 +237,15 @@ existing finite validation; invalid values cannot be concealed by zero
 scale. The two temporary tensors are not allocated. Public LayerNorm,
 RMSNorm, VJPs, larger shapes and physical GPU behavior stay unchanged.
 No changed transaction boundary. See [paired benchmark](GPU_DECODER_BENCHMARK.md).
+
+## Lot 115 — private CPU small-row fused attention
+
+The decoder uses a single ordered forward attention kernel when
+1<=B*Tq<=7 on CPU OpenCL. Row maximum and reciprocal shifted exponential
+sum remain private instead of occupying a global statistics buffer.
+Same score passes and accumulation order, same causal visibility,
+same GQA/MQA mapping. The cached path copies new K/V first, as a
+separate completed command, and publishes no length until the entire
+decoder succeeds. All finite checks, public attention/append APIs,
+backward, larger geometry and physical GPU behavior remain unchanged.
+See [paired benchmark](GPU_DECODER_BENCHMARK.md).

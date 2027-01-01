@@ -18,6 +18,10 @@ proc nativeKvCreate(ctx: ptr NativeContext; batch,heads,capacity,width: cint;
 proc nativeKvStep(q,nk,nv,k,v: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
     capacity: cint; output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_kv_step",header:decodeHeader,raises:[].}
+proc nativeDecoderKvStep(q,nk,nv,k,v: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
+    capacity: cint; output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_kv_step",header:decodeHeader,raises:[].}
+
 proc nativeKvSnapshot(k,v: ptr NativeBuffer; batch,heads,capacity,width,length: cint;
     outK,outV: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_kv_snapshot",header:decodeHeader,raises:[].}
@@ -158,7 +162,9 @@ proc stageKvAttention(c: OpenClKvCache; q,k,v: OpenClTensor;
   var error: ErrorBuffer
   try:
     result=outputTensor(c.owner,q.dims)
-    checked(nativeKvStep(q.native,k.native,v.native,c.keys.native,c.values.native,
+    let forward=if decoderChecks and not c.owner.info.isGpu: nativeDecoderKvStep
+                else: nativeKvStep
+    checked(forward(q.native,k.native,v.native,c.keys.native,c.values.native,
       addr spec,cint(c.capacity),addr result.native,addr error[0],
       csize_t(error.len)),error)
     if decoderChecks: decoderFinite(result)

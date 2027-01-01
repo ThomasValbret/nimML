@@ -16,4 +16,9 @@ int nml_cl_kv_snapshot(nml_cl_buffer *keys,nml_cl_buffer *values,int batch,int h
 int nml_cl_rope(nml_cl_buffer *x,nml_cl_buffer *table,int batch,int heads,
     int tokens,int width,int rotary_dim,int positions,int offset,int layout,
     int inverse,nml_cl_buffer **out,char *err,size_t cap);
+/* Private decoder append: same staged suffix, optionally fused forward.
+ * Length publication remains the caller's responsibility. */
+int nml_cl_decoder_kv_step(nml_cl_buffer *q,nml_cl_buffer *new_k,nml_cl_buffer *new_v,
+    nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
+    int capacity,nml_cl_buffer **out,char *err,size_t cap);
 #endif

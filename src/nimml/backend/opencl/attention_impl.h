@@ -28,14 +28,35 @@ static int attn_geometry(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
          qc==q->count && kc==k->count && kc==v->count &&
          *qr<=SIZE_MAX/(2*sizeof(float));
 }
-static H attn_kernel(nml_cl_context *c,int *status,char *err,size_t cap) {
-  I rc=0; H kernel=c->api.kernel(c->program,"attention_rows",&rc);
+static H attn_kernel_named(nml_cl_context *c,const char *name,int *status,char *err,size_t cap) {
+  I rc=0; H kernel=c->api.kernel(c->program,name,&rc);
   if(rc || !kernel) {
     if(kernel) c->api.release_kernel(kernel);
     *status=native(rc?rc:-48,"clCreateKernel(attention)",err,cap);
     return NULL;
   }
   return kernel;
+}
+static H attn_kernel(nml_cl_context *c,int *status,char *err,size_t cap) {
+  return attn_kernel_named(c,"attention_rows",status,err,cap);
+}
+/* Called only after geometry validation; no overflow in the cutoff test. */
+static int attn_small_forward(const nml_cl_attention_spec *s,int requested) {
+  return requested && s->batch>0 && s->queries>0 && s->queries<=7/s->batch;
+}
+static int attn_fused_run(nml_cl_context *c,H kernel,nml_cl_buffer *q,
+    nml_cl_buffer *k,nml_cl_buffer *v,nml_cl_buffer *y,
+    const nml_cl_attention_spec *s,size_t qr,int key_stride,char *err,size_t cap) {
+  I rc=0,hq=s->query_heads,hkv=s->kv_heads,tq=s->queries,tk=s->keys,d=s->width,
+    causal=s->causal,offset=s->query_offset,stride=key_stride;
+  UL qrows=qr; float scale=s->scale;
+  ARG(kernel,0,q->memory); ARG(kernel,1,k->memory); ARG(kernel,2,v->memory);
+  ARG(kernel,3,y->memory); ARG(kernel,4,qrows);
+  ARG(kernel,5,hq); ARG(kernel,6,hkv); ARG(kernel,7,tq); ARG(kernel,8,tk);
+  ARG(kernel,9,d); ARG(kernel,10,causal); ARG(kernel,11,offset);
+  ARG(kernel,12,scale); ARG(kernel,13,stride);
+  int status=native(rc,"clSetKernelArg(fused attention)",err,cap);
+  return status?status:execute(c,kernel,1,&qr,NULL,err,cap);
 }
 static int attn_run(nml_cl_context *c,H kernel,nml_cl_buffer *q,nml_cl_buffer *k,
     nml_cl_buffer *v,nml_cl_buffer *g,nml_cl_buffer *stats,nml_cl_buffer *delta,
@@ -65,8 +86,8 @@ static int attn_zero(nml_cl_context *c,nml_cl_buffer *x,char *err,size_t cap) {
   int status=native(rc,"clSetKernelArg(empty attention gradient)",err,cap);
   return status?status:execute(c,kernel,1,&x->count,NULL,err,cap);
 }
-int nml_cl_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
-    const nml_cl_attention_spec *s,nml_cl_buffer **out,char *err,size_t cap) {
+static int attention_forward_impl(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
+    const nml_cl_attention_spec *s,int fuse,nml_cl_buffer **out,char *err,size_t cap) {
   if(!out) return fail(err,cap,NML_CL_INVALID,"Nil attention output");
   *out=NULL; size_t qr=0,kr=0;
   if(!attn_geometry(q,k,v,s,&qr,&kr))
@@ -74,17 +95,31 @@ int nml_cl_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
   nml_cl_context *c=q->owner;
   pthread_mutex_lock(&c->lock);
   int status=live(c,err,cap); nml_cl_buffer *y=NULL,*stats=NULL; H kernel=NULL;
+  fuse=attn_small_forward(s,fuse);
   if(!status) status=allocate(c,q->count,&y,err,cap);
-  if(!status && qr) status=allocate(c,2*qr,&stats,err,cap);
+  if(!status && qr && !fuse) status=allocate(c,2*qr,&stats,err,cap);
   if(!status && qr) {
-    kernel=attn_kernel(c,&status,err,cap);
-    if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,NULL,NULL,s,qr,kr,s->keys,0,err,cap);
-    if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,y,NULL,s,qr,kr,s->keys,1,err,cap);
+    if(fuse) {
+      kernel=attn_kernel_named(c,"attention_fused_forward",&status,err,cap);
+      if(!status) status=attn_fused_run(c,kernel,q,k,v,y,s,qr,s->keys,err,cap);
+    } else {
+      kernel=attn_kernel(c,&status,err,cap);
+      if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,NULL,NULL,s,qr,kr,s->keys,0,err,cap);
+      if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,y,NULL,s,qr,kr,s->keys,1,err,cap);
+    }
   }
   if(kernel) c->api.release_kernel(kernel);
   if(stats) free_locked(stats);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
+}
+int nml_cl_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
+    const nml_cl_attention_spec *s,nml_cl_buffer **out,char *err,size_t cap) {
+  return attention_forward_impl(q,k,v,s,0,out,err,cap);
+}
+int nml_cl_decoder_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
+    const nml_cl_attention_spec *s,nml_cl_buffer **out,char *err,size_t cap) {
+  return attention_forward_impl(q,k,v,s,1,out,err,cap);
 }
 int nml_cl_attention_backward(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
     nml_cl_buffer *g,const nml_cl_attention_spec *s,

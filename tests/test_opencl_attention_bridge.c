@@ -21,6 +21,7 @@ static nml_cl_buffer *upload(nml_cl_context *c,float *data,size_t count) {
   return b;
 }
 #define FWD() nml_cl_attention(q,k,v,&s,&y,err,sizeof(err))
+#define FUSED() nml_cl_decoder_attention(q,k,v,&s,&y,err,sizeof(err))
 #define BWD() nml_cl_attention_backward(q,k,v,g,&s,&dq,&dk,&dv,err,sizeof(err))
 int main(int argc,char **argv) {
   assert(argc==2);
@@ -40,6 +41,11 @@ int main(int argc,char **argv) {
       *v=upload(c,host,6),*g=upload(c,host,8);
     int before=live_count(); assert(nml_cl_used(c)==112);
     if(i<2) assert(FWD()==NML_CL_MEMORY && !y);
+    if(i==0) assert(FUSED()==NML_CL_MEMORY && !y);
+    if(i==1) {
+      assert(FUSED()==0 && y && nml_cl_used(c)==144);
+      nml_cl_buffer_release(y); y=NULL;
+    }
     assert(BWD()==NML_CL_MEMORY && !dq && !dk && !dv);
     assert(nml_cl_used(c)==112 && live_count()==before);
     nml_cl_buffer_release(q); nml_cl_buffer_release(k);
@@ -58,6 +64,10 @@ int main(int argc,char **argv) {
     assert(BWD()==NML_CL_RUNTIME && !dq && !dk && !dv);
     assert(nml_cl_used(c)==112 && live_count()==before);
   }
+  inject(1,0); assert(FUSED()==NML_CL_RUNTIME && !y);
+  assert(nml_cl_used(c)==112 && live_count()==before);
+  inject(0,1); assert(FUSED()==NML_CL_RUNTIME && !y);
+  assert(nml_cl_used(c)==112 && live_count()==before);
   inject(0,1);
   assert(FWD()==NML_CL_RUNTIME && !y);
   assert(BWD()==NML_CL_RUNTIME && !dq && !dk && !dv);
@@ -66,6 +76,7 @@ int main(int argc,char **argv) {
   for(int i=0;i<3;++i) {
     setenv(faults[i],"1",1);
     assert(FWD()!=0 && !y);
+    assert(FUSED()!=0 && !y);
     assert(BWD()!=0 && !dq && !dk && !dv);
     unsetenv(faults[i]);
     assert(nml_cl_used(c)==112 && live_count()==before);
@@ -92,6 +103,7 @@ int main(int argc,char **argv) {
         s.queries=INT_MAX;s.keys=INT_MAX;s.width=INT_MAX;s.query_offset=0;break;
     }
     assert(FWD()==NML_CL_INVALID && !y);
+    assert(FUSED()==NML_CL_INVALID && !y);
     assert(BWD()==NML_CL_INVALID && !dq && !dk && !dv);
   }
   s=valid;
@@ -99,8 +111,12 @@ int main(int argc,char **argv) {
   nml_cl_context *other=openctx(argv[1],0);
   nml_cl_buffer *foreign=upload(other,host,6);
   assert(nml_cl_attention(q,foreign,v,&s,&y,err,sizeof(err))==NML_CL_INVALID && !y);
+  assert(nml_cl_decoder_attention(q,foreign,v,&s,&y,err,sizeof(err))==NML_CL_INVALID && !y);
+  assert(nml_cl_decoder_attention(q,k,v,&s,NULL,err,sizeof(err))==NML_CL_INVALID);
   nml_cl_buffer_release(foreign); nml_cl_release(other);
   assert(FWD()==0 && y); nml_cl_buffer_release(y); y=NULL;
+  assert(FUSED()==0 && y && nml_cl_used(c)==144);
+  nml_cl_buffer_release(y); y=NULL;
   assert(BWD()==0 && dq && dk && dv && dq!=dk && dk!=dv && dq!=dv);
   assert(nml_cl_used(c)==192);
   nml_cl_buffer_release(dq); nml_cl_buffer_release(dk); nml_cl_buffer_release(dv);
@@ -108,6 +124,8 @@ int main(int argc,char **argv) {
   /* Empty query rows and nonempty K/V require zeroing both gradients. */
   nml_cl_buffer *empty=upload(c,NULL,0); s.queries=0; s.query_offset=3;
   assert(nml_cl_attention(empty,k,v,&s,&y,err,sizeof(err))==0 && y);
+  nml_cl_buffer_release(y); y=NULL;
+  assert(nml_cl_decoder_attention(empty,k,v,&s,&y,err,sizeof(err))==0 && y);
   nml_cl_buffer_release(y); y=NULL;
   inject(2,0);
   assert(nml_cl_attention_backward(empty,k,v,empty,&s,&dq,&dk,&dv,err,sizeof(err))==NML_CL_RUNTIME);
@@ -120,6 +138,7 @@ int main(int argc,char **argv) {
   assert(nml_cl_download(q,readback,8,err,sizeof(err))==0 && memcmp(host,readback,32)==0);
   s=valid; assert(nml_cl_close(c,err,sizeof(err))==0);
   assert(FWD()==NML_CL_INVALID && !y);
+  assert(FUSED()==NML_CL_INVALID && !y);
   assert(BWD()==NML_CL_INVALID && !dq && !dk && !dv);
   nml_cl_release(c);
   nml_cl_buffer_release(q); nml_cl_buffer_release(k);

@@ -9,7 +9,8 @@ void nml_attn_mock_fail(int run,int kernel) {
   run_index=0; fail_run=run; fail_kernel=kernel;
 }
 H clCreateKernel(H p,const char *name,I *err) {
-  if(fail_kernel && strcmp(name,"attention_rows")==0) {
+  if(fail_kernel && (strcmp(name,"attention_rows")==0 ||
+                     strcmp(name,"attention_fused_forward")==0)) {
     *err=-48; return NULL;
   }
   return baseCreateKernel(p,name,err);
