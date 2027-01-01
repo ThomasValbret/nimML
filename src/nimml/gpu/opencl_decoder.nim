@@ -225,6 +225,30 @@ proc fusedDecoderGateUp(m: OpenClDecoder; l: DecoderLayerDev;
     close(result)
     raise
 
+proc nativeDecoderPrefillMatmul(a,b: ptr NativeBuffer; rows,inner,cols: cint;
+    output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_prefill_matmul",header:decoderHeader,raises:[].}
+
+proc decoderMatmul(a,b: OpenClTensor): OpenClTensor =
+  ## The CPU OpenCL diagnostic identified prefill arithmetic as the bottleneck.
+  ## Use the CPU-test register-blocked path only for eligible decoder GEMMs.
+  ## Public matmul, the small-row fused path and physical GPU behavior stay
+  ## unchanged until separate hardware qualification.
+  requirePair(a,b)
+  decoderRequire(a.dims.len==2 and b.dims.len==2 and a.dims[1]==b.dims[0],
+                 "Decoder matrix geometry")
+  let (rows,inner,cols)=(a.dims[0],a.dims[1],b.dims[1])
+  if a.owner.info.isGpu or rows<8 or inner<1 or cols<8:
+    return matmul(a,b)
+  var error: ErrorBuffer
+  try:
+    result=outputTensor(a.owner,[rows,cols])
+    checked(nativeDecoderPrefillMatmul(a.native,b.native,cint(rows),cint(inner),
+      cint(cols),addr result.native,addr error[0],csize_t(error.len)),error)
+  except:
+    close(result)
+    raise
+
 proc decoderInput(m: OpenClDecoder; x: OpenClTensor; embedded: bool;
                   batchExpected=0; remaining=0): tuple[batch,tokens:int] =
   requireDecoder(m)
@@ -276,9 +300,9 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
       close(norm)
     else:
       # Keep the existing GEMM path for prefill, including tiled dispatch.
-      q=matmul(norm,l.wq)
-      k=matmul(norm,l.wk)
-      v=matmul(norm,l.wv)
+      q=decoderMatmul(norm,l.wq)
+      k=decoderMatmul(norm,l.wk)
+      v=decoderMatmul(norm,l.wv)
       requireFiniteGroup([q,k,v])
       close(norm)
       qh=takeHeadLayout(q,batch,tokens,c.queryHeads,hd,false)
@@ -297,7 +321,7 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
       attended=stageKvAttention(cache,rq,rk,vh)
     close(rq); close(rk); close(vh)
     merged=takeHeadLayout(attended,batch,tokens,c.queryHeads,hd,true)
-    projected=matmul(merged,l.wo)
+    projected=decoderMatmul(merged,l.wo)
     close(merged)
     # IEEE FP32 addition with a finite residual cannot hide NaN or Inf.
     # Check the residual sum instead of scanning the projection twice.
@@ -309,12 +333,12 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
       gated=fusedDecoderGateUp(m,l,norm2,batch*tokens)
       close(norm2)
     else:
-      gate=matmul(norm2,l.gate)
-      up=matmul(norm2,l.up)
+      gate=decoderMatmul(norm2,l.gate)
+      up=decoderMatmul(norm2,l.up)
       close(norm2)
       gated=decoderGate(gate,up)
       close(gate); close(up)
-    down=matmul(gated,l.down)
+    down=decoderMatmul(gated,l.down)
     close(gated)
     # Same nonfinite-propagation argument for the second residual.
     result=add(residual,down)
@@ -342,7 +366,7 @@ proc decoderRun(m: OpenClDecoder; x: OpenClTensor; batch,tokens,offset: int;
       hidden=next
     normal=normForward(hidden,m.finalNorm,nil,m.config.epsilon,1,inputsValidated=true)
     close(hidden)
-    logits=matmul(normal,m.lmHead)
+    logits=decoderMatmul(normal,m.lmHead)
     close(normal)
     requireFinite(logits)
     # Own the only handle. Retag the fresh logits without a vocabulary-sized

@@ -173,3 +173,16 @@ workload, structural ceilings per token are 67 kernels, 18 scalar reads
 (72 bytes), 74 logical allocations, versus 83/20/86. Newly allocated
 payload must decrease and internal uploads remain zero. These count
 targets are not wall-clock throughput or hardware qualification.
+
+## Lot 110 — CPU-test prefill projection
+
+The private decoder dispatches a register-blocked 4x4 GEMM for CPU
+OpenCL contexts when rows>=8, inner>0 and cols>=8. All other cases,
+including physical GPU contexts, keep the previous paths. The kernel
+reuses float4 weights across four rows without workgroup barriers;
+ordered explicit FMA and former tile8 zero-padding are preserved.
+No weight copies, additional device scratch, or public API changes.
+The existing validation and atomic KV commit remain. See
+[paired prefill benchmark](GPU_DECODER_BENCHMARK.md) for qualification
+and measured latency methodology. CPU-test execution is explicit,
+never a GPU fallback.

@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import subprocess
 import sys
@@ -217,11 +218,30 @@ def compare(reference, actual, *, exact=False):
     return maximum
 
 
-def order(round_index, case_index):
+def order(round_index, case_index, participants=LABELS):
     # Rotate and reverse order across blocks. One worker active at a time.
-    shift = (2*round_index + case_index) % len(LABELS)
-    labels = LABELS[shift:] + LABELS[:shift]
+    shift = (2*round_index + case_index) % len(participants)
+    labels = participants[shift:] + participants[:shift]
     return labels[::-1] if round_index % 2 else labels
+
+
+def engine_selection(args, current_commit):
+    """Preserve the historical campaign; optionally compare 108 to HEAD."""
+    if args.candidate is not None:
+        assert args.lot106 is None and args.lot107 is None and args.lot108 is not None
+        assert re.fullmatch(r"[0-9a-f]{40}", current_commit)
+        assert current_commit != COMMITS["108"]
+        commits = {"108":COMMITS["108"], "candidate":current_commit}
+        workers = {"108":args.lot108.resolve(), "candidate":args.candidate.resolve()}
+        participants = ["108-off","candidate-off","torch","candidate-on","108-on"]
+        pairs = [("108","candidate")]
+    else:
+        assert all(getattr(args,"lot"+lot) is not None for lot in COMMITS)
+        commits = dict(COMMITS)
+        workers = {key:getattr(args,"lot"+key).resolve() for key in commits}
+        participants = LABELS
+        pairs = [("106","107"),("107","108"),("106","108")]
+    return commits,workers,participants,pairs
 
 
 def run_campaign(args):
@@ -240,9 +260,14 @@ def run_campaign(args):
     out, fixtures = args.output, args.fixtures
     out.mkdir(parents=True,exist_ok=False)
     fixtures.mkdir(parents=True,exist_ok=False)
-    workers = {key: getattr(args, "lot"+key).resolve() for key in COMMITS}
+    current_commit = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+        ["git","rev-parse","HEAD"],text=True).strip()
+    if args.candidate is not None:
+        assert current_commit == subprocess.check_output(
+            ["git","rev-parse","HEAD"],text=True).strip()
+    commits,workers,participants,pairs = engine_selection(args,current_commit)
     hashes = {key: digest(path) for key,path in workers.items()}
-    assert len(set(hashes.values())) == len(COMMITS)
+    assert len(set(hashes.values())) == len(commits)
     models = create_fixtures(fixtures)
     dump(out / "models.json", models)
     all_cases = []
@@ -255,11 +280,11 @@ def run_campaign(args):
         case_dir = out / case_name
         case_dir.mkdir()
         dump(case_dir / "request.json", req)
-        samples = {label: [] for label in LABELS}
+        samples = {label: [] for label in participants}
         diagnostics, canonical, observations, schedule, setup = {}, {}, {}, [], {}
         devices = set()
         for round_index in range(ROUNDS):
-            run_order = order(round_index,case_index)
+            run_order = order(round_index,case_index,participants)
             schedule.append(run_order)
             for label in run_order:
                 output = case_dir / f"{label}-r{round_index}"
@@ -269,7 +294,7 @@ def run_campaign(args):
                            str(directory),str(output)]
                 else:
                     lot,mode = label.split("-")
-                    env["GITHUB_SHA"] = COMMITS[lot]
+                    env["GITHUB_SHA"] = commits[lot]
                     cmd = [str(workers[lot]),str(directory),str(output),mode,
                            "diagnostic" if round_index == 0 else "plain"]
                 run = subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=240)
@@ -281,7 +306,7 @@ def run_campaign(args):
                 p = receipt["plain"]
                 validate_phase(p,tokens,REPEATS,False)
                 if label != "torch":
-                    assert receipt["commit"] == COMMITS[lot]
+                    assert receipt["commit"] == commits[lot]
                     assert p["cache_on"] == (mode=="on")
                     assert p["is_gpu"] == (os.environ["NIMML_OPENCL_TEST_DEVICE"]=="gpu")
                     devices.add((p["device"],p["platform"],p["version"],p["is_gpu"]))
@@ -305,9 +330,9 @@ def run_campaign(args):
                 else:
                     canonical[label]=values
                 # Preserve raw JSON, logs and observation hash for every run;
-                # retain full observations once for CPU reference and lot108.
+                # retain full observations once for CPU reference, lot108 and candidate.
                 observations[output.name]=digest(sample_file)
-                if round_index!=0 or label not in ("torch","108-on"):
+                if round_index!=0 or label not in ("torch","108-on","candidate-on"):
                     sample_file.unlink()
                 samples[label].extend(dict(row, round=round_index) for row in p["samples"])
                 setup.setdefault(label,[]).append({key:p[key] for key in
@@ -316,9 +341,9 @@ def run_campaign(args):
                 print("PASS",case_name,label,"round",round_index,flush=True)
         assert len(devices)==1
         ref=canonical["torch"]
-        first=canonical["106-off"]
+        first=canonical["108-off" if args.candidate else "106-off"]
         errors={}
-        for label in LABELS:
+        for label in participants:
             if label!="torch":
                 compare(first,canonical[label],exact=True)
                 errors[label]=compare(ref,canonical[label])
@@ -340,10 +365,10 @@ def run_campaign(args):
                 rows[label]["max_abs_logit_error_vs_torch"]=errors[label]
         paired={}
         for mode in ("off","on"):
-            for old,new in (("106","107"),("107","108"),("106","108")):
+            for old,new in pairs:
                 before,after=f"{old}-{mode}",f"{new}-{mode}"
                 paired[f"{before}_to_{after}"]=paired_ratios(samples,before,after)
-        for lot in COMMITS:
+        for lot in commits:
             paired[f"{lot}-off_to_{lot}-on"]=paired_ratios(samples,f"{lot}-off",f"{lot}-on")
         result={"case":case_name,"model":model_name,"batch":batch,"prompt_tokens":tokens,
                 "decode_steps":STEPS,"order":schedule,"device":list(devices)[0],
@@ -358,8 +383,8 @@ def run_campaign(args):
         assert digest(fixtures / name / "config.json")==models[name]["config_sha256"]
     dump(out / "summary.json",{
         "schema":"nimml-decoder-latency-campaign/v1","success":True,
-        "source_commit":os.environ.get("GITHUB_SHA","local"),
-        "engine_commits":COMMITS,"worker_sha256":hashes,"models":models,
+        "source_commit":current_commit,
+        "engine_commits":commits,"worker_sha256":hashes,"models":models,
         "rounds":ROUNDS,"repeats_per_round":REPEATS,"warmups_per_round":WARMUP,
         "atol":ATOL,"rtol":RTOL,"pocl_threads":os.environ.get("POCL_MAX_PTHREAD_COUNT"),
         "python":sys.version,"torch":torch.__version__,"transformers":transformers.__version__,
@@ -381,7 +406,9 @@ def main():
     campaign.add_argument("--output",type=Path,required=True)
     campaign.add_argument("--fixtures",type=Path,required=True)
     for lot in COMMITS:
-        campaign.add_argument("--lot"+lot,type=Path,required=True)
+        campaign.add_argument("--lot"+lot,type=Path)
+    campaign.add_argument("--candidate",type=Path,
+                          help="compare exact merged 108 against current HEAD instead")
     args=parser.parse_args()
     if args.command=="torch-worker":
         torch_worker(args.directory,args.output)

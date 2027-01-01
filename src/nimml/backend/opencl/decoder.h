@@ -24,4 +24,9 @@ int nml_cl_decoder_qkv(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
 /* Ordered gate/up dot products followed by the same guarded SwiGLU. */
 int nml_cl_decoder_gate_up(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *up,
     int rows,int inner,int hidden,nml_cl_buffer **out,char *err,size_t cap);
+/* Private decoder CPU-test prefill GEMM: 4x4 register blocks, same
+ * ordered FMA and tile8 tail padding. No extra device storage.
+ * Other geometries delegate to the existing native matmul. */
+int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap);
 #endif

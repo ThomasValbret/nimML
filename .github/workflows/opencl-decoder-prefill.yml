@@ -1,0 +1,103 @@
+name: Paired OpenCL prefill GEMM benchmark
+on:
+  pull_request:
+    paths:
+      - 'src/nimml/gpu/opencl_decoder.nim'
+      - 'src/nimml/backend/opencl/**'
+      - 'tests/test_opencl_prefill_matmul.c'
+      - 'tools/ci/test_opencl_prefill_matmul.sh'
+      - 'tools/bench_decoder_latency.*'
+      - 'tools/test_bench_decoder_latency.py'
+      - 'tools/opencl_llama_requirements.txt'
+      - '.github/workflows/opencl-decoder-prefill.yml'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      NIMML_OPENCL_TEST_DEVICE: cpu
+      POCL_MAX_PTHREAD_COUNT: '2'
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Install CPU OpenCL test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: tools/opencl_llama_requirements.txt
+      - name: Install pinned CPU reference stack
+        run: |
+          python -m pip install -r tools/opencl_llama_requirements.txt
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          mkdir -p build/prefill-environment
+          python -m pip freeze > build/prefill-environment/versions.txt
+          lscpu > build/prefill-environment/cpu.txt
+          uname -a > build/prefill-environment/system.txt
+          clinfo > build/prefill-environment/opencl.txt
+          nim --version > build/prefill-environment/nim.txt
+      - name: Benchmark contract and native fault tests
+        run: |
+          python tools/test_bench_decoder_latency.py
+          bash tools/ci/test_opencl_decoder_bridge.sh
+      - name: Actual CPU OpenCL GEMM4 correctness and paired timings
+        run: |
+          cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
+          taskset -c "$cpus" bash tools/ci/test_opencl_prefill_matmul.sh build/prefill-environment/gemm4.json
+      - uses: actions/checkout@v4
+        with:
+          ref: 7c3d8eee29f9bef5881a869f6b5c1d7b51ae3424
+          path: .bench108
+          persist-credentials: false
+      - name: Compile identical benchmark source against lot 108 and current checkout
+        run: |
+          set -euo pipefail
+          test "$(git -C .bench108 rev-parse HEAD)" = 7c3d8eee29f9bef5881a869f6b5c1d7b51ae3424
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          cp tools/bench_decoder_latency.nim .bench108/tools/bench_decoder_latency.nim
+          cmp tools/bench_decoder_latency.nim .bench108/tools/bench_decoder_latency.nim
+          (
+            cd .bench108
+            nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
+              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-108 \
+              -o:../build/prefill-bench-108 tools/bench_decoder_latency.nim
+          )
+          nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
+            --passC:-O3 --passL:-lm --nimcache:build/prefill-nimcache-current \
+            -o:build/prefill-bench-current tools/bench_decoder_latency.nim
+          sha256sum tools/bench_decoder_latency.nim tools/bench_decoder_latency.py \
+            build/prefill-bench-108 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
+      - name: Paired end-to-end prefill and decode latency
+        run: |
+          python tools/bench_decoder_latency.py campaign \
+            --lot108 build/prefill-bench-108 --candidate build/prefill-bench-current \
+            --output build/prefill-report --fixtures build/prefill-fixtures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prefill-gemm4-report-${{ github.run_attempt }}
+          path: |
+            build/prefill-report/
+            build/prefill-environment/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prefill-gemm4-fixtures-${{ github.run_attempt }}
+          path: build/prefill-fixtures/
+          if-no-files-found: warn
