@@ -30,13 +30,14 @@ PROMPT = [[1, 7, 3, 11, 1], [2, 9, 4, 9, 6]]
 CHUNKS = [2, 1, 2]
 STEPS = 6
 # Exact previous lot, not a moving branch. Counts are structural, not timing.
-BASELINE_COMMIT = "0f39904d1f78e0bf920a8553f74ebf320cf829b4"
+BASELINE_COMMIT = "38205acd2c2bc09b96118afda46ff09f5a0fda3d"
 BASELINE_COUNTS = {"kernel_commands": 50, "scalar_bytes": 72,
                    "logical_allocations": 57}
 GPU_COUNTS = {"kernel_commands": 67, "scalar_bytes": 72,
               "logical_allocations": 74}
-# The dependent blocking read removes clFinish, not a counted kernel or read.
-OPTIMIZED_CEILINGS = dict(BASELINE_COUNTS)
+# Five fused small-row RMS norms in the two-layer fixture.
+OPTIMIZED_CEILINGS = {"kernel_commands": 45, "scalar_bytes": 72,
+                      "logical_allocations": 47}
 
 
 def write_json(path, value):
@@ -155,8 +156,8 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
                    for p in receipt["profiles"])
         expected_counts = GPU_COUNTS if receipt["is_gpu"] else OPTIMIZED_CEILINGS
         for p in receipt["profiles"]:
-            # Every kernel, scalar read, and allocation remains counted.
-            # The native mock separately verifies eliminated clFinish calls.
+            # Private RMS fusion removes one dispatch and two allocations
+            # per normalization, without dropping a validation read.
             for key, count in expected_counts.items():
                 assert p[key] == count, (key, p[key], count)
         actual = load_file(output.with_suffix(".safetensors"))
@@ -183,10 +184,15 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
             for before, after in zip(old["profiles"], receipt["profiles"], strict=True):
                 assert before["step"] == after["step"]
                 assert before["uploads"] == after["uploads"] == 0
-                for key, count in expected_counts.items():
+                old_counts = GPU_COUNTS if receipt["is_gpu"] else BASELINE_COUNTS
+                for key, count in old_counts.items():
                     assert before[key] == count, (key, before[key], count)
-                    assert after[key] == count, key
-                assert after["allocated_bytes"] == before["allocated_bytes"]
+                    assert after[key] == expected_counts[key], key
+                if receipt["is_gpu"]:
+                    assert after["allocated_bytes"] == before["allocated_bytes"]
+                else:
+                    # Each norm no longer allocates z (B*D) and inv (B).
+                    assert before["allocated_bytes"]-after["allocated_bytes"] == 5*4*2*(24+1)
                 paired.append({"cache": mode, "step": after["step"],
                                "before": before, "after": after})
         observations.append(actual)
@@ -202,7 +208,7 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
               "minimum_reference_argmax_margin": margin,
               "weights_sha256": digest(directory / "model.safetensors"),
               "config_sha256": digest(directory / "config.json"), "results": rows,
-              "paired_lot112_profiles": paired,
+              "paired_lot113_profiles": paired,
               "baseline_bitwise": baseline_worker is not None}
     write_json(directory / "comparison.json", result)
     print("PASS", name, "greedy tokens and logits", rows, flush=True)

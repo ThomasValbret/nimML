@@ -674,6 +674,7 @@ try:
     "multi_layer_atomic_commit":true,"cache_on_off":true,
     "deferred_validation_faults":20,"vector_projection_faults":14,"direct_finite_boundary":[4095,4096,4097],"singleton_layouts":true,
     "fused_projection_dispatch_boundary":[7,8,9],
+    "fused_rms_small_rows":true,
     "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
   let path=getEnv("NIMML_OPENCL_DECODER_REPORT")
   if path.len>0: writeFile(path,$report)

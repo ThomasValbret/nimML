@@ -12,4 +12,12 @@ int nml_cl_norm_affine(nml_cl_buffer *z,nml_cl_buffer *scale,nml_cl_buffer *bias
 int nml_cl_norm_backward(nml_cl_buffer *z,nml_cl_buffer *inv,
     nml_cl_buffer *scale,nml_cl_buffer *upstream,int rows,int width,int mode,
     nml_cl_buffer **dx,nml_cl_buffer **ds,nml_cl_buffer **db,char *err,size_t cap);
+/* Private decoder CPU small-row RMSNorm, forward only. Same preparation
+ * and affine arithmetic, with explicit nonfinite guards on normalized
+ * coefficients and inverse statistics before multiplying scale.
+ * Rows 1..7, width 1..4096. One independent output; no scratch tensors.
+ * Caller must finite-check the output before use. */
+#define NML_CL_RMS_FUSED_WIDTH 4096
+int nml_cl_decoder_rms_affine(nml_cl_buffer *x,nml_cl_buffer *scale,
+    int rows,int width,float eps,nml_cl_buffer **out,char *err,size_t cap);
 #endif

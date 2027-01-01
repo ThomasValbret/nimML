@@ -9,7 +9,8 @@ void nml_norm_mock_fail(int run,int kernel) {
   run_index=0; kernel_index=0; fail_run=run; fail_kernel=kernel;
 }
 H clCreateKernel(H p,const char *name,I *err) {
-  if(strncmp(name,"norm_",5)==0 && ++kernel_index==fail_kernel) {
+  if((strncmp(name,"norm_",5)==0 || strcmp(name,"decoder_rms_affine")==0) &&
+      ++kernel_index==fail_kernel) {
     *err=-48; return NULL;
   }
   return baseCreateKernel(p,name,err);

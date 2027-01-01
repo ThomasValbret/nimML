@@ -23,6 +23,52 @@ static nml_cl_buffer *upload(nml_cl_context *c,float *data,size_t count) {
 #define PREPARE(mode) nml_cl_norm_prepare(x,2,3,mode,1e-5f,&z,&iv,err,sizeof(err))
 #define AFFINE(mode) nml_cl_norm_affine(x,s,mode==0?b:NULL,2,3,mode,&y,err,sizeof(err))
 #define BACKWARD(mode) nml_cl_norm_backward(x,v,s,g,2,3,mode,&dx,&ds,&db,err,sizeof(err))
+static void test_fused_rms(const char *lib) {
+  float host[6]={1,2,3,4,5,6}, copy[6];
+  for(int mode=0;mode<2;++mode) {
+    nml_cl_context *ctx=openctx(lib,mode==0?36:0);
+    nml_cl_buffer *x=upload(ctx,host,6),*s=upload(ctx,host,3),*y=NULL;
+    int before=live_count(); size_t used=nml_cl_used(ctx); assert(used==36);
+#define FUSED() nml_cl_decoder_rms_affine(x,s,2,3,1e-5f,&y,err,sizeof(err))
+    if(mode==0) assert(FUSED()==NML_CL_MEMORY && !y);
+    else {
+      for(int type=0;type<2;++type) {
+        inject(type?0:1,type?1:0);
+        assert(FUSED()==NML_CL_RUNTIME && !y);
+        assert(nml_cl_used(ctx)==used && live_count()==before);
+      }
+      inject(0,0);
+      const char *faults[]={"NIMML_MOCK_ARG_FAIL","NIMML_MOCK_ALLOC_FAIL","NIMML_MOCK_RUN_FAIL"};
+      for(int i=0;i<3;++i) {
+        setenv(faults[i],"1",1); assert(FUSED()!=0 && !y);
+        unsetenv(faults[i]); assert(nml_cl_used(ctx)==used && live_count()==before);
+      }
+      const float eps[]={0,-1,NAN,INFINITY};
+      for(int i=0;i<4;++i)
+        assert(nml_cl_decoder_rms_affine(x,s,2,3,eps[i],&y,err,sizeof(err))==NML_CL_INVALID && !y);
+      assert(nml_cl_decoder_rms_affine(x,s,0,3,1e-5f,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_rms_affine(x,s,8,3,1e-5f,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_rms_affine(x,s,2,4097,1e-5f,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_rms_affine(x,s,3,2,1e-5f,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_rms_affine(x,s,2,3,1e-5f,NULL,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_context *other=openctx(lib,0);
+      nml_cl_buffer *foreign=upload(other,host,3);
+      assert(nml_cl_decoder_rms_affine(x,foreign,2,3,1e-5f,&y,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_buffer_release(foreign); nml_cl_release(other);
+      assert(FUSED()==0 && y && nml_cl_used(ctx)==used+24);
+      nml_cl_buffer_release(y); y=NULL;
+      assert(nml_cl_download(x,copy,6,err,sizeof(err))==0 && memcmp(copy,host,24)==0);
+      assert(nml_cl_download(s,copy,3,err,sizeof(err))==0 && memcmp(copy,host,12)==0);
+      assert(nml_cl_close(ctx,err,sizeof(err))==0);
+      assert(FUSED()==NML_CL_INVALID && !y);
+    }
+#undef FUSED
+    assert(nml_cl_used(ctx)==used && live_count()==before);
+    nml_cl_buffer_release(x); nml_cl_buffer_release(s); nml_cl_release(ctx);
+    assert(live_count()==0);
+  }
+  puts("PASS fused RMS native geometry, ownership and errors (NON-COMPUTING mock)");
+}
 int main(int argc,char **argv) {
   assert(argc==2);
   void *stub=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); assert(stub);
@@ -129,7 +175,8 @@ int main(int argc,char **argv) {
   nml_cl_release(ctx);
   nml_cl_buffer_release(x); nml_cl_buffer_release(v); nml_cl_buffer_release(s);
   nml_cl_buffer_release(b); nml_cl_buffer_release(g);
-  assert(live_count()==0); dlclose(stub);
+  assert(live_count()==0);
+  test_fused_rms(argv[1]); dlclose(stub);
   puts("PASS normalization native allocation, failure, ownership (NON-COMPUTING mock)");
   return 0;
 }

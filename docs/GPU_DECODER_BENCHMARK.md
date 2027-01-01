@@ -298,3 +298,49 @@ ordinary timings and 80 separate diagnostic scopes, exact native
 observations and unchanged PyTorch thresholds. No timing pass gate,
 no GPU performance claim and no removal of validation or rollback
 coverage.
+
+## Lot 113 results and lot 114 — fused RMSNorm
+
+All fifteen lot 113 workflows passed. The paired report artifact 18392085354
+has SHA256 5fcc5754b3d6d4a3e5aed07da8760f88d9359c4d0188d85d2b96993a22db4021
+and 142 verified internal hashes. Same runner PoCL CPU Intel Xeon Platinum
+8573C, 900 primary timings and 80 separate diagnostic scopes, bitwise
+native/PyTorch qualification. Cached median paired round decode speedups
+1.158x, 1.226x, 0.900x, 1.123x. Pooled median latencies (ms) lot112 to
+113: 1.948 to 1.628, 1.888 to 1.690, 3.277 to 3.608, 4.124 to 3.683.
+The medium B1 regression is retained. The isolated dependent reads
+speed up the previous direct validation by 1.38x–2.08x. These
+measurements do not prove a universal speedup or physical GPU benefit.
+
+Lot 114 changes only private inference RMSNorm on CPU OpenCL, for 1–7
+rows and width <=4096. One work item per row uses the same scaled,
+compensated FP32 preparation, inverse and normalized expressions as
+the previous kernel, then applies the scale directly. Nonfinite inverse
+or normalized intermediates become NaN in the output, including when
+scale is zero; the existing decoder finite check rejects the result
+before use. The normal zero-row-statistic branch preserves the multiply
+by scale (including signed zero). No z or inverse tensors are allocated.
+No change to the public normalization APIs, backward, LayerNorm, larger
+geometries, model arithmetic, or physical GPU dispatch. No fast math.
+The dispatch cutoff bounds ordered work; not an optimality claim.
+
+Actual OpenCL C qualification compares old preparation+affine and fused
+output bitwise where the original intermediates and output are finite,
+with identical rejection classification otherwise. FP64 oracle on
+finite cases, signed zero, extreme magnitudes, NaN and Inf even with
+zero scale, widths 1–4096, several row counts and both cache settings.
+Profiling checks 2 to 1 kernel and 3 to 1 allocations in the isolated
+norm producer, no upload/readback in that scope. Native fault tests and
+all decoder rollback/full/chunk tests stay enabled. Six isolated shapes,
+three warmup and fifteen alternating measured pairs without new native
+allocations. Timing excludes validation/observation readbacks and setup.
+
+The paired Llama fixture requires 50 to 45 kernels, 57 to 47 logical
+allocations, unchanged 18 scalar reads and 1000 fewer allocated bytes
+per two-layer CPU generation step (five RMS norms, two rows, width 24).
+All outputs must match bitwise to exact merged lot 113
+(38205acd2c2bc09b96118afda46ff09f5a0fda3d), with unchanged PyTorch thresholds. GPU counts unchanged.
+The historical benchmark modes remain available; --lot113 --candidate
+compares the same four workloads, 900 primary timings and 80 diagnostic
+scopes on the same runner. All earlier isolated regressions stay enabled,
+no timing pass threshold. No physical GPU qualification.
