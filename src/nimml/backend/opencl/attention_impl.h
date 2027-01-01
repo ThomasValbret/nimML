@@ -100,7 +100,7 @@ static int attention_forward_impl(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffe
   if(!status && qr && !fuse) status=allocate(c,2*qr,&stats,err,cap);
   if(!status && qr) {
     if(fuse) {
-      kernel=attn_kernel_named(c,"attention_fused_forward",&status,err,cap);
+      kernel=decoder_kernel_get(c,"attention_fused_forward",&status,err,cap);
       if(!status) status=attn_fused_run(c,kernel,q,k,v,y,s,qr,s->keys,err,cap);
     } else {
       kernel=attn_kernel(c,&status,err,cap);
@@ -108,7 +108,8 @@ static int attention_forward_impl(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffe
       if(!status) status=attn_run(c,kernel,q,k,v,NULL,stats,NULL,y,NULL,s,qr,kr,s->keys,1,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  if(fuse) decoder_kernel_done(c,kernel,status);
+  else if(kernel) c->api.release_kernel(kernel);
   if(stats) free_locked(stats);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;

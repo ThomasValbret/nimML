@@ -22,10 +22,11 @@ static H decode_kernel(nml_cl_context *c,const char *name,int *status,char *err,
 }
 static int kv_copy(nml_cl_context *c,nml_cl_buffer *sk,nml_cl_buffer *sv,
     nml_cl_buffer *dk,nml_cl_buffer *dv,size_t count,int width,int tokens,
-    int src_stride,int dst_stride,int offset,char *err,size_t cap) {
+    int src_stride,int dst_stride,int offset,int reuse_kernel,char *err,size_t cap) {
   if(!count) return 0;
   int status=0;
-  H kernel=decode_kernel(c,"kv_copy_pair",&status,err,cap);
+  H kernel=reuse_kernel?decoder_kernel_get(c,"kv_copy_pair",&status,err,cap):
+                       decode_kernel(c,"kv_copy_pair",&status,err,cap);
   if(!status) {
     I rc=0,d=width,t=tokens,ss=src_stride,ds=dst_stride,o=offset;
     UL total=count;
@@ -35,7 +36,8 @@ static int kv_copy(nml_cl_context *c,nml_cl_buffer *sk,nml_cl_buffer *sv,
     status=native(rc,"clSetKernelArg(KV copy)",err,cap);
     if(!status) status=execute(c,kernel,1,&count,NULL,err,cap);
   }
-  if(kernel) c->api.release_kernel(kernel);
+  if(reuse_kernel) decoder_kernel_done(c,kernel,status);
+  else if(kernel) c->api.release_kernel(kernel);
   return status;
 }
 int nml_cl_kv_create(nml_cl_context *c,int batch,int heads,int capacity,int width,
@@ -85,10 +87,10 @@ static int kv_step_impl(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
   fuse=attn_small_forward(s,fuse);
   if(!status) status=allocate(c,qc,&y,err,cap);
   if(!status && !fuse) status=allocate(c,2*qr,&stats,err,cap);
-  if(!status) kernel=fuse?attn_kernel_named(c,"attention_fused_forward",&status,err,cap):
+  if(!status) kernel=fuse?decoder_kernel_get(c,"attention_fused_forward",&status,err,cap):
                           attn_kernel(c,&status,err,cap);
   if(!status) status=kv_copy(c,nk,nv,keys,values,kc,s->width,s->queries,
-                            s->queries,capacity,s->query_offset,err,cap);
+                            s->queries,capacity,s->query_offset,fuse,err,cap);
   if(!status) {
     if(fuse) status=attn_fused_run(c,kernel,q,keys,values,y,s,qr,capacity,err,cap);
     else {
@@ -98,7 +100,8 @@ static int kv_step_impl(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
                                   s,qr,kr,capacity,1,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  if(fuse) decoder_kernel_done(c,kernel,status);
+  else if(kernel) c->api.release_kernel(kernel);
   if(stats) free_locked(stats);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
@@ -128,7 +131,7 @@ int nml_cl_kv_snapshot(nml_cl_buffer *keys,nml_cl_buffer *values,int batch,int h
   int status=live(c,err,cap); nml_cl_buffer *k=NULL,*v=NULL;
   if(!status) status=allocate(c,count,&k,err,cap);
   if(!status) status=allocate(c,count,&v,err,cap);
-  if(!status) status=kv_copy(c,keys,values,k,v,count,width,length,capacity,length,0,err,cap);
+  if(!status) status=kv_copy(c,keys,values,k,v,count,width,length,capacity,length,0,0,err,cap);
   if(status) { if(k) free_locked(k); if(v) free_locked(v); }
   else { *out_k=k; *out_v=v; }
   pthread_mutex_unlock(&c->lock); return status;

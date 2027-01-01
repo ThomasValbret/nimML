@@ -290,6 +290,56 @@ try:
     doAssert bufferCacheSnapshot(ctx).reservedBytes==0
   setBufferCacheLimit(ctx,0)
 
+  block kernelCacheInterleave:
+    # Two distinct live models share a context. Interleave different
+    # geometries/weights and sessions, reusing native kernel handles.
+    let c1=openClDecoderConfig(8,2,1,11,13,4)
+    let c2=openClDecoderConfig(32,2,2,24,28,6)
+    let w1=makeWeights(c1,2)
+    let w2=makeWeights(c2,2)
+    let ids1=idsFixture(1,2,c1.vocabSize,1)
+    let ids2=idsFixture(2,3,c2.vocabSize,3)
+    let before=decoderKernelCacheSnapshot(ctx)
+    let m1=newOpenClDecoder(ctx,c1,w1)
+    let m2=newOpenClDecoder(ctx,c2,w2)
+    let constructed=decoderKernelCacheSnapshot(ctx)
+    doAssert constructed.creates==before.creates
+    let s1=newOpenClDecoderSession(m1,1,4)
+    let s2=newOpenClDecoderSession(m2,2,6)
+    let x1=toDevice(ctx,ids1)
+    let x2=toDevice(ctx,ids2)
+    try:
+      let expected1=predict(m1,ids1)
+      let expected2=predict(m2,ids2)
+      check(expected1,oracle(c1,w1,ids1).logits)
+      check(expected2,oracle(c2,w2,ids2).logits)
+      var warmed: OpenClDecoderKernelCacheStats
+      for round in 0..<4:
+        resetDecoderSession(s1); resetDecoderSession(s2)
+        let y1=decode(s1,x1)
+        let y2=decode(s2,x2)
+        exact(toCpu(y1),expected1); exact(toCpu(y2),expected2)
+        let t1=greedyNextTokens(y1)
+        let t2=greedyNextTokens(y2)
+        for t in [t1,t2,y1,y2]: close(t)
+        doAssert decoderLength(s1)==2 and decoderLength(s2)==3
+        let now=decoderKernelCacheSnapshot(ctx)
+        doAssert not now.blocked and not now.countersSaturated
+        doAssert now.creationFailures==0 and now.releaseErrors==0
+        if kind==oclCpuTest:
+          doAssert now.enabled and now.entries in 1'u64..14'u64
+          if round==0: warmed=now
+          else:
+            doAssert now.creates==warmed.creates and now.createCalls==warmed.createCalls
+            doAssert now.entries==warmed.entries and now.hits>warmed.hits
+            doAssert now.releaseCalls==warmed.releaseCalls
+        else:
+          doAssert not now.enabled and now.entries==0 and now.creates==0 and now.hits==0
+    finally:
+      close(x1); close(x2); close(s1); close(s2); close(m1); close(m2)
+    doAssert deviceBytes(ctx)==0
+    inc cases
+
   block directValidationBoundary:
     # Same model except vocabulary width. Exactly one validation group
     # crosses 4096; every other boundary and command count is unchanged.
@@ -694,7 +744,9 @@ try:
     "deferred_validation_faults":20,"vector_projection_faults":14,"direct_finite_boundary":[4095,4096,4097],"singleton_layouts":true,
     "fused_projection_dispatch_boundary":[7,8,9],
     "fused_rms_small_rows":true,"fused_attention_score_faults":2,"fused_residual_sum_faults":4,
+    "kernel_cache_interleaved_models":true,
     "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
+  report["decoder_kernel_cache"] = %decoderKernelCacheSnapshot(ctx)
   let path=getEnv("NIMML_OPENCL_DECODER_REPORT")
   if path.len>0: writeFile(path,$report)
   echo "PASS OpenCL decoder: ",cases," groups; hardware GPU: ",info.isGpu

@@ -24,6 +24,37 @@ type
     caches: seq[OpenClKvCache]
     batch,capacity,committed: int
 
+const decoderKernelCacheHeader = currentSourcePath().parentDir / "../backend/opencl/decoder_kernel_cache.h"
+type
+  NativeDecoderKernelStats {.importc:"nml_cl_decoder_kernel_stats",bycopy,
+      header:decoderKernelCacheHeader.} = object
+    enabled,blocked,entries,create_calls,creates,hits: uint64
+    creation_failures,release_calls,release_errors,counter_overflow: uint64
+  OpenClDecoderKernelCacheStats* = object
+    enabled*,blocked*,countersSaturated*: bool
+    entries*,createCalls*,creates*,hits*,creationFailures*,releaseCalls*,releaseErrors*: uint64
+
+proc nativeDecoderKernelCacheSet(ctx: ptr NativeContext; enabled: cint;
+    err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_kernel_cache_set",header:decoderKernelCacheHeader,raises:[].}
+proc nativeDecoderKernelCacheGet(ctx: ptr NativeContext; output: ptr NativeDecoderKernelStats;
+    err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_kernel_cache_get",header:decoderKernelCacheHeader,raises:[].}
+
+proc decoderKernelCacheSnapshot*(ctx: OpenClContext): OpenClDecoderKernelCacheStats =
+  ## Read-only lifetime counters of the bounded CPU decoder kernel cache.
+  ## Separate from bufferCacheSnapshot and resetProfile; no device commands.
+  requireContext(ctx)
+  var raw: NativeDecoderKernelStats
+  var error: ErrorBuffer
+  checked(nativeDecoderKernelCacheGet(ctx.native,addr raw,addr error[0],
+    csize_t(error.len)),error)
+  OpenClDecoderKernelCacheStats(enabled:raw.enabled!=0,blocked:raw.blocked!=0,
+    countersSaturated:raw.counter_overflow!=0,entries:raw.entries,
+    createCalls:raw.create_calls,creates:raw.creates,hits:raw.hits,
+    creationFailures:raw.creation_failures,releaseCalls:raw.release_calls,
+    releaseErrors:raw.release_errors)
+
 proc nativeHeadLayout(x: ptr NativeBuffer; batch,tokens,heads,width,unpack: cint;
     y: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_head_layout",header:decoderHeader,raises:[].}
@@ -115,6 +146,12 @@ proc newOpenClDecoder*(ctx: OpenClContext; config: OpenClDecoderConfig;
       result.layers[i].gate=toDevice(ctx,l.gate)
       result.layers[i].up=toDevice(ctx,l.up)
       result.layers[i].down=toDevice(ctx,l.down)
+    # Activate lazily only after the immutable model was fully constructed.
+    # No kernel is created here. GPU contexts leave the cache disabled.
+    if not ctx.info.isGpu:
+      var error: ErrorBuffer
+      checked(nativeDecoderKernelCacheSet(ctx.native,1,addr error[0],
+        csize_t(error.len)),error)
   except:
     close(result)
     raise

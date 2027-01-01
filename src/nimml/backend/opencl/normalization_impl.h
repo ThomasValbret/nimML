@@ -134,7 +134,7 @@ int nml_cl_decoder_rms_affine(nml_cl_buffer *x,nml_cl_buffer *scale,
   nml_cl_buffer *y=NULL; H k=NULL;
   if(!status) status=allocate(c,x->count,&y,err,cap);
   if(!status) {
-    k=norm_kernel(c,"decoder_rms_affine",&status,err,cap);
+    k=decoder_kernel_get(c,"decoder_rms_affine",&status,err,cap);
     if(!status) {
       I rc=0,nr=rows,nw=width; size_t global=(size_t)rows;
       ARG(k,0,x->memory); ARG(k,1,scale->memory); ARG(k,2,y->memory);
@@ -143,7 +143,7 @@ int nml_cl_decoder_rms_affine(nml_cl_buffer *x,nml_cl_buffer *scale,
       if(!status) status=execute(c,k,1,&global,NULL,err,cap);
     }
   }
-  if(k) c->api.release_kernel(k);
+  decoder_kernel_done(c,k,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }

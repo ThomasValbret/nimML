@@ -8,6 +8,7 @@ on:
       - 'src/nimml/core/**'
       - 'tests/test_opencl_decoder.nim'
       - 'tests/test_opencl_decoder_bridge.c'
+      - 'tests/test_opencl_decoder_kernel_cache_bridge.c'
       - 'tests/support/opencl*mock.c'
       - 'tools/ci/test_opencl_decoder_bridge.sh'
       - '.github/actions/nim-x86-toolchain/**'

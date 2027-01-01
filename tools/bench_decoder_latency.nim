@@ -71,6 +71,8 @@ proc run(directory:string; ids:Tensor; steps:int; kind:OpenClDeviceKind;
   defer: close(input)
   let rows=newJArray()
   let repeats=if profiled: 1 else: Repeats
+  when declared(decoderKernelCacheSnapshot):
+    var warmedKernelStats: OpenClDecoderKernelCacheStats
   for i in 0..<Warmup+repeats:
     resetDecoderSession(s)
     let measured=i>=Warmup
@@ -101,6 +103,8 @@ proc run(directory:string; ids:Tensor; steps:int; kind:OpenClDeviceKind;
             observe(data,"logits_" & $step,logits)
         finally: close(next)
     finally: close(logits)
+    when declared(decoderKernelCacheSnapshot):
+      if i==Warmup-1: warmedKernelStats=decoderKernelCacheSnapshot(ctx)
   close(input); close(s); close(m)
   doAssert deviceBytes(ctx)==0
   let idle=bufferCacheSnapshot(ctx).cachedBytes
@@ -112,6 +116,21 @@ proc run(directory:string; ids:Tensor; steps:int; kind:OpenClDeviceKind;
     "session_setup_ns":sessionNs,"model_bytes":modelBytes,"kv_capacity_bytes":capacityBytes,
     "idle_bytes_before_trim":idle,"outstanding_device_bytes":deviceBytes(ctx),
     "reserved_bytes_after_trim":bufferCacheSnapshot(ctx).reservedBytes,"samples":rows}
+  when declared(decoderKernelCacheSnapshot):
+    let ks=decoderKernelCacheSnapshot(ctx)
+    doAssert not ks.blocked and not ks.countersSaturated
+    doAssert ks.creationFailures==0 and ks.releaseErrors==0
+    if kind==oclCpuTest:
+      doAssert ks.enabled and ks.entries in 1'u64..14'u64
+      doAssert ks.creates==warmedKernelStats.creates
+      doAssert ks.createCalls==warmedKernelStats.createCalls
+      doAssert ks.entries==warmedKernelStats.entries
+      doAssert ks.releaseCalls==warmedKernelStats.releaseCalls
+      doAssert ks.hits>warmedKernelStats.hits
+    else:
+      doAssert not ks.enabled and ks.entries==0 and ks.hits==0 and ks.creates==0
+    result["decoder_kernel_cache"] = %ks
+    result["decoder_kernel_cache_after_warmup"] = %warmedKernelStats
 
 proc main() =
   let args=commandLineParams()

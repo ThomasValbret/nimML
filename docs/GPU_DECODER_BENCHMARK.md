@@ -458,3 +458,69 @@ previous modes; the same four workloads, 900 unprofiled primary
 timings, 80 separate diagnostic scopes and six isolated residual
 shapes are compared on the same runner. No timing pass threshold.
 Small-row dispatch is an implementation choice, not a measured optimum.
+
+## Lot 116 results and lot 117 — bounded kernel-object reuse
+
+All 15 lot 116 workflows passed. Report artifact 18398207376, SHA256
+079c8e93315fc5cd5b6048a7b59fdd4adbfa1e4236d633760df4d68e16b519d6,
+ZIP CRC and all 142 internal hashes verified. Same-runner PoCL CPU
+AMD EPYC 9V74, 900 primary timings and 80 separate diagnostic scopes,
+bitwise native parity and PyTorch reference parity. Cached median paired
+round decode speedups over 115: 1.0773x/1.0830x/1.0639x/1.0718x.
+Pooled median decode latency (ms) 1.2445→1.1585, 1.2958→1.2357,
+3.0138→2.7510, 3.7691→3.5151. PyTorch CPU 1.2185/1.2453/2.2221/2.7486 ms.
+Prefill paired ratios 0.9861x/0.9771x/1.0067x/0.9884x; all slower
+cases retained. Six isolated residual shapes: 1.088x–1.815x, 46 cases.
+No comparison across runners and no physical GPU qualification.
+
+Lot 117 lazily retains up to 14 fixed-name private decoder kernels per
+CPU OpenCL context. Activation occurs only after successful model
+construction, creates no kernels, and is shared by models/sessions on
+that context. The buffer cache and profiling remain independent.
+Each call binds every argument again, holding the queue mutex through
+completion. The native cache stores cl_kernel handles, not cl_mem
+ownership or model tensors. No changes to numerical source, dispatch,
+readback, allocation traffic or validation/commit boundaries. Public
+attention/backward/append, snapshots, RoPE, and physical GPU behavior
+retain the scoped path. The decoder's shared greedy primitive can use
+the cache on an activated CPU context.
+
+Argument/dispatch failure discards the affected kernel. On a command
+completion or cache-release failure reuse is blocked for the rest
+of the context lifetime; other owned handles are retained until their
+own completion or explicit context cleanup, avoiding premature
+release of the enclosing attention handle during nested KV copy.
+Subsequent eligible operations use scoped handles, not the failed
+cached object. No automatic replay. On close the registry releases
+its handles exactly once even if tensor refs still retain the context.
+Release errors are reported or counted, never retried. Driver-internal
+object memory is outside the tracked tensor payload budget. This is
+a bounded implementation choice, not a measured optimal cache size.
+
+Native mock tests assert every argument rebound before dispatch,
+exact creation/release/hit counts, lazy activation and disable/close,
+allocation failure, kernel creation failure (including error+handle),
+late argument failure, failed finish, copy/attention nested failures,
+release failure and no double-release/leaks. Actual CPU OpenCL compares
+scoped/cached residual, RMS, KV step and greedy bitwise, including
+replacement inputs and distinct contexts. Four isolated shapes, three
+warmup and fifteen alternating measured pairs each, ordinary contexts,
+buffer cache on both. Candidate cache creates five distinct kernels in
+that isolated workload, with no additional creations/releases after
+warmup. The decoder suite adds interleaved distinct models/sessions
+on a shared context with repeated predictions and greedy calls, FP64
+oracles and bitwise parity. Existing rollback suites remain active.
+
+The benchmark worker detects decoderKernelCacheSnapshot at compile
+time, so the exact same source compiles on historical engines. It
+asserts no new cached kernel creation or release after the two warmup
+sequences and records the lifetime counters. The new candidate mode
+--lot116 compares the exact merged commit 2547625c07437d2db83051984aa723604dbf0dd8
+with the current checkout; 900 primary timings and 80 diagnostic scopes
+on the same runner, old modes retained. All previous isolated
+regressions remain. The external Llama gate requires unchanged
+39 kernels, 41 logical allocations, 18 scalar reads, and identical
+allocated bytes on the two-layer CPU fixture; GPU counts unchanged.
+All outputs must match the old engine bitwise and PyTorch at unchanged
+tolerances. No timing threshold and no speed claim before verified
+reports.
