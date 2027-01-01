@@ -19,4 +19,11 @@ int nml_cl_attention_backward(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v
  * Caller checks all operands and output finitude before publication. */
 int nml_cl_decoder_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
     const nml_cl_attention_spec *s,nml_cl_buffer **out,char *err,size_t cap);
+/* Private CPU decoder forward: bounded row-private score reuse for
+ * B*Tq>=8, 8<=Tk<=512 and width<=256. Otherwise the historical decoder
+ * dispatch remains. No globally allocated scores or statistics. */
+#define NML_CL_PREFILL_SCORE_LIMIT 512
+#define NML_CL_PREFILL_WIDTH_LIMIT 256
+int nml_cl_decoder_prefill_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
+    const nml_cl_attention_spec *s,nml_cl_buffer **out,char *err,size_t cap);
 #endif

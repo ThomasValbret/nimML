@@ -28,6 +28,7 @@ LOT113_COMMIT = "38205acd2c2bc09b96118afda46ff09f5a0fda3d"
 LOT114_COMMIT = "f7afde3eb31c557783c62090ac540990c25788a3"
 LOT115_COMMIT = "80a8a3871c2dc5ce4d77402a8b51254763ef04e9"
 LOT116_COMMIT = "2547625c07437d2db83051984aa723604dbf0dd8"
+LOT117_COMMIT = "7178411a5d14b24b673c72f09502dde914201662"
 MODELS = {
     "small": dict(hidden_size=128, intermediate_size=256, num_hidden_layers=2,
                   num_attention_heads=4, num_key_value_heads=2, vocab_size=512),
@@ -39,6 +40,10 @@ CASES = (
     ("small-b1-t128", "small", 1, 128),
     ("medium-b1-t64", "medium", 1, 64),
     ("medium-b2-t64", "medium", 2, 64),
+)
+LONG_PREFILL_CASES = (
+    ("small-b1-t512", "small", 1, 512),
+    ("medium-b1-t256", "medium", 1, 256),
 )
 STEPS, WARMUP, REPEATS, ROUNDS = 4, 2, 3, 3
 ATOL, RTOL = 5e-5, 5e-4
@@ -69,7 +74,11 @@ def setup_torch():
     return torch
 
 
-def create_fixtures(root):
+def benchmark_cases(long_prefill=False):
+    return (CASES+LONG_PREFILL_CASES, 1024) if long_prefill else (CASES, 256)
+
+
+def create_fixtures(root, max_positions=256):
     import torch
     from transformers import LlamaConfig, LlamaForCausalLM
     from safetensors.torch import load_file
@@ -78,7 +87,7 @@ def create_fixtures(root):
         directory = root / name
         directory.mkdir()
         torch.manual_seed(260109 + i)
-        config = LlamaConfig(**geometry, max_position_embeddings=256,
+        config = LlamaConfig(**geometry, max_position_embeddings=max_positions,
                              attention_bias=False, mlp_bias=False, attention_dropout=0.0,
                              rope_theta=10000.0, tie_word_embeddings=False)
         config._attn_implementation = "eager"
@@ -233,7 +242,7 @@ def order(round_index, case_index, participants=LABELS):
 
 
 def engine_selection(args, current_commit):
-    """Preserve historical campaigns; compare exact 108, 110–116 to HEAD."""
+    """Preserve historical campaigns; compare exact 108, 110–117 to HEAD."""
     lot110 = getattr(args,"lot110",None)
     lot111 = getattr(args,"lot111",None)
     lot112 = getattr(args,"lot112",None)
@@ -241,13 +250,15 @@ def engine_selection(args, current_commit):
     lot114 = getattr(args,"lot114",None)
     lot115 = getattr(args,"lot115",None)
     lot116 = getattr(args,"lot116",None)
+    lot117 = getattr(args,"lot117",None)
     if args.candidate is not None:
         assert args.lot106 is None and args.lot107 is None
         selected = [(lot, commit, worker) for lot,commit,worker in (
             ("108",COMMITS["108"],args.lot108),("110",LOT110_COMMIT,lot110),
             ("111",LOT111_COMMIT,lot111),("112",LOT112_COMMIT,lot112),
             ("113",LOT113_COMMIT,lot113),("114",LOT114_COMMIT,lot114),
-            ("115",LOT115_COMMIT,lot115),("116",LOT116_COMMIT,lot116))
+            ("115",LOT115_COMMIT,lot115),("116",LOT116_COMMIT,lot116),
+            ("117",LOT117_COMMIT,lot117))
             if worker is not None]
         assert len(selected)==1, "select exactly one baseline"
         lot,baseline_commit,baseline_worker=selected[0]
@@ -258,13 +269,43 @@ def engine_selection(args, current_commit):
         participants = [f"{lot}-off","candidate-off","torch","candidate-on",f"{lot}-on"]
         pairs = [(lot,"candidate")]
     else:
-        assert lot110 is None and lot111 is None and lot112 is None and lot113 is None and lot114 is None and lot115 is None and lot116 is None
+        assert lot110 is None and lot111 is None and lot112 is None and lot113 is None and lot114 is None and lot115 is None and lot116 is None and lot117 is None
         assert all(getattr(args,"lot"+lot) is not None for lot in COMMITS)
         commits = dict(COMMITS)
         workers = {key:getattr(args,"lot"+key).resolve() for key in commits}
         participants = LABELS
         pairs = [("106","107"),("107","108"),("106","108")]
     return commits,workers,participants,pairs
+
+
+def validate_prefill_score_profiles(diagnostics, geometry, batch, tokens):
+    """Lot 118 CPU fixture gate: exactly one stats buffer/dispatch removed
+    per layer during eligible prefill; all decode and transfer counts stable."""
+    layers = geometry["num_hidden_layers"]
+    heads = geometry["num_attention_heads"]
+    assert 8 <= batch*tokens and 8 <= tokens <= 512
+    assert geometry["hidden_size"] // heads <= 256
+    result = []
+    for mode in ("off","on"):
+        old = diagnostics[f"117-{mode}"]
+        new = diagnostics[f"candidate-{mode}"]
+        assert len(old) == len(new) == STEPS+1
+        for before, after in zip(old,new,strict=True):
+            assert (before["phase"],before["trial"],before["step"],before["prefix_tokens"]) == (
+                after["phase"],after["trial"],after["step"],after["prefix_tokens"])
+            a,b = before["profile"],after["profile"]
+            count = layers if before["phase"]=="prefill" else 0
+            saved_bytes = 8*batch*heads*tokens*count
+            assert a["kernels"]["commands"]-b["kernels"]["commands"] == count
+            assert a["allocations"]-b["allocations"] == count
+            assert a["allocatedBytes"]-b["allocatedBytes"] == saved_bytes
+            assert a["downloads"]["commands"] == b["downloads"]["commands"]
+            assert a["downloads"]["bytes"] == b["downloads"]["bytes"]
+            assert a["uploads"]["commands"] == b["uploads"]["commands"] == 0
+            result.append({"buffer_cache":mode,"phase":before["phase"],"step":before["step"],
+                           "kernels_saved":count,"allocations_saved":count,
+                           "allocated_bytes_saved":saved_bytes})
+    return result
 
 
 def run_campaign(args):
@@ -291,10 +332,11 @@ def run_campaign(args):
     commits,workers,participants,pairs = engine_selection(args,current_commit)
     hashes = {key: digest(path) for key,path in workers.items()}
     assert len(set(hashes.values())) == len(commits)
-    models = create_fixtures(fixtures)
+    cases, max_positions = benchmark_cases(args.long_prefill)
+    models = create_fixtures(fixtures, max_positions)
     dump(out / "models.json", models)
     all_cases = []
-    for case_index,(case_name,model_name,batch,tokens) in enumerate(CASES):
+    for case_index,(case_name,model_name,batch,tokens) in enumerate(cases):
         directory = fixtures / model_name
         prompt = [[1+((b*37+t*13+case_index*7)% (MODELS[model_name]["vocab_size"]-1))
                    for t in range(tokens)] for b in range(batch)]
@@ -355,7 +397,7 @@ def run_campaign(args):
                 # Preserve raw JSON, logs and observation hash for every run;
                 # retain full observations once for CPU reference, lot108 and candidate.
                 observations[output.name]=digest(sample_file)
-                if round_index!=0 or label not in ("torch","108-on","110-on","111-on","112-on","113-on","114-on","115-on","116-on","candidate-on"):
+                if round_index!=0 or label not in ("torch","108-on","110-on","111-on","112-on","113-on","114-on","115-on","116-on","117-on","candidate-on"):
                     sample_file.unlink()
                 samples[label].extend(dict(row, round=round_index) for row in p["samples"])
                 setup.setdefault(label,[]).append({key:p[key] for key in
@@ -399,6 +441,9 @@ def run_campaign(args):
                 "paired_round_speedups":paired,
                 "observation_hashes":observations,"native_versions_bitwise":True,
                 "torch_parity":True}
+        if args.long_prefill and pairs == [("117","candidate")] and not result["device"][3]:
+            result["prefill_score_profile_deltas"] = validate_prefill_score_profiles(
+                diagnostics, MODELS[model_name], batch, tokens)
         dump(case_dir / "comparison.json",result)
         all_cases.append(result)
     for name in models:
@@ -407,6 +452,7 @@ def run_campaign(args):
     dump(out / "summary.json",{
         "schema":"nimml-decoder-latency-campaign/v1","success":True,
         "source_commit":current_commit,
+        "long_prefill":args.long_prefill,"max_position_embeddings":max_positions,
         "engine_commits":commits,"worker_sha256":hashes,"models":models,
         "rounds":ROUNDS,"repeats_per_round":REPEATS,"warmups_per_round":WARMUP,
         "atol":ATOL,"rtol":RTOL,"pocl_threads":os.environ.get("POCL_MAX_PTHREAD_COUNT"),
@@ -444,8 +490,12 @@ def main():
                           help="exact merged lot 115 baseline for candidate mode")
     campaign.add_argument("--lot116",type=Path,
                           help="exact merged lot 116 baseline for candidate mode")
+    campaign.add_argument("--lot117",type=Path,
+                          help="exact merged lot 117 baseline for candidate mode")
+    campaign.add_argument("--long-prefill",action="store_true",
+                          help="add 256/512-token workloads; use 1024-position fixtures")
     campaign.add_argument("--candidate",type=Path,
-                          help="compare exact merged 108 or 110–116 against current HEAD")
+                          help="compare exact merged 108 or 110–117 against current HEAD")
     args=parser.parse_args()
     if args.command=="torch-worker":
         torch_worker(args.directory,args.output)

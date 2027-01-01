@@ -524,3 +524,61 @@ allocated bytes on the two-layer CPU fixture; GPU counts unchanged.
 All outputs must match the old engine bitwise and PyTorch at unchanged
 tolerances. No timing threshold and no speed claim before verified
 reports.
+
+## Lot 118 — bounded prefill score reuse
+
+Lot 117 was merged in 7178411a5d14b24b673c72f09502dde914201662, with all fifteen workflows green.
+The verified paired lot 117 report (artifact 18428700669, SHA256
+ad98b3536b8ff0c6f68f6b9878940833906616ad42df17e98e84a5431e3be306,
+142 internal hashes) measured cache-on prefill medians
+3.6742/17.9560/35.5043/64.1929 ms versus PyTorch CPU
+2.4757/4.1730/9.3098/13.5997 ms on the same AMD EPYC 7763 runner.
+Decode medians were 1.4905/1.6370/3.6742/4.6233 ms. This motivates
+working on prefill arithmetic, not claiming exclusive time attribution.
+
+Lot 118 adds a private CPU OpenCL forward attention kernel for
+B*Tq>=8, 8<=Tk<=512 and head width<=256. Each work item evaluates
+each visible scaled dot exactly once using the existing ordered FP32
+FMA expression, retains it in a fixed private array of 512 floats,
+finds the same maximum, replaces scores with shifted exponentials
+and accumulates the same ordered denominator, then uses those
+exponentials for ordered FMA accumulation of values. No horizontal
+reduction, online rescaling, fast math, or changed causal visibility.
+Nonfinite visible scores mark the output row invalid. The same
+finite validations and all-layer KV transaction remain; suffix copy
+is still a separate completed command. No global Tq*Tk score matrix,
+no statistics buffer; bounded 2 KiB private storage per work item
+may spill to driver storage, outside tracked tensor payload.
+For small queries, >512 keys, width>256 or other unsupported
+geometries, retain the previous dispatch. Physical GPU, public
+attention/append/backward and small-row inference remain unchanged.
+The private kernel registry gains one fixed name (15 slots total).
+The historical native decoder forward/step entrypoints remain available
+for isolated reference comparisons.
+
+The existing actual CPU OpenCL attention suite preserves all 34
+forward cases and 20 KV appends and adds 38 prefill forward cases
+and 16 prefill KV appends, including 7/8 rows, 511/512/513 keys,
+256/257 head width, MHA/GQA/MQA, causal offsets, masked future,
+signed zeros, nonfinite/overflow scores and empty inputs, both
+buffer-cache modes. Compare old/new finite bits, nonfinite classes,
+independent FP64 oracle, exact prefix contents and producer counts.
+Six extra isolated prefill timing shapes extend to 512 keys,
+3 warmup pairs and 15 alternating measured pairs each.
+Native mock extends the nested KV failure scenarios to the new
+kernel name. End-to-end test adds a 521-token case split across the
+score bound, and two score-overflow rollback/retry cases after both
+layers staged an eight-token suffix. All previous tests retained.
+
+The paired driver adds --lot117 and optional --long-prefill. The latter
+keeps the original four workloads and adds small B1/T512 and medium
+B1/T256, using identical 1024-position fixtures for baseline, candidate
+and PyTorch (old modes still use 256-position fixtures). On one runner,
+five participants and six workloads give 1350 ordinary latency samples
+and 120 diagnostic scopes. For each prefill scope, assert exactly one
+kernel and one logical allocation saved per layer, 8*B*Hq*Tq*layers
+fewer allocated bytes and unchanged scalar reads. Decode counters and
+allocated bytes stay unchanged. No timing threshold and all regressions
+retained. Require unchanged bitwise native parity and PyTorch
+tolerances. The old small Llama import fixture remains and compares
+to exact lot 117 with unchanged 39/41/18 counts.

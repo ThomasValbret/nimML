@@ -279,3 +279,17 @@ decoderKernelCacheSnapshot reports read-only lifetime counters
 separately from buffer reuse and event profiling. GPU contexts,
 public attention/backward/append/snapshot and public normalization
 paths remain scoped. See [benchmark](GPU_DECODER_BENCHMARK.md).
+
+## Lot 118 — private CPU prefill score reuse
+
+When B*Tq>=8, visible key length is 8–512 and head width<=256,
+the private decoder attention forward retains each ordered FP32
+score and then shifted exponential in a fixed 512-float private
+row. The maximum, denominator and value accumulation use the
+same arithmetic/order as the old forward. No global score matrix
+or statistics allocation; private storage may spill in a driver.
+All score/operand/result checks, causal mask, capacity stride and
+transactional suffix publication remain. Unsupported geometries,
+small-query generation, public attention/backward/append and physical
+GPU retain their previous dispatch. The bounded decoder kernel cache
+now has 15 fixed names. See [benchmark](GPU_DECODER_BENCHMARK.md).

@@ -30,12 +30,12 @@ PROMPT = [[1, 7, 3, 11, 1], [2, 9, 4, 9, 6]]
 CHUNKS = [2, 1, 2]
 STEPS = 6
 # Exact previous lot, not a moving branch. Counts are structural, not timing.
-BASELINE_COMMIT = "2547625c07437d2db83051984aa723604dbf0dd8"
+BASELINE_COMMIT = "7178411a5d14b24b673c72f09502dde914201662"
 BASELINE_COUNTS = {"kernel_commands": 39, "scalar_bytes": 72,
                    "logical_allocations": 41}
 GPU_COUNTS = {"kernel_commands": 67, "scalar_bytes": 72,
               "logical_allocations": 74}
-# Kernel-object reuse does not change dispatch, read or buffer counts.
+# Prefill score reuse leaves this small-query generation fixture unchanged.
 OPTIMIZED_CEILINGS = dict(BASELINE_COUNTS)
 
 
@@ -155,8 +155,8 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
                    for p in receipt["profiles"])
         expected_counts = GPU_COUNTS if receipt["is_gpu"] else OPTIMIZED_CEILINGS
         for p in receipt["profiles"]:
-            # No device commands or tensor allocations are removed.
-            # Cache lifecycle is qualified separately.
+            # Small-query generation stays on its established path.
+            # Larger prefill counts are qualified by the latency campaign.
             for key, count in expected_counts.items():
                 assert p[key] == count, (key, p[key], count)
         actual = load_file(output.with_suffix(".safetensors"))
@@ -203,7 +203,7 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
               "minimum_reference_argmax_margin": margin,
               "weights_sha256": digest(directory / "model.safetensors"),
               "config_sha256": digest(directory / "config.json"), "results": rows,
-              "paired_lot116_profiles": paired,
+              "paired_lot117_profiles": paired,
               "baseline_bitwise": baseline_worker is not None}
     write_json(directory / "comparison.json", result)
     print("PASS", name, "greedy tokens and logits", rows, flush=True)
