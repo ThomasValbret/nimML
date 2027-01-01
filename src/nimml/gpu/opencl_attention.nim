@@ -11,6 +11,10 @@ type
 proc nativeAttention(q,k,v: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
     output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_attention",header:attentionHeader,raises:[].}
+proc nativeDecoderAttention(q,k,v: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
+    output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_attention",header:attentionHeader,raises:[].}
+
 proc nativeAttentionBackward(q,k,v,g: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
     dq,dk,dv: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_attention_backward",header:attentionHeader,raises:[].}
@@ -48,7 +52,9 @@ proc attentionForward(q,k,v: OpenClTensor; causal:bool; queryOffset:int;
   var error: ErrorBuffer
   try:
     result=outputTensor(q.owner,q.dims)
-    checked(nativeAttention(q.native,k.native,v.native,addr spec,
+    let forward=if decoderChecks and not q.owner.info.isGpu: nativeDecoderAttention
+                else: nativeAttention
+    checked(forward(q.native,k.native,v.native,addr spec,
       addr result.native,addr error[0],csize_t(error.len)),error)
     if decoderChecks: decoderFinite(result)
     else: requireFinite(result)

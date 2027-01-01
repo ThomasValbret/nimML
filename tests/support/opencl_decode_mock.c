@@ -10,7 +10,8 @@ void nml_decode_mock_fail(int run,int kernel) {
 }
 H clCreateKernel(H p,const char *name,I *err) {
   if(fail_kernel && (strcmp(name,"kv_copy_pair")==0 ||
-      strcmp(name,"rope_values")==0 || strcmp(name,"attention_rows")==0)) {
+      strcmp(name,"rope_values")==0 || strcmp(name,"attention_rows")==0 ||
+      strcmp(name,"attention_fused_forward")==0)) {
     *err=-48; return NULL;
   }
   return baseCreateKernel(p,name,err);

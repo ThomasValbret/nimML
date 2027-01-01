@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from bench_decoder_latency import (
-    STEPS,WARMUP,REPEATS,ROUNDS,LABELS,COMMITS,LOT110_COMMIT,LOT111_COMMIT,LOT112_COMMIT,LOT113_COMMIT,distribution,validate_phase,paired_ratios,order,compare,engine_selection,
+    STEPS,WARMUP,REPEATS,ROUNDS,LABELS,COMMITS,LOT110_COMMIT,LOT111_COMMIT,LOT112_COMMIT,LOT113_COMMIT,LOT114_COMMIT,distribution,validate_phase,paired_ratios,order,compare,engine_selection,
 )
 
 
@@ -173,6 +173,26 @@ class BenchmarkContracts(unittest.TestCase):
         with self.assertRaises(AssertionError):
             engine_selection(args,commit)
         args.lot112=None
+        args.candidate=None
+        with self.assertRaises(AssertionError):
+            engine_selection(args,commit)
+
+    def test_lot114_candidate_selection(self):
+        args=SimpleNamespace(candidate=Path("candidate"),lot108=None,
+                             lot110=None,lot111=None,lot112=None,lot113=None,
+                             lot114=Path("114"),lot106=None,lot107=None)
+        commit="b"*40
+        commits,workers,participants,pairs=engine_selection(args,commit)
+        self.assertEqual(commits,{"114":LOT114_COMMIT,"candidate":commit})
+        self.assertEqual(set(workers),set(commits))
+        self.assertEqual(pairs,[("114","candidate")])
+        self.assertEqual(participants,["114-off","candidate-off","torch","candidate-on","114-on"])
+        with self.assertRaises(AssertionError):
+            engine_selection(args,LOT114_COMMIT)
+        args.lot113=Path("113")
+        with self.assertRaises(AssertionError):
+            engine_selection(args,commit)
+        args.lot113=None
         args.candidate=None
         with self.assertRaises(AssertionError):
             engine_selection(args,commit)

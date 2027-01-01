@@ -344,3 +344,59 @@ The historical benchmark modes remain available; --lot113 --candidate
 compares the same four workloads, 900 primary timings and 80 diagnostic
 scopes on the same runner. All earlier isolated regressions stay enabled,
 no timing pass threshold. No physical GPU qualification.
+
+## Lot 114 results and lot 115 — fused attention forward
+
+All fifteen lot 114 workflows passed. Report artifact 18393560768
+SHA256 e2e37ecbef619e910f5852cbc7a974ffa9db71bae0c533b1767d49bf42242866,
+ZIP CRC and all 142 internal hashes verified. Same-runner PoCL CPU
+AMD EPYC 9V45, 900 primary timings and 80 separate diagnostic scopes,
+bitwise native parity and PyTorch reference parity. Cached median paired
+round decode speedups over 113: 1.118x, 1.147x, 1.049x, 1.054x.
+Pooled decode medians (ms) 1.1925→1.0873, 1.2592→1.0719,
+2.6117→2.4485, 3.3707→3.2340. Prefill paired ratios
+0.976x/1.029x/1.015x/1.029x. The small T16 regression is retained.
+Six isolated RMS timing shapes give ratios 1.63x–2.19x, 120
+actual OpenCL correctness cases. These are CPU observations, not GPU
+hardware qualification or comparisons across different runners.
+
+Lot 115 uses a private decoder-only CPU OpenCL fused attention forward
+for 1–7 flattened B*Tq rows. Each work item retains row maximum and
+reciprocal sum privately. It performs the same three passes over
+visible scores, same FP32 scaled dot, shifted exponential, ordered
+sum and FMA accumulation; no online-rescaling arithmetic change.
+The old 2R float statistics buffer (R=B*Hq*Tq) is not allocated.
+Nonfinite visible scores mark the whole output row invalid, as before.
+The existing decoder finite validation is unchanged. For cached
+attention the K/V suffix copy remains a separate completed command:
+grouped heads can consume the same keys, so combining it into an
+unsynchronized row kernel would be incorrect. Physical capacity stride
+and causal offsets are unchanged. Public attention, appendAndAttend,
+backward and larger geometry retain their established paths. No extra
+resident state, no transaction change, no GPU dispatch change.
+
+Native fault tests cover missing output allocation, invalid geometry,
+foreign/closed contexts, kernel creation/arguments/dispatch and both KV
+stages. Tight budgets explicitly distinguish the removed scratch.
+Actual CPU OpenCL C qualification compares 34 full/rectangular
+forward cases and 20 KV appends, including MHA/GQA/MQA, empty queries,
+7/8-row boundary, offsets, signed zeros, large logits, invalid scores,
+masked future isolation (raw native ABI only), independent FP64
+oracles, exact prefix contents and same input bits. Both cache modes;
+assert exact producer counts, peak payload and zero outstanding
+buffers. Six isolated resident forward shapes, 3 warmup pairs and
+15 alternating measured pairs without new native allocations.
+Existing decoder rollback tests add a late score-overflow case in
+both cache settings with finite Q/K and all-layer prefix preservation.
+All older tests and tolerances retained.
+
+The paired Llama fixture (B=2,Hq=4, two layers) requires 45→43 kernels,
+47→45 allocations, 18 scalar reads unchanged, 128 fewer newly
+allocated bytes per resident generation step. GPU counts unchanged.
+All observations match exact merged lot 114
+(f7afde3eb31c557783c62090ac540990c25788a3) bitwise and PyTorch within existing
+tolerances. The benchmark driver adds --lot114 --candidate, with
+all historical modes preserved. Same four workloads, 900 primary
+timings and 80 separate diagnostics; no speed threshold or claim
+until measurements verified. The small-row cutoff is not a measured
+optimum; arithmetic complexity remains quadratic in token pairs.

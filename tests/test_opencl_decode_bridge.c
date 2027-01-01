@@ -19,6 +19,7 @@ static nml_cl_buffer *upload(nml_cl_context *c,float *data,size_t count) {
   assert(nml_cl_upload(c,data,count,&b,err,sizeof(err))==0 && b); return b;
 }
 #define STEP() nml_cl_kv_step(q,k,v,ck,cv,&s,5,&y,err,sizeof(err))
+#define FUSED_STEP() nml_cl_decoder_kv_step(q,k,v,ck,cv,&s,5,&y,err,sizeof(err))
 #define SNAP() nml_cl_kv_snapshot(ck,cv,1,1,5,2,2,&sk,&sv,err,sizeof(err))
 #define ROPE() nml_cl_rope(q,table,1,2,2,2,2,5,3,1,0,&y,err,sizeof(err))
 int main(int argc,char **argv) {
@@ -45,6 +46,12 @@ int main(int argc,char **argv) {
     nml_cl_attention_spec s={1,2,1,2,4,2,1,2,0.70710678f};
     int before=live_count();
     assert(STEP()==NML_CL_MEMORY && !y && nml_cl_used(c)==144 && live_count()==before);
+    if(extra==0) assert(FUSED_STEP()==NML_CL_MEMORY && !y);
+    else {
+      assert(FUSED_STEP()==0 && y && nml_cl_used(c)==176);
+      nml_cl_buffer_release(y); y=NULL;
+    }
+    assert(nml_cl_used(c)==144 && live_count()==before);
     nml_cl_buffer_release(q); nml_cl_buffer_release(k); nml_cl_buffer_release(v);
     nml_cl_buffer_release(ck); nml_cl_buffer_release(cv); ck=cv=NULL;
     nml_cl_release(c); assert(live_count()==0);
@@ -59,6 +66,11 @@ int main(int argc,char **argv) {
     inject(stage,0); assert(STEP()==NML_CL_RUNTIME && !y);
     assert(nml_cl_used(c)==used && live_count()==before);
   }
+  for(int stage=1;stage<=2;++stage) {
+    inject(stage,0); assert(FUSED_STEP()==NML_CL_RUNTIME && !y);
+    assert(nml_cl_used(c)==used && live_count()==before);
+  }
+  inject(0,1); assert(FUSED_STEP()==NML_CL_RUNTIME && !y);
   inject(0,1); assert(STEP()==NML_CL_RUNTIME && !y);
   assert(SNAP()==NML_CL_RUNTIME && !sk && !sv);
   assert(ROPE()==NML_CL_RUNTIME && !y);
@@ -67,6 +79,7 @@ int main(int argc,char **argv) {
   for(int i=0;i<3;++i) {
     setenv(faults[i],"1",1);
     assert(STEP()!=0 && !y);
+    assert(FUSED_STEP()!=0 && !y);
     assert(SNAP()!=0 && !sk && !sv);
     assert(ROPE()!=0 && !y);
     unsetenv(faults[i]); assert(nml_cl_used(c)==used && live_count()==before);
@@ -87,6 +100,7 @@ int main(int argc,char **argv) {
       default:s.scale=0;break;
     }
     assert(STEP()==NML_CL_INVALID && !y);
+    assert(FUSED_STEP()==NML_CL_INVALID && !y);
   }
   s=valid;
   assert(nml_cl_kv_create(c,1,1,5,2,&sk,&sk,err,sizeof(err))==NML_CL_INVALID);
@@ -98,8 +112,13 @@ int main(int argc,char **argv) {
   nml_cl_context *other=openctx(argv[1],0);
   nml_cl_buffer *foreign=upload(other,host,4);
   assert(nml_cl_kv_step(q,foreign,v,ck,cv,&s,5,&y,err,sizeof(err))==NML_CL_INVALID);
+  assert(nml_cl_decoder_kv_step(q,foreign,v,ck,cv,&s,5,&y,err,sizeof(err))==NML_CL_INVALID && !y);
+  assert(nml_cl_decoder_kv_step(q,k,v,ck,cv,&s,5,NULL,err,sizeof(err))==NML_CL_INVALID);
+  assert(nml_cl_decoder_kv_step(q,k,v,ck,ck,&s,5,&y,err,sizeof(err))==NML_CL_INVALID);
   nml_cl_buffer_release(foreign); nml_cl_release(other);
   assert(STEP()==0 && y); nml_cl_buffer_release(y); y=NULL;
+  assert(FUSED_STEP()==0 && y && nml_cl_used(c)==used+32);
+  nml_cl_buffer_release(y); y=NULL;
   assert(SNAP()==0 && sk && sv && sk!=sv);
   nml_cl_buffer_release(sk); nml_cl_buffer_release(sv); sk=sv=NULL;
   assert(nml_cl_kv_snapshot(ck,cv,1,1,5,2,0,&sk,&sv,err,sizeof(err))==0);
@@ -110,6 +129,7 @@ int main(int argc,char **argv) {
   assert(nml_cl_download(q,observed,8,err,sizeof(err))==0 && memcmp(host,observed,32)==0);
   assert(nml_cl_close(c,err,sizeof(err))==0);
   assert(STEP()==NML_CL_INVALID && SNAP()==NML_CL_INVALID && ROPE()==NML_CL_INVALID);
+  assert(FUSED_STEP()==NML_CL_INVALID && !y);
   nml_cl_release(c);
   nml_cl_buffer_release(q); nml_cl_buffer_release(k); nml_cl_buffer_release(v);
   nml_cl_buffer_release(table); nml_cl_buffer_release(ck); nml_cl_buffer_release(cv);

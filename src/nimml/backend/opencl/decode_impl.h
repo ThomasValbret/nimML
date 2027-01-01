@@ -55,9 +55,9 @@ int nml_cl_kv_create(nml_cl_context *c,int batch,int heads,int capacity,int widt
   else { *out_k=k; *out_v=v; }
   pthread_mutex_unlock(&c->lock); return status;
 }
-int nml_cl_kv_step(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
+static int kv_step_impl(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
     nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
-    int capacity,nml_cl_buffer **out,char *err,size_t cap) {
+    int capacity,int fuse,nml_cl_buffer **out,char *err,size_t cap) {
   if(!out) return fail(err,cap,NML_CL_INVALID,"Nil KV attention output");
   *out=NULL;
   if(!q || !nk || !nv || !s ||
@@ -79,20 +79,39 @@ int nml_cl_kv_step(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
   pthread_mutex_lock(&c->lock);
   int status=live(c,err,cap);
   nml_cl_buffer *y=NULL,*stats=NULL; H kernel=NULL;
-  /* Allocate before writing any tail. No committed prefix is modified. */
+  /* Allocate before writing any tail. No committed prefix is modified.
+   * Keep the copy as a separate completed command: grouped query heads
+   * can consume the same KV, so cross-work-item fusion would race. */
+  fuse=attn_small_forward(s,fuse);
   if(!status) status=allocate(c,qc,&y,err,cap);
-  if(!status) status=allocate(c,2*qr,&stats,err,cap);
-  if(!status) kernel=attn_kernel(c,&status,err,cap);
+  if(!status && !fuse) status=allocate(c,2*qr,&stats,err,cap);
+  if(!status) kernel=fuse?attn_kernel_named(c,"attention_fused_forward",&status,err,cap):
+                          attn_kernel(c,&status,err,cap);
   if(!status) status=kv_copy(c,nk,nv,keys,values,kc,s->width,s->queries,
                             s->queries,capacity,s->query_offset,err,cap);
-  if(!status) status=attn_run(c,kernel,q,keys,values,NULL,stats,NULL,NULL,NULL,
-                              s,qr,kr,capacity,0,err,cap);
-  if(!status) status=attn_run(c,kernel,q,keys,values,NULL,stats,NULL,y,NULL,
-                              s,qr,kr,capacity,1,err,cap);
+  if(!status) {
+    if(fuse) status=attn_fused_run(c,kernel,q,keys,values,y,s,qr,capacity,err,cap);
+    else {
+      status=attn_run(c,kernel,q,keys,values,NULL,stats,NULL,NULL,NULL,
+                      s,qr,kr,capacity,0,err,cap);
+      if(!status) status=attn_run(c,kernel,q,keys,values,NULL,stats,NULL,y,NULL,
+                                  s,qr,kr,capacity,1,err,cap);
+    }
+  }
   if(kernel) c->api.release_kernel(kernel);
   if(stats) free_locked(stats);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
+}
+int nml_cl_kv_step(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
+    nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
+    int capacity,nml_cl_buffer **out,char *err,size_t cap) {
+  return kv_step_impl(q,nk,nv,keys,values,s,capacity,0,out,err,cap);
+}
+int nml_cl_decoder_kv_step(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
+    nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
+    int capacity,nml_cl_buffer **out,char *err,size_t cap) {
+  return kv_step_impl(q,nk,nv,keys,values,s,capacity,1,out,err,cap);
 }
 int nml_cl_kv_snapshot(nml_cl_buffer *keys,nml_cl_buffer *values,int batch,int heads,
     int capacity,int width,int length,nml_cl_buffer **out_k,nml_cl_buffer **out_v,
