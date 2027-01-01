@@ -13,7 +13,7 @@ int nml_cl_head_layout(nml_cl_buffer *x,int batch,int tokens,int heads,int width
   int status=live(c,err,cap); nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,count,&y,err,cap);
   if(!status && count) {
-    kernel=decode_kernel(c,"decoder_head_layout",&status,err,cap);
+    kernel=decoder_kernel_get(c,"decoder_head_layout",&status,err,cap);
     if(!status) {
       I rc=0,t=tokens,h=heads,d=width,u=unpack; UL total=count;
       ARG(kernel,0,x->memory); ARG(kernel,1,y->memory); ARG(kernel,2,total);
@@ -22,7 +22,7 @@ int nml_cl_head_layout(nml_cl_buffer *x,int batch,int tokens,int heads,int width
       if(!status) status=execute(c,kernel,1,&count,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
@@ -37,7 +37,7 @@ int nml_cl_swiglu(nml_cl_buffer *gate,nml_cl_buffer *up,
   int status=live(c,err,cap); nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,gate->count,&y,err,cap);
   if(!status && gate->count) {
-    kernel=decode_kernel(c,"decoder_swiglu",&status,err,cap);
+    kernel=decoder_kernel_get(c,"decoder_swiglu",&status,err,cap);
     if(!status) {
       I rc=0; UL total=gate->count;
       ARG(kernel,0,gate->memory); ARG(kernel,1,up->memory);
@@ -46,7 +46,7 @@ int nml_cl_swiglu(nml_cl_buffer *gate,nml_cl_buffer *up,
       if(!status) status=execute(c,kernel,1,&gate->count,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
@@ -64,7 +64,7 @@ int nml_cl_embedding(nml_cl_buffer *ids,nml_cl_buffer *weight,int vocab,int widt
   int status=live(c,err,cap); nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,count,&y,err,cap);
   if(!status && count) {
-    kernel=decode_kernel(c,"decoder_embedding",&status,err,cap);
+    kernel=decoder_kernel_get(c,"decoder_embedding",&status,err,cap);
     if(!status) {
       I rc=0,n=vocab,d=width; UL total=count;
       ARG(kernel,0,ids->memory); ARG(kernel,1,weight->memory);
@@ -73,7 +73,7 @@ int nml_cl_embedding(nml_cl_buffer *ids,nml_cl_buffer *weight,int vocab,int widt
       if(!status) status=execute(c,kernel,1,&count,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
@@ -90,7 +90,7 @@ int nml_cl_greedy_last(nml_cl_buffer *x,int batch,int tokens,int vocab,
   int status=live(c,err,cap); nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,(size_t)batch,&y,err,cap);
   if(!status) {
-    kernel=decode_kernel(c,"decoder_greedy_last",&status,err,cap);
+    kernel=decoder_kernel_get(c,"decoder_greedy_last",&status,err,cap);
     if(!status) {
       I rc=0,b=batch,t=tokens,v=vocab; size_t global=(size_t)batch;
       ARG(kernel,0,x->memory); ARG(kernel,1,y->memory); ARG(kernel,2,b);
@@ -99,7 +99,7 @@ int nml_cl_greedy_last(nml_cl_buffer *x,int batch,int tokens,int vocab,
       if(!status) status=execute(c,kernel,1,&global,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
@@ -141,7 +141,7 @@ static int decoder_qkv_impl(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk
   if(!status) {
     /* Each group of four pairs must fit within a single half-head. */
     vector4=vector4 && width%8==0;
-    kernel=decode_kernel(c,vector4?"decoder_fused_qkv4":"decoder_fused_qkv",&status,err,cap);
+    kernel=decoder_kernel_get(c,vector4?"decoder_fused_qkv4":"decoder_fused_qkv",&status,err,cap);
     if(!status) {
       I rc=0,t=tokens,h=hq,kh=hkv,d=width,m=inner,n=kv_width,o=offset;
       size_t lanes=vector4?4:1;
@@ -157,7 +157,7 @@ static int decoder_qkv_impl(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk
       if(!status) status=execute(c,kernel,1,&global,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status) {
     if(q) free_locked(q);
     if(k) free_locked(k);
@@ -192,7 +192,7 @@ static int decoder_gate_impl(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer 
   if(!status) status=allocate(c,count,&y,err,cap);
   if(!status) {
     vector4=vector4 && hidden%4==0;
-    kernel=decode_kernel(c,vector4?"decoder_fused_gate4":"decoder_fused_gate",&status,err,cap);
+    kernel=decoder_kernel_get(c,vector4?"decoder_fused_gate4":"decoder_fused_gate",&status,err,cap);
     if(!status) {
       size_t global=vector4?count/4:count;
       I rc=0,d=inner,f=hidden; UL total=global;
@@ -202,7 +202,7 @@ static int decoder_gate_impl(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer 
       if(!status) status=execute(c,kernel,1,&global,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
@@ -234,7 +234,7 @@ int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
   nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,oc,&y,err,cap);
   if(!status) {
-    kernel=decode_kernel(c,"decoder_prefill_gemm4",&status,err,cap);
+    kernel=decoder_kernel_get(c,"decoder_prefill_gemm4",&status,err,cap);
     if(!status) {
       I rc=0,m=rows,k=inner,n=cols,pad=c->tiled;
       ARG(kernel,0,a->memory); ARG(kernel,1,b->memory); ARG(kernel,2,y->memory);
@@ -244,7 +244,7 @@ int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
       if(!status) status=execute(c,kernel,2,global,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
@@ -265,7 +265,7 @@ int nml_cl_decoder_small_matmul4(nml_cl_buffer *a,nml_cl_buffer *b,
   nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,oc,&y,err,cap);
   if(!status) {
-    kernel=decode_kernel(c,"decoder_small_gemm4",&status,err,cap);
+    kernel=decoder_kernel_get(c,"decoder_small_gemm4",&status,err,cap);
     if(!status) {
       I rc=0,m=rows,k=inner,n=cols;
       size_t global[2]={(size_t)cols/4,(size_t)rows};
@@ -275,7 +275,7 @@ int nml_cl_decoder_small_matmul4(nml_cl_buffer *a,nml_cl_buffer *b,
       if(!status) status=execute(c,kernel,2,global,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
@@ -295,7 +295,7 @@ int nml_cl_decoder_residual(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *ski
   nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,oc,&y,err,cap);
   if(!status) {
-    kernel=decode_kernel(c,"decoder_residual_projection",&status,err,cap);
+    kernel=decoder_kernel_get(c,"decoder_residual_projection",&status,err,cap);
     if(!status) {
       I rc=0,m=rows,k=inner,n=cols,vec=(cols%4==0);
       size_t global[2]={(size_t)cols/(vec?4u:1u),(size_t)rows};
@@ -306,7 +306,7 @@ int nml_cl_decoder_residual(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *ski
       if(!status) status=execute(c,kernel,2,global,NULL,err,cap);
     }
   }
-  if(kernel) c->api.release_kernel(kernel);
+  decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }

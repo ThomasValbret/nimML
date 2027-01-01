@@ -27,6 +27,7 @@ LOT112_COMMIT = "0f39904d1f78e0bf920a8553f74ebf320cf829b4"
 LOT113_COMMIT = "38205acd2c2bc09b96118afda46ff09f5a0fda3d"
 LOT114_COMMIT = "f7afde3eb31c557783c62090ac540990c25788a3"
 LOT115_COMMIT = "80a8a3871c2dc5ce4d77402a8b51254763ef04e9"
+LOT116_COMMIT = "2547625c07437d2db83051984aa723604dbf0dd8"
 MODELS = {
     "small": dict(hidden_size=128, intermediate_size=256, num_hidden_layers=2,
                   num_attention_heads=4, num_key_value_heads=2, vocab_size=512),
@@ -232,20 +233,21 @@ def order(round_index, case_index, participants=LABELS):
 
 
 def engine_selection(args, current_commit):
-    """Preserve historical campaigns; compare exact 108, 110–115 to HEAD."""
+    """Preserve historical campaigns; compare exact 108, 110–116 to HEAD."""
     lot110 = getattr(args,"lot110",None)
     lot111 = getattr(args,"lot111",None)
     lot112 = getattr(args,"lot112",None)
     lot113 = getattr(args,"lot113",None)
     lot114 = getattr(args,"lot114",None)
     lot115 = getattr(args,"lot115",None)
+    lot116 = getattr(args,"lot116",None)
     if args.candidate is not None:
         assert args.lot106 is None and args.lot107 is None
         selected = [(lot, commit, worker) for lot,commit,worker in (
             ("108",COMMITS["108"],args.lot108),("110",LOT110_COMMIT,lot110),
             ("111",LOT111_COMMIT,lot111),("112",LOT112_COMMIT,lot112),
             ("113",LOT113_COMMIT,lot113),("114",LOT114_COMMIT,lot114),
-            ("115",LOT115_COMMIT,lot115))
+            ("115",LOT115_COMMIT,lot115),("116",LOT116_COMMIT,lot116))
             if worker is not None]
         assert len(selected)==1, "select exactly one baseline"
         lot,baseline_commit,baseline_worker=selected[0]
@@ -256,7 +258,7 @@ def engine_selection(args, current_commit):
         participants = [f"{lot}-off","candidate-off","torch","candidate-on",f"{lot}-on"]
         pairs = [(lot,"candidate")]
     else:
-        assert lot110 is None and lot111 is None and lot112 is None and lot113 is None and lot114 is None and lot115 is None
+        assert lot110 is None and lot111 is None and lot112 is None and lot113 is None and lot114 is None and lot115 is None and lot116 is None
         assert all(getattr(args,"lot"+lot) is not None for lot in COMMITS)
         commits = dict(COMMITS)
         workers = {key:getattr(args,"lot"+key).resolve() for key in commits}
@@ -353,7 +355,7 @@ def run_campaign(args):
                 # Preserve raw JSON, logs and observation hash for every run;
                 # retain full observations once for CPU reference, lot108 and candidate.
                 observations[output.name]=digest(sample_file)
-                if round_index!=0 or label not in ("torch","108-on","110-on","111-on","112-on","113-on","114-on","115-on","candidate-on"):
+                if round_index!=0 or label not in ("torch","108-on","110-on","111-on","112-on","113-on","114-on","115-on","116-on","candidate-on"):
                     sample_file.unlink()
                 samples[label].extend(dict(row, round=round_index) for row in p["samples"])
                 setup.setdefault(label,[]).append({key:p[key] for key in
@@ -440,8 +442,10 @@ def main():
                           help="exact merged lot 114 baseline for candidate mode")
     campaign.add_argument("--lot115",type=Path,
                           help="exact merged lot 115 baseline for candidate mode")
+    campaign.add_argument("--lot116",type=Path,
+                          help="exact merged lot 116 baseline for candidate mode")
     campaign.add_argument("--candidate",type=Path,
-                          help="compare exact merged 108 or 110–115 against current HEAD")
+                          help="compare exact merged 108 or 110–116 against current HEAD")
     args=parser.parse_args()
     if args.command=="torch-worker":
         torch_worker(args.directory,args.output)

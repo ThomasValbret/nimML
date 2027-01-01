@@ -261,3 +261,21 @@ the skip connection. The residual sum is still checked before use,
 and all-layer KV publication is still transactional. Public matmul
 and add, larger rows and the physical GPU path are unchanged.
 See [paired benchmark](GPU_DECODER_BENCHMARK.md).
+
+## Lot 117 — private CPU decoder kernel-object cache
+
+A successfully constructed CPU OpenCL decoder activates a bounded,
+lazy per-context cache of 14 known kernel names (layout, SwiGLU, token
+embedding/greedy, scalar/vector fused QKV and Gate/Up, prefill/small
+GEMM, residual projection, fused RMS, fused attention and private KV
+copy). No cross-context sharing, no unbounded key set. All arguments
+are rebound under the queue lock before every enqueue and each
+operation remains synchronous. Failed bindings/commands discard the
+affected handle; completion or cache-release errors block reuse.
+The context owns retained handles and releases them on close even
+if buffers keep it alive. Public tensor payload accounting is
+unchanged; it excludes native driver object storage as before.
+decoderKernelCacheSnapshot reports read-only lifetime counters
+separately from buffer reuse and event profiling. GPU contexts,
+public attention/backward/append/snapshot and public normalization
+paths remain scoped. See [benchmark](GPU_DECODER_BENCHMARK.md).

@@ -4,6 +4,7 @@
 #include "bridge.h"
 #include "profiling.h"
 #include "buffer_cache.h"
+#include "decoder_kernel_cache.h"
 #include "kernels.h"
 #include <dlfcn.h>
 #include <pthread.h>
@@ -56,6 +57,9 @@ struct nml_cl_context {
   pthread_mutex_t lock;
   H context, queue, program, kernels[6];
   H finite_group, finite_direct; /* lazily created, protected by queue mutex */
+  H decoder_kernels[NML_CL_DECODER_KERNEL_SLOTS];
+  nml_cl_decoder_kernel_stats decoder_stats;
+  int cpu_test;
   size_t refs, used, limit;
   uint64_t max_alloc;
   int closed, tiled, profiling, finite_event_lookup;
@@ -77,6 +81,7 @@ static int native(I rc,const char *op,char *err,size_t cap) {
 }
 #include "profiling_impl.h"
 #include "buffer_cache_impl.h"
+#include "decoder_kernel_cache_impl.h"
 static int load_api(Api *a,const char *path,char *err,size_t cap) {
   memset(a,0,sizeof(*a));
   if (path && *path) a->lib=dlopen(path,RTLD_NOW|RTLD_LOCAL);
@@ -175,6 +180,7 @@ int nml_cl_probe(const char *lib,int cpu_test,int index,nml_cl_info *info,int *t
   dlclose(a.lib); return status;
 }
 static void dispose(nml_cl_context *c) {
+  (void)decoder_cache_clear(c);
   cache_clear(c);
   if (c->finite_group) c->api.release_kernel(c->finite_group);
   if (c->finite_direct) c->api.release_kernel(c->finite_direct);
@@ -237,6 +243,7 @@ static int open_context(const char *lib,int cpu_test,int index,size_t limit,int 
   if (!c->api.kernel_info(c->kernels[4],dev,0x11B0,sizeof(workgroup),&workgroup,NULL) &&
       !c->api.device_info(dev,0x1005,sizeof(sizes),sizes,NULL) &&
       workgroup>=64 && sizes[0]>=8 && sizes[1]>=8) c->tiled=1;
+  c->cpu_test=cpu_test;
   c->refs=1; c->limit=limit; c->max_alloc=info->max_alloc_bytes; *out=c; return 0;
 failed:
   dispose(c); return status;
@@ -252,6 +259,30 @@ int nml_cl_open_profiled(const char *lib,int cpu_test,int index,size_t limit,nml
 static int live(nml_cl_context *c,char *err,size_t cap) {
   return c->closed ? fail(err,cap,NML_CL_INVALID,"OpenCL context is closed") : 0;
 }
+int nml_cl_decoder_kernel_cache_set(nml_cl_context *c,int enabled,char *err,size_t cap) {
+  if (!c || (enabled!=0 && enabled!=1))
+    return fail(err,cap,NML_CL_INVALID,"Invalid decoder kernel cache setting");
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap);
+  if (!status) {
+    if (enabled && c->cpu_test) {
+      c->decoder_stats.enabled=1;
+      if (c->cache_stats.blocked) c->decoder_stats.blocked=1;
+    } else {
+      c->decoder_stats.enabled=0;
+      status=native(decoder_cache_clear(c),"clReleaseKernel(decoder cache)",err,cap);
+    }
+  }
+  pthread_mutex_unlock(&c->lock); return status;
+}
+int nml_cl_decoder_kernel_cache_get(nml_cl_context *c,nml_cl_decoder_kernel_stats *out,
+                                   char *err,size_t cap) {
+  if (!c || !out) return fail(err,cap,NML_CL_INVALID,"Invalid decoder kernel cache snapshot");
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap);
+  if (!status) *out=c->decoder_stats;
+  pthread_mutex_unlock(&c->lock); return status;
+}
 int nml_cl_close(nml_cl_context *c,char *err,size_t cap) {
   if (!c) return 0;
   pthread_mutex_lock(&c->lock); I rc=0;
@@ -260,8 +291,11 @@ int nml_cl_close(nml_cl_context *c,char *err,size_t cap) {
     if (rc) cache_block(c);
     else { I dropped=cache_clear(c); if (dropped) rc=dropped; }
     c->cache_limit=0;
+    I dropped=decoder_cache_clear(c);
+    if (!rc && dropped) rc=dropped;
+    c->decoder_stats.enabled=0;
   }
-  pthread_mutex_unlock(&c->lock); return native(rc,"clFinish(close)",err,cap);
+  pthread_mutex_unlock(&c->lock); return native(rc,"OpenCL context close",err,cap);
 }
 void nml_cl_release(nml_cl_context *c) {
   if (!c) return;

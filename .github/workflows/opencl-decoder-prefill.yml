@@ -1,4 +1,4 @@
-name: Paired OpenCL decoder fused residual benchmark
+name: Paired OpenCL decoder kernel reuse benchmark
 on:
   pull_request:
     paths:
@@ -12,6 +12,11 @@ on:
       - 'tests/test_opencl_fused_rms.c'
       - 'tests/test_opencl_fused_attention.c'
       - 'tests/test_opencl_fused_residual.c'
+      - 'tests/test_opencl_decoder_kernel_cache.c'
+      - 'tests/test_opencl_decoder_kernel_cache_bridge.c'
+      - 'tests/support/opencl_decoder_kernel_cache_mock.c'
+      - 'tools/ci/test_opencl_decoder_kernel_cache.sh'
+      - 'tools/ci/test_opencl_decoder_bridge.sh'
       - 'tests/test_opencl_decoder_bridge.c'
       - 'tools/ci/test_opencl_fused_residual.sh'
       - 'tests/test_opencl_attention_bridge.c'
@@ -108,38 +113,42 @@ jobs:
         run: |
           cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
           taskset -c "$cpus" bash tools/ci/test_opencl_fused_residual.sh build/prefill-environment/fused-residual.json
+      - name: Actual CPU OpenCL scoped versus cached kernel correctness and paired timings
+        run: |
+          cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
+          taskset -c "$cpus" bash tools/ci/test_opencl_decoder_kernel_cache.sh build/prefill-environment/decoder-kernel-cache.json
       - uses: actions/checkout@v4
         with:
-          ref: 80a8a3871c2dc5ce4d77402a8b51254763ef04e9
-          path: .bench115
+          ref: 2547625c07437d2db83051984aa723604dbf0dd8
+          path: .bench116
           persist-credentials: false
-      - name: Compile identical benchmark source against lot 115 and current checkout
+      - name: Compile identical benchmark source against lot 116 and current checkout
         run: |
           set -euo pipefail
-          test "$(git -C .bench115 rev-parse HEAD)" = 80a8a3871c2dc5ce4d77402a8b51254763ef04e9
+          test "$(git -C .bench116 rev-parse HEAD)" = 2547625c07437d2db83051984aa723604dbf0dd8
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cp tools/bench_decoder_latency.nim .bench115/tools/bench_decoder_latency.nim
-          cmp tools/bench_decoder_latency.nim .bench115/tools/bench_decoder_latency.nim
+          cp tools/bench_decoder_latency.nim .bench116/tools/bench_decoder_latency.nim
+          cmp tools/bench_decoder_latency.nim .bench116/tools/bench_decoder_latency.nim
           (
-            cd .bench115
+            cd .bench116
             nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
-              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-115 \
-              -o:../build/prefill-bench-115 tools/bench_decoder_latency.nim
+              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-116 \
+              -o:../build/prefill-bench-116 tools/bench_decoder_latency.nim
           )
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
             --passC:-O3 --passL:-lm --nimcache:build/prefill-nimcache-current \
             -o:build/prefill-bench-current tools/bench_decoder_latency.nim
           sha256sum tools/bench_decoder_latency.nim tools/bench_decoder_latency.py \
-            build/prefill-bench-115 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
-      - name: Paired end-to-end prefill and decode latency versus merged lot 115
+            build/prefill-bench-116 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
+      - name: Paired end-to-end prefill and decode latency versus merged lot 116
         run: |
           python tools/bench_decoder_latency.py campaign \
-            --lot115 build/prefill-bench-115 --candidate build/prefill-bench-current \
+            --lot116 build/prefill-bench-116 --candidate build/prefill-bench-current \
             --output build/prefill-report --fixtures build/prefill-fixtures
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-fused-residual-report-${{ github.run_attempt }}
+          name: decoder-kernel-cache-report-${{ github.run_attempt }}
           path: |
             build/prefill-report/
             build/prefill-environment/
@@ -147,6 +156,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-fused-residual-fixtures-${{ github.run_attempt }}
+          name: decoder-kernel-cache-fixtures-${{ github.run_attempt }}
           path: build/prefill-fixtures/
           if-no-files-found: warn
