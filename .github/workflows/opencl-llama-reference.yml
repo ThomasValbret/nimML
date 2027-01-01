@@ -67,18 +67,18 @@ jobs:
           python -m pip freeze > build/opencl-llama-versions.txt
       - uses: actions/checkout@v4
         with:
-          ref: f7afde3eb31c557783c62090ac540990c25788a3
-          path: .lot114-baseline
+          ref: 80a8a3871c2dc5ce4d77402a8b51254763ef04e9
+          path: .lot115-baseline
           persist-credentials: false
-      - name: Compile exact merged lot 114 on the same runner
-        working-directory: .lot114-baseline
+      - name: Compile exact merged lot 115 on the same runner
+        working-directory: .lot115-baseline
         run: |
-          test "$(git rev-parse HEAD)" = f7afde3eb31c557783c62090ac540990c25788a3
-          nim c --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm --nimcache:../build/lot114-nimcache -o:../build/lot114_opencl_llama_reference tools/opencl_llama_reference.nim
-      - name: Compare Transformers and exact lot 114, bitwise results and command counts
+          test "$(git rev-parse HEAD)" = 80a8a3871c2dc5ce4d77402a8b51254763ef04e9
+          nim c --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm --nimcache:../build/lot115-nimcache -o:../build/lot115_opencl_llama_reference tools/opencl_llama_reference.nim
+      - name: Compare Transformers and exact lot 115, bitwise results and command counts
         run: |
-          nim c --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm --nimcache:build/lot115-nimcache -o:build/opencl_llama_reference tools/opencl_llama_reference.nim
-          python tools/opencl_llama_reference.py --worker build/opencl_llama_reference --baseline-worker build/lot114_opencl_llama_reference --output build/opencl-llama-reference
+          nim c --hints:off --path:src --threads:on --mm:atomicArc --boundChecks:on --overflowChecks:on --passL:-lm --nimcache:build/lot116-nimcache -o:build/opencl_llama_reference tools/opencl_llama_reference.nim
+          python tools/opencl_llama_reference.py --worker build/opencl_llama_reference --baseline-worker build/lot115_opencl_llama_reference --output build/opencl-llama-reference
       - uses: actions/upload-artifact@v4
         if: always()
         with:

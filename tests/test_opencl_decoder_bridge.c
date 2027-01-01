@@ -207,6 +207,57 @@ static void test_projection4(const char *lib) {
 #undef QKV4
 #undef GATE4
 #undef SMALL4
+/* Non-computing mock: one output fits where two would not. */
+static void test_residual(const char *lib) {
+  float host[12],copy[12];
+  for(int i=0;i<12;++i) host[i]=(float)i/32.0f;
+  const size_t limits[]={104,136,0};
+  for(int mode=0;mode<3;++mode) {
+    nml_cl_context *c=openctx(lib,limits[mode]);
+    nml_cl_buffer *a=upload(c,host,6),*b=upload(c,host,12),
+      *skip=upload(c,host,8),*y=NULL,*p=NULL;
+    size_t used=nml_cl_used(c); int before=live_count(); assert(used==104);
+#define RES() nml_cl_decoder_residual(a,b,skip,2,3,4,&y,err,sizeof(err))
+    if(mode==0) assert(RES()==NML_CL_MEMORY && !y);
+    else if(mode==1) {
+      assert(nml_cl_matmul(a,b,2,3,4,&p,err,sizeof(err))==0);
+      assert(nml_cl_elementwise(skip,p,0,&y,err,sizeof(err))==NML_CL_MEMORY && !y);
+      nml_cl_buffer_release(p);
+      assert(RES()==0 && y && nml_cl_used(c)==136);
+      nml_cl_buffer_release(y); y=NULL;
+    } else {
+      const char *faults[]={"NIMML_MOCK_ARG_FAIL","NIMML_MOCK_ALLOC_FAIL",
+        "NIMML_MOCK_RUN_FAIL","NIMML_MOCK_DECODER_CREATE_FAIL"};
+      for(int i=0;i<4;++i) {
+        setenv(faults[i],"1",1); assert(RES()!=0 && !y);
+        unsetenv(faults[i]); assert(nml_cl_used(c)==used && live_count()==before);
+      }
+      const int invalid[][3]={{0,3,4},{8,3,4},{2,0,4},{2,3,0},
+        {-1,3,4},{2,4,4},{2,3,3},{INT_MAX,INT_MAX,INT_MAX}};
+      for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);++i)
+        assert(nml_cl_decoder_residual(a,b,skip,invalid[i][0],invalid[i][1],invalid[i][2],
+          &y,err,sizeof(err))==NML_CL_INVALID && !y);
+      assert(nml_cl_decoder_residual(a,b,NULL,2,3,4,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_residual(a,b,skip,2,3,4,NULL,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_context *other=openctx(lib,0);
+      nml_cl_buffer *foreign=upload(other,host,8);
+      assert(nml_cl_decoder_residual(a,b,foreign,2,3,4,&y,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_buffer_release(foreign); nml_cl_release(other);
+      assert(RES()==0 && y && y!=a && y!=b && y!=skip);
+      nml_cl_buffer_release(y); y=NULL;
+      assert(nml_cl_download(a,copy,6,err,sizeof(err))==0 && memcmp(copy,host,24)==0);
+      assert(nml_cl_download(b,copy,12,err,sizeof(err))==0 && memcmp(copy,host,48)==0);
+      assert(nml_cl_download(skip,copy,8,err,sizeof(err))==0 && memcmp(copy,host,32)==0);
+      assert(nml_cl_close(c,err,sizeof(err))==0);
+      assert(RES()==NML_CL_INVALID && !y);
+    }
+#undef RES
+    assert(nml_cl_used(c)==used && live_count()==before);
+    nml_cl_release(c); nml_cl_buffer_release(a); nml_cl_buffer_release(b);
+    nml_cl_buffer_release(skip); assert(live_count()==0);
+  }
+  puts("PASS fused residual native allocation, budget, geometry and ownership (NON-COMPUTING mock)");
+}
 int main(int argc,char **argv) {
   assert(argc==2);
   void *stub=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); assert(stub);
@@ -282,6 +333,7 @@ int main(int argc,char **argv) {
   test_fused(argv[1]);
   test_prefill_matmul(argv[1]);
   test_projection4(argv[1]);
+  test_residual(argv[1]);
   dlclose(stub);
   puts("PASS native decoder layout, SwiGLU, embedding ownership and errors (NON-COMPUTING mock)");
   return 0;

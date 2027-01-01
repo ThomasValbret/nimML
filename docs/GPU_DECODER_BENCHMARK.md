@@ -400,3 +400,61 @@ all historical modes preserved. Same four workloads, 900 primary
 timings and 80 separate diagnostics; no speed threshold or claim
 until measurements verified. The small-row cutoff is not a measured
 optimum; arithmetic complexity remains quadratic in token pairs.
+
+## Lot 115 results and lot 116 — fuse residual projections
+
+All 15 lot 115 workflows passed. Report artifact 18394440539
+SHA256 b186ef76799741c2df39db2c5b8020c759e3157b0ddcd4d79b4fe4ce3b7c5d04,
+ZIP CRC and all 142 internal hashes verified. Same-runner PoCL CPU
+AMD EPYC 7763, 900 primary timings and 80 separate diagnostic scopes,
+bitwise native parity and PyTorch reference parity. Cached median paired
+round decode speedups over 114: 1.0593x, 1.0132x, 1.0303x, 1.0250x.
+Pooled decode medians (ms) 1.8237→1.7387, 1.9377→1.8347,
+4.0659→3.9689, 5.1183→4.9261. Prefill paired ratios
+0.9731x/1.0415x/1.0132x/0.9931x; retain the T16 and B2 slowdowns.
+Six isolated attention shapes give 1.079x–1.824x, 34 forward cases
+and 20 KV appends. First-step profiled kernel durations accounted for
+about 14–45% of elapsed decode on these workloads, not exclusive
+host overhead. No physical GPU qualification or cross-runner speed claim.
+
+Lot 116 uses a private CPU OpenCL small-row (1–7) residual projection
+for both output attention and down projection in the decoder. Ordered
+dot-product FMA is identical to the existing scalar or float4
+small GEMM; after the dot is complete, a separate FP32 addition
+skip + dot is performed, with FP_CONTRACT OFF. No reassociation of skip
+into the accumulator, no fast math. Vector groups of four if columns
+divisible by four, scalar otherwise. No projected temporary or in-place
+write; all inputs remain read-only in the raw native ABI, and output
+is separately owned. The private Nim helper releases its consumed
+projection input after completion; the original fallback releases it
+before the residual add. Existing finite check on the sum remains:
+a finite residual cannot mask an invalid dot, and sum overflow is also
+rejected. Large rows, physical GPU and public GEMM/add unchanged.
+No changes to caches, weight formats, or transaction boundaries.
+
+Native fault tests verify allocation/creation/arguments/dispatch,
+geometry, foreign/closed contexts, input ownership and a budget where
+the single output fits but two simultaneously live results do not.
+Actual OpenCL C qualification compares 46 groups including odd and
+aligned columns, rows 1–7, aliases at the raw ABI, signed zero, a
+cancellation case sensitive to reassociation, nonfinite operands,
+dot overflow and finite-dot residual-add overflow, both cache modes.
+Independent FP64 oracle on ordinary finite inputs, prior-kernel
+bitwise comparison on finite coefficients and NaN classification,
+exact producer accounting 2→1 kernels and allocations, zero
+outstanding bytes. Six isolated shapes, 3 warmup pairs and 15
+alternating timed pairs, no new native allocation. All previous
+isolated regressions stay enabled. Model-level rollback includes
+four added cases of finite-dot residual sum overflow (both residuals,
+both cache modes) and verifies all prefixes before retry.
+
+The external two-layer CPU Llama fixture (B=2,D=24) requires
+43→39 kernels, 45→41 logical allocations, unchanged 18 scalar reads,
+768 fewer allocated bytes per greedy+decode step. Physical GPU
+counts unchanged. All outputs must match bitwise to the exact merged
+lot 115 (80a8a3871c2dc5ce4d77402a8b51254763ef04e9), with unchanged PyTorch thresholds.
+The benchmark driver adds --lot115 --candidate while retaining all
+previous modes; the same four workloads, 900 unprofiled primary
+timings, 80 separate diagnostic scopes and six isolated residual
+shapes are compared on the same runner. No timing pass threshold.
+Small-row dispatch is an implementation choice, not a measured optimum.

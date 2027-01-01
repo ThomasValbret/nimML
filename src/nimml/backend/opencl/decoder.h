@@ -39,4 +39,9 @@ int nml_cl_decoder_gate_up4(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *
     int rows,int inner,int hidden,nml_cl_buffer **out,char *err,size_t cap);
 int nml_cl_decoder_small_matmul4(nml_cl_buffer *a,nml_cl_buffer *b,
     int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap);
+/* Private small-row decoder producer: skip + (a*b), ordered FP32 FMA
+ * followed by a separate FP32 addition, never an in-place update.
+ * Rows 1..7, positive inner/cols; caller validates output finitude. */
+int nml_cl_decoder_residual(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *skip,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap);
 #endif

@@ -279,3 +279,34 @@ int nml_cl_decoder_small_matmul4(nml_cl_buffer *a,nml_cl_buffer *b,
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
+
+int nml_cl_decoder_residual(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *skip,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap) {
+  if(!out) return fail(err,cap,NML_CL_INVALID,"Nil fused residual output");
+  *out=NULL; size_t ac=0,bc=0,oc=0;
+  if(!a || !b || !skip || a->owner!=b->owner || a->owner!=skip->owner ||
+     rows<1 || rows>=8 || inner<1 || cols<1 ||
+     !product(rows,inner,&ac) || !product(inner,cols,&bc) ||
+     !product(rows,cols,&oc) || a->count!=ac || b->count!=bc || skip->count!=oc)
+    return fail(err,cap,NML_CL_INVALID,"Invalid fused residual geometry or context");
+  nml_cl_context *c=a->owner;
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap);
+  nml_cl_buffer *y=NULL; H kernel=NULL;
+  if(!status) status=allocate(c,oc,&y,err,cap);
+  if(!status) {
+    kernel=decode_kernel(c,"decoder_residual_projection",&status,err,cap);
+    if(!status) {
+      I rc=0,m=rows,k=inner,n=cols,vec=(cols%4==0);
+      size_t global[2]={(size_t)cols/(vec?4u:1u),(size_t)rows};
+      ARG(kernel,0,a->memory); ARG(kernel,1,b->memory); ARG(kernel,2,skip->memory);
+      ARG(kernel,3,y->memory); ARG(kernel,4,m); ARG(kernel,5,k); ARG(kernel,6,n);
+      ARG(kernel,7,vec);
+      status=native(rc,"clSetKernelArg(fused residual)",err,cap);
+      if(!status) status=execute(c,kernel,2,global,NULL,err,cap);
+    }
+  }
+  if(kernel) c->api.release_kernel(kernel);
+  if(status && y) free_locked(y); else *out=y;
+  pthread_mutex_unlock(&c->lock); return status;
+}
