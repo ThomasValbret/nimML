@@ -186,3 +186,16 @@ The existing validation and atomic KV commit remain. See
 [paired prefill benchmark](GPU_DECODER_BENCHMARK.md) for qualification
 and measured latency methodology. CPU-test execution is explicit,
 never a GPU fallback.
+
+## Lot 111 — CPU-test small-row vector projections
+
+The private decoder additionally uses four-column SIMD work items for
+1–7 flattened rows on CPU OpenCL. For Q/K, head dimension divisible by
+eight ensures each vector lies in one half-head; QKV remains fused with
+RoPE. Gate/Up/SwiGLU and small output projections use contiguous groups
+of four columns when their output width is a multiple of four. Other
+shapes use the prior scalar kernels. Each coefficient keeps its ordered
+FMA sequence and original scalar activation/rotation arithmetic.
+The CPU prefill GEMM4, physical GPU path, public matmul and transaction
+boundaries do not change. No extra buffers or weight packing. See the
+[benchmark protocol](GPU_DECODER_BENCHMARK.md).

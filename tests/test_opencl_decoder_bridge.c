@@ -139,6 +139,74 @@ static void test_prefill_matmul(const char *lib) {
   }
   puts("PASS native prefill GEMM4 allocation, geometry and ownership (NON-COMPUTING mock)");
 }
+/* Exercise actual vector dispatch geometries, not just scalar fallback. */
+#define QKV4() nml_cl_decoder_qkv4(x,wq,wk,wv,table,1,1,2,1,8,4,3,&q,&k,&v,err,sizeof(err))
+#define GATE4() nml_cl_decoder_gate_up4(x,gate,up,1,16,12,&y,err,sizeof(err))
+#define SMALL4() nml_cl_decoder_small_matmul4(x,wq,1,16,16,&y,err,sizeof(err))
+static void test_projection4(const char *lib) {
+  float host[256], observed[256];
+  for(int i=0;i<256;++i) host[i]=(float)i/64.0f;
+  const size_t limits[]={3776,3840,3872,0};
+  for(int mode=0;mode<4;++mode) {
+    nml_cl_context *c=openctx(lib,limits[mode]);
+    nml_cl_buffer *x=upload(c,host,16),*wq=upload(c,host,256),
+      *wk=upload(c,host,128),*wv=upload(c,host,128),*table=upload(c,host,32),
+      *gate=upload(c,host,192),*up=upload(c,host,192);
+    nml_cl_buffer *q=NULL,*k=NULL,*v=NULL,*y=NULL;
+    size_t used=nml_cl_used(c); int before=live_count(); assert(used==3776);
+    if(mode<3) {
+      assert(QKV4()==NML_CL_MEMORY && !q && !k && !v);
+      if(mode==0) {
+        assert(GATE4()==NML_CL_MEMORY && !y);
+        assert(SMALL4()==NML_CL_MEMORY && !y);
+      }
+    } else {
+      const char *faults[]={"NIMML_MOCK_ARG_FAIL","NIMML_MOCK_ALLOC_FAIL",
+        "NIMML_MOCK_RUN_FAIL","NIMML_MOCK_DECODER_CREATE_FAIL"};
+      for(int i=0;i<4;++i) {
+        setenv(faults[i],"1",1);
+        assert(QKV4()!=0 && !q && !k && !v);
+        assert(GATE4()!=0 && !y);
+        assert(SMALL4()!=0 && !y);
+        unsetenv(faults[i]);
+        assert(nml_cl_used(c)==used && live_count()==before);
+      }
+      assert(nml_cl_decoder_qkv4(x,wq,wk,wv,table,1,1,2,1,8,4,4,&q,&k,&v,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_qkv4(x,wq,wk,wv,table,1,1,2,1,8,4,3,&q,&q,&v,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_gate_up4(x,gate,up,8,16,12,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_small_matmul4(x,wq,1,16,15,&y,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_context *other=openctx(lib,0);
+      nml_cl_buffer *foreign=upload(other,host,128);
+      assert(nml_cl_decoder_qkv4(x,wq,foreign,wv,table,1,1,2,1,8,4,3,&q,&k,&v,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_gate_up4(x,foreign,up,1,16,12,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_small_matmul4(x,foreign,1,16,8,&y,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_buffer_release(foreign); nml_cl_release(other);
+      assert(QKV4()==0 && q && k && v && q!=k && q!=v && k!=v);
+      assert(nml_cl_used(c)==used+128);
+      nml_cl_buffer_release(q); nml_cl_buffer_release(k); nml_cl_buffer_release(v);
+      q=k=v=NULL;
+      assert(GATE4()==0 && y && nml_cl_used(c)==used+48);
+      nml_cl_buffer_release(y); y=NULL;
+      assert(SMALL4()==0 && y && nml_cl_used(c)==used+64);
+      nml_cl_buffer_release(y); y=NULL;
+      assert(nml_cl_download(x,observed,16,err,sizeof(err))==0 && memcmp(host,observed,64)==0);
+      assert(nml_cl_close(c,err,sizeof(err))==0);
+      assert(QKV4()==NML_CL_INVALID && !q && !k && !v);
+      assert(GATE4()==NML_CL_INVALID && !y);
+      assert(SMALL4()==NML_CL_INVALID && !y);
+    }
+    assert(nml_cl_used(c)==used && live_count()==before);
+    nml_cl_release(c);
+    nml_cl_buffer_release(x); nml_cl_buffer_release(wq); nml_cl_buffer_release(wk);
+    nml_cl_buffer_release(wv); nml_cl_buffer_release(table);
+    nml_cl_buffer_release(gate); nml_cl_buffer_release(up);
+    assert(live_count()==0);
+  }
+  puts("PASS native vector QKV, Gate/Up and small GEMM allocation/ownership (NON-COMPUTING mock)");
+}
+#undef QKV4
+#undef GATE4
+#undef SMALL4
 int main(int argc,char **argv) {
   assert(argc==2);
   void *stub=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); assert(stub);
@@ -213,6 +281,7 @@ int main(int argc,char **argv) {
   }
   test_fused(argv[1]);
   test_prefill_matmul(argv[1]);
+  test_projection4(argv[1]);
   dlclose(stub);
   puts("PASS native decoder layout, SwiGLU, embedding ownership and errors (NON-COMPUTING mock)");
   return 0;
