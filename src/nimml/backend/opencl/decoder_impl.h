@@ -103,3 +103,89 @@ int nml_cl_greedy_last(nml_cl_buffer *x,int batch,int tokens,int vocab,
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
+
+/* Check geometry independently of the Nim shape metadata. */
+static int decoder_fused_weight(nml_cl_buffer *x,nml_cl_buffer *w,int inner,int cols) {
+  size_t count=0;
+  return w && w->owner==x->owner && product(inner,cols,&count) && w->count==count;
+}
+int nml_cl_decoder_qkv(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
+    nml_cl_buffer *wv,nml_cl_buffer *rope,int batch,int tokens,int hq,int hkv,
+    int width,int positions,int offset,nml_cl_buffer **out_q,nml_cl_buffer **out_k,
+    nml_cl_buffer **out_v,char *err,size_t cap) {
+  if(!out_q || !out_k || !out_v || out_q==out_k || out_q==out_v || out_k==out_v)
+    return fail(err,cap,NML_CL_INVALID,"Distinct fused QKV outputs required");
+  *out_q=NULL; *out_k=NULL; *out_v=NULL;
+  size_t rows=0,qr=0,kr=0,qc=0,kc=0;
+  if(!x || !rope || x->owner!=rope->owner ||
+     batch<=0 || tokens<=0 || !product(batch,tokens,&rows) || rows>=8 ||
+     hq<=0 || hkv<=0 || hq%hkv || width<=0 || width%2 ||
+     hq>INT_MAX/width || hkv>INT_MAX/width || positions<=0 ||
+     offset<0 || offset>positions || tokens>positions-offset ||
+     !attn_count(batch,hq,tokens,width,&qr,&qc) ||
+     !attn_count(batch,hkv,tokens,width,&kr,&kc) || x->count!=qc)
+    return fail(err,cap,NML_CL_INVALID,"Invalid fused QKV geometry");
+  int inner=hq*width,kv_width=hkv*width;
+  if(!decoder_fused_weight(x,wq,inner,inner) ||
+     !decoder_fused_weight(x,wk,inner,kv_width) ||
+     !decoder_fused_weight(x,wv,inner,kv_width) ||
+     !decoder_fused_weight(x,rope,positions,width))
+    return fail(err,cap,NML_CL_INVALID,"Invalid fused QKV weight or table");
+  nml_cl_context *c=x->owner;
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap);
+  nml_cl_buffer *q=NULL,*k=NULL,*v=NULL; H kernel=NULL;
+  if(!status) status=allocate(c,qc,&q,err,cap);
+  if(!status) status=allocate(c,kc,&k,err,cap);
+  if(!status) status=allocate(c,kc,&v,err,cap);
+  if(!status) {
+    kernel=decode_kernel(c,"decoder_fused_qkv",&status,err,cap);
+    if(!status) {
+      I rc=0,t=tokens,h=hq,kh=hkv,d=width,m=inner,n=kv_width,o=offset;
+      UL qp=qc/2,kp=kc/2,vc=kc;
+      size_t global=qc/2+kc/2+kc;
+      ARG(kernel,0,x->memory); ARG(kernel,1,wq->memory); ARG(kernel,2,wk->memory);
+      ARG(kernel,3,wv->memory); ARG(kernel,4,rope->memory);
+      ARG(kernel,5,q->memory); ARG(kernel,6,k->memory); ARG(kernel,7,v->memory);
+      ARG(kernel,8,qp); ARG(kernel,9,kp); ARG(kernel,10,vc);
+      ARG(kernel,11,t); ARG(kernel,12,h); ARG(kernel,13,kh); ARG(kernel,14,d);
+      ARG(kernel,15,m); ARG(kernel,16,n); ARG(kernel,17,o);
+      status=native(rc,"clSetKernelArg(fused QKV)",err,cap);
+      if(!status) status=execute(c,kernel,1,&global,NULL,err,cap);
+    }
+  }
+  if(kernel) c->api.release_kernel(kernel);
+  if(status) {
+    if(q) free_locked(q);
+    if(k) free_locked(k);
+    if(v) free_locked(v);
+  } else { *out_q=q; *out_k=k; *out_v=v; }
+  pthread_mutex_unlock(&c->lock); return status;
+}
+int nml_cl_decoder_gate_up(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *up,
+    int rows,int inner,int hidden,nml_cl_buffer **out,char *err,size_t cap) {
+  if(!out) return fail(err,cap,NML_CL_INVALID,"Nil fused gate output");
+  *out=NULL; size_t xc=0,count=0;
+  if(!x || rows<=0 || rows>=8 || inner<=0 || hidden<=0 ||
+     !product(rows,inner,&xc) || xc!=x->count || !product(rows,hidden,&count) ||
+     !decoder_fused_weight(x,gate,inner,hidden) ||
+     !decoder_fused_weight(x,up,inner,hidden))
+    return fail(err,cap,NML_CL_INVALID,"Invalid fused Gate/Up geometry or context");
+  nml_cl_context *c=x->owner;
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap); nml_cl_buffer *y=NULL; H kernel=NULL;
+  if(!status) status=allocate(c,count,&y,err,cap);
+  if(!status) {
+    kernel=decode_kernel(c,"decoder_fused_gate",&status,err,cap);
+    if(!status) {
+      I rc=0,d=inner,f=hidden; UL total=count;
+      ARG(kernel,0,x->memory); ARG(kernel,1,gate->memory); ARG(kernel,2,up->memory);
+      ARG(kernel,3,y->memory); ARG(kernel,4,total); ARG(kernel,5,d); ARG(kernel,6,f);
+      status=native(rc,"clSetKernelArg(fused Gate/Up)",err,cap);
+      if(!status) status=execute(c,kernel,1,&count,NULL,err,cap);
+    }
+  }
+  if(kernel) c->api.release_kernel(kernel);
+  if(status && y) free_locked(y); else *out=y;
+  pthread_mutex_unlock(&c->lock); return status;
+}

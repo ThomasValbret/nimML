@@ -276,6 +276,10 @@ try:
     testModel(openClDecoderConfig(12,3,1,9,11,6),1,2,@[1,1,1,1,1,1],cacheOn)
     # Both layout axes can be singleton, with multiple batches and chunks.
     testModel(openClDecoderConfig(4,1,1,7,9,5),2,2,@[2,1,2],cacheOn)
+    # Exercise exactly 7/8/9 rows around the small-row dispatch boundary
+    # (non-multiple-of-eight inner and hidden widths). Also B=2,T=3/4.
+    testModel(openClDecoderConfig(18,3,1,13,19,26),1,2,@[7,1,8,1,9],cacheOn)
+    testModel(openClDecoderConfig(16,4,2,13,19,8),2,2,@[3,4,1],cacheOn)
     if cacheOn: doAssert bufferCacheSnapshot(ctx).reuses>0
     trimBufferCache(ctx)
     doAssert bufferCacheSnapshot(ctx).reservedBytes==0
@@ -333,7 +337,7 @@ try:
     # A zero prefill is safe even with the huge (finite) weights.
     for cacheOn in [false,true]:
       setBufferCacheLimit(ctx,if cacheOn: 1024*1024 else: 0)
-      for fault in ["norm1","qkv","rope","projected","norm2","gate","down"]:
+      for fault in ["norm1","qkv","key","value","rope","projected","norm2","gate","up","down"]:
         let c=openClDecoderConfig(4,2,1,3,3,4)
         var w=makeWeights(c,2)
         for i in 0..<2:
@@ -357,6 +361,10 @@ try:
           for j in 1..<4: badHost.basePtr[j]=0
         of "qkv":
           w.layers[1].wq=full([4,4],3e38'f32)
+        of "key":
+          w.layers[1].wk=full([4,2],3e38'f32)
+        of "value":
+          w.layers[1].wv=full([4,2],3e38'f32)
         of "rope":
           # At position one, Q is finite before rotation; cos(1)+sin(1)
           # makes the second component overflow. K/V remain zero.
@@ -369,6 +377,10 @@ try:
           for j in 1..<4: badHost.basePtr[j]=0
         of "gate":
           w.layers[1].gate=full([4,3], -3e38'f32)
+        of "up":
+          # Gate is zero: an unguarded fused activation could conceal an
+          # invalid up projection. The explicit operand check must reject.
+          w.layers[1].up=full([4,3],3e38'f32)
         of "down":
           w.layers[1].gate=ones([4,3])
           w.layers[1].up=ones([4,3])
@@ -529,7 +541,8 @@ try:
     "is_gpu":info.isGpu,"hardware_qualified":info.isGpu,
     "independent_fp64_logits_and_kv":true,"chunked_vs_full_bitwise":true,
     "multi_layer_atomic_commit":true,"cache_on_off":true,
-    "deferred_validation_faults":14,"singleton_layouts":true,
+    "deferred_validation_faults":20,"singleton_layouts":true,
+    "fused_projection_dispatch_boundary":[7,8,9],
     "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
   let path=getEnv("NIMML_OPENCL_DECODER_REPORT")
   if path.len>0: writeFile(path,$report)

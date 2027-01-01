@@ -131,3 +131,45 @@ New overflow cases at norm, Q/K/V, rotation, both residual branches and
 SwiGLU verify prefix preservation in both layers and retry in both
 allocator-cache modes, including nonempty first-layer staged writes.
 Existing late final-logit and budget failure tests remain enabled.
+
+## Lot 108 — small-row fused projections
+
+For 1–7 flattened input rows (B*T), the original projections always use
+the plain GEMM rather than tile8. The private decoder now dispatches a
+single QKV kernel which directly produces independently owned
+head-major Q/K/V; each Q/K work item computes a split-half rotary pair
+and each V work item computes one coefficient. Both projections use
+the original ordered FP32 explicit FMA dot product and the exact
+previous rotary expressions with FP_CONTRACT OFF. No packed-weight
+copy or additional resident model storage. All raw Q/K pairs are
+guarded against nonfinite dots; V nonfinites and rotated results are
+rejected by the same grouped validation before attention stages KV.
+
+A single Gate/Up kernel computes both dot products and the same stable
+guarded SiLU(gate)*up expression. Both dot products are explicitly
+checked before activation (negative infinity cannot be concealed).
+The resulting tensor is finite-checked before the down projection.
+At B*T>=8 the original projection/GEMM/rotation paths remain unchanged,
+preserving tile8 selection, including its tail handling. This is a
+dispatch-count optimization for incremental decode and short chunks,
+not a new tuned tiled GEMM. No public API or cache transaction change.
+
+The two new native operations stage owned outputs; a failed allocation,
+kernel creation, argument setting or execution releases all of them.
+Nim publishes no KV length until every layer and final logits succeed.
+The native non-computing mock checks each Q/K/V allocation boundary,
+Gate/Up allocation, errors, geometry, context, close and input ownership.
+OpenCL FP64 oracle cases now cover 7/8/9 flattened rows and transitions
+between fused and existing tiled paths, head singleton and multi-batch
+layouts, odd hidden widths, and raw K, V and Up overflow in addition to
+all previous faults; 20 deferred-validation rollback cases across both
+allocator-cache settings.
+
+The existing external reference compiles the exact merged lot 107
+(c6662bf0dd8d0e6bc7451dc2835848d35f7e3786) on the same runner. Both versions
+must match all logits/tokens bitwise, in addition to PyTorch tolerances
+and allocator-cache parity. On the existing two-layer greedy+decode
+workload, structural ceilings per token are 67 kernels, 18 scalar reads
+(72 bytes), 74 logical allocations, versus 83/20/86. Newly allocated
+payload must decrease and internal uploads remain zero. These count
+targets are not wall-clock throughput or hardware qualification.

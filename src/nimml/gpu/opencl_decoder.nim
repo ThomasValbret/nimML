@@ -182,6 +182,49 @@ proc decoderGate(gate,up: OpenClTensor): OpenClTensor =
     close(result)
     raise
 
+proc nativeDecoderQkv(x,wq,wk,wv,rope: ptr NativeBuffer;
+    batch,tokens,hq,hkv,width,positions,offset: cint;
+    q,k,v: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_qkv",header:decoderHeader,raises:[].}
+
+proc nativeDecoderGateUp(x,gate,up: ptr NativeBuffer; rows,inner,hidden: cint;
+    output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_gate_up",header:decoderHeader,raises:[].}
+
+proc fusedDecoderQkv(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
+                     batch,tokens,offset: int): tuple[q,k,v:OpenClTensor] =
+  ## Only the private decoder uses this path: norm is already checked and
+  ## weights/table are immutable. Invalid raw projected pairs become NaN;
+  ## all rotated Q/K/V must be finite-checked by attention before KV staging.
+  let c=m.config
+  let hd=c.modelDim div c.queryHeads
+  var error: ErrorBuffer
+  try:
+    result.q=outputTensor(m.owner,[batch,c.queryHeads,tokens,hd])
+    result.k=outputTensor(m.owner,[batch,c.kvHeads,tokens,hd])
+    result.v=outputTensor(m.owner,[batch,c.kvHeads,tokens,hd])
+    checked(nativeDecoderQkv(x.native,l.wq.native,l.wk.native,l.wv.native,
+      m.rope.table.native,cint(batch),cint(tokens),cint(c.queryHeads),cint(c.kvHeads),
+      cint(hd),cint(m.rope.positions),cint(offset),addr result.q.native,
+      addr result.k.native,addr result.v.native,addr error[0],csize_t(error.len)),error)
+  except:
+    close(result.q); close(result.k); close(result.v)
+    raise
+
+proc fusedDecoderGateUp(m: OpenClDecoder; l: DecoderLayerDev;
+                        x: OpenClTensor; rows: int): OpenClTensor =
+  let c=m.config
+  var error: ErrorBuffer
+  try:
+    result=outputTensor(m.owner,[rows,c.hiddenDim])
+    checked(nativeDecoderGateUp(x.native,l.gate.native,l.up.native,cint(rows),
+      cint(c.modelDim),cint(c.hiddenDim),addr result.native,
+      addr error[0],csize_t(error.len)),error)
+    requireFinite(result)
+  except:
+    close(result)
+    raise
+
 proc decoderInput(m: OpenClDecoder; x: OpenClTensor; embedded: bool;
                   batchExpected=0; remaining=0): tuple[batch,tokens:int] =
   requireDecoder(m)
@@ -224,22 +267,30 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
     # x is the checked embedding (or previous checked residual), and
     # norm weights are private finite copies checked at model construction.
     norm=normForward(x,l.norm1,nil,c.epsilon,1,inputsValidated=true)
-    q=matmul(norm,l.wq)
-    k=matmul(norm,l.wk)
-    v=matmul(norm,l.wv)
-    requireFiniteGroup([q,k,v])
-    close(norm)
-    qh=takeHeadLayout(q,batch,tokens,c.queryHeads,hd,false)
-    kh=takeHeadLayout(k,batch,tokens,c.kvHeads,hd,false)
-    vh=takeHeadLayout(v,batch,tokens,c.kvHeads,hd,false)
-    # Layout is an exact copy/retag of already checked Q/K/V. The following
-    # attention call validates the rotated triple BEFORE any KV write.
-    rq=ropeOperation(qh,m.rope,offset,false,inputsValidated=true,
-                     deferResultValidation=true)
-    close(qh)
-    rk=ropeOperation(kh,m.rope,offset,false,inputsValidated=true,
-                     deferResultValidation=true)
-    close(kh)
+    let smallRows=batch*tokens<8
+    if smallRows:
+      # For these row counts matmul would use the plain ordered FMA path.
+      # Fuse all projections, head layout and full-head RoPE in one dispatch.
+      let triple=fusedDecoderQkv(m,l,norm,batch,tokens,offset)
+      rq=triple.q; rk=triple.k; vh=triple.v
+      close(norm)
+    else:
+      # Keep the existing GEMM path for prefill, including tiled dispatch.
+      q=matmul(norm,l.wq)
+      k=matmul(norm,l.wk)
+      v=matmul(norm,l.wv)
+      requireFiniteGroup([q,k,v])
+      close(norm)
+      qh=takeHeadLayout(q,batch,tokens,c.queryHeads,hd,false)
+      kh=takeHeadLayout(k,batch,tokens,c.kvHeads,hd,false)
+      vh=takeHeadLayout(v,batch,tokens,c.kvHeads,hd,false)
+      rq=ropeOperation(qh,m.rope,offset,false,inputsValidated=true,
+                       deferResultValidation=true)
+      close(qh)
+      rk=ropeOperation(kh,m.rope,offset,false,inputsValidated=true,
+                       deferResultValidation=true)
+      close(kh)
+    # Both paths check all three results BEFORE attention/KV staging.
     if cache==nil:
       attended=scaledDotProductAttention(rq,rk,vh,true)
     else:
@@ -254,11 +305,15 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
     close(projected)
     requireFinite(residual)
     norm2=normForward(residual,l.norm2,nil,c.epsilon,1,inputsValidated=true)
-    gate=matmul(norm2,l.gate)
-    up=matmul(norm2,l.up)
-    close(norm2)
-    gated=decoderGate(gate,up)
-    close(gate); close(up)
+    if smallRows:
+      gated=fusedDecoderGateUp(m,l,norm2,batch*tokens)
+      close(norm2)
+    else:
+      gate=matmul(norm2,l.gate)
+      up=matmul(norm2,l.up)
+      close(norm2)
+      gated=decoderGate(gate,up)
+      close(gate); close(up)
     down=matmul(gated,l.down)
     close(gated)
     # Same nonfinite-propagation argument for the second residual.
