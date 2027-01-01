@@ -1,0 +1,114 @@
+name: Paired OpenCL decoder latency benchmark
+on:
+  pull_request:
+    paths:
+      - 'tools/bench_decoder_latency.nim'
+      - 'tools/bench_decoder_latency.py'
+      - 'tools/test_bench_decoder_latency.py'
+      - 'tools/opencl_llama_requirements.txt'
+      - 'docs/GPU_DECODER_BENCHMARK.md'
+      - '.github/workflows/opencl-decoder-latency.yml'
+      - '.github/actions/nim-x86-toolchain/**'
+      - 'tools/ci/setup_nim_x86.sh'
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: 'Run instead on an already configured physical OpenCL GPU runner'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ${{ fromJSON(inputs.hardware && '["self-hosted","linux","gpu","opencl"]' || '["ubuntu-24.04"]') }}
+    timeout-minutes: 40
+    env:
+      NIMML_OPENCL_TEST_DEVICE: ${{ inputs.hardware && 'gpu' || 'cpu' }}
+      POCL_MAX_PTHREAD_COUNT: '2'
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nim-x86-toolchain
+      - name: Install CPU OpenCL test runtime
+        if: env.NIMML_OPENCL_TEST_DEVICE == 'cpu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pocl-opencl-icd ocl-icd-libopencl1 clinfo
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: tools/opencl_llama_requirements.txt
+      - name: Install pinned CPU reference stack
+        run: |
+          python -m pip install -r tools/opencl_llama_requirements.txt
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          mkdir -p build/decoder-bench-environment
+          python -m pip freeze > build/decoder-bench-environment/versions.txt
+          lscpu > build/decoder-bench-environment/cpu.txt
+          uname -a > build/decoder-bench-environment/system.txt
+          clinfo > build/decoder-bench-environment/opencl.txt
+          nim --version > build/decoder-bench-environment/nim.txt
+      - name: Verify benchmark and comparison contracts
+        run: python tools/test_bench_decoder_latency.py
+      - uses: actions/checkout@v4
+        with:
+          ref: 68efa07772243fab48b4f11820b214e7454b1f3a
+          path: .bench106
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: c6662bf0dd8d0e6bc7451dc2835848d35f7e3786
+          path: .bench107
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 7c3d8eee29f9bef5881a869f6b5c1d7b51ae3424
+          path: .bench108
+          persist-credentials: false
+      - name: Compile identical benchmark source against three exact merged engines
+        run: |
+          set -euo pipefail
+          for lot in 106 107 108; do
+            case "$lot" in
+              106) expected=68efa07772243fab48b4f11820b214e7454b1f3a ;;
+              107) expected=c6662bf0dd8d0e6bc7451dc2835848d35f7e3786 ;;
+              108) expected=7c3d8eee29f9bef5881a869f6b5c1d7b51ae3424 ;;
+            esac
+            test "$(git -C ".bench$lot" rev-parse HEAD)" = "$expected"
+            cp tools/bench_decoder_latency.nim ".bench$lot/tools/bench_decoder_latency.nim"
+            cmp tools/bench_decoder_latency.nim ".bench$lot/tools/bench_decoder_latency.nim"
+            (
+              cd ".bench$lot"
+              nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
+                --passC:-O3 --passL:-lm --nimcache:"../build/nimcache-$lot" \
+                -o:"../build/bench-$lot" tools/bench_decoder_latency.nim
+            )
+          done
+          sha256sum tools/bench_decoder_latency.nim tools/bench_decoder_latency.py \
+            build/bench-106 build/bench-107 build/bench-108 > build/decoder-bench-environment/build-sha256.txt
+      - name: Paired unprofiled latency and separate event diagnostics
+        run: |
+          python tools/bench_decoder_latency.py campaign \
+            --lot106 build/bench-106 --lot107 build/bench-107 --lot108 build/bench-108 \
+            --output build/decoder-bench-report --fixtures build/decoder-bench-fixtures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: decoder-latency-report-${{ github.run_attempt }}
+          path: |
+            build/decoder-bench-report/
+            build/decoder-bench-environment/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: decoder-latency-fixtures-${{ github.run_attempt }}
+          path: build/decoder-bench-fixtures/
+          if-no-files-found: warn
