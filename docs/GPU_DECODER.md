@@ -249,3 +249,15 @@ separate completed command, and publishes no length until the entire
 decoder succeeds. All finite checks, public attention/append APIs,
 backward, larger geometry and physical GPU behavior remain unchanged.
 See [paired benchmark](GPU_DECODER_BENCHMARK.md).
+
+## Lot 116 — private CPU small-row residual projections
+
+For 1–7 flattened rows, each attention output or feed-forward down
+projection computes its ordered dot then adds the unchanged residual
+in the same kernel. The scalar and aligned float4 variants preserve the
+original per-coefficient FMA sequence, followed by separate FP32
+addition with FP_CONTRACT OFF. No projected buffer or mutation of
+the skip connection. The residual sum is still checked before use,
+and all-layer KV publication is still transactional. Public matmul
+and add, larger rows and the physical GPU path are unchanged.
+See [paired benchmark](GPU_DECODER_BENCHMARK.md).

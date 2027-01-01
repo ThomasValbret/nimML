@@ -30,14 +30,14 @@ PROMPT = [[1, 7, 3, 11, 1], [2, 9, 4, 9, 6]]
 CHUNKS = [2, 1, 2]
 STEPS = 6
 # Exact previous lot, not a moving branch. Counts are structural, not timing.
-BASELINE_COMMIT = "f7afde3eb31c557783c62090ac540990c25788a3"
-BASELINE_COUNTS = {"kernel_commands": 45, "scalar_bytes": 72,
-                   "logical_allocations": 47}
+BASELINE_COMMIT = "80a8a3871c2dc5ce4d77402a8b51254763ef04e9"
+BASELINE_COUNTS = {"kernel_commands": 43, "scalar_bytes": 72,
+                   "logical_allocations": 45}
 GPU_COUNTS = {"kernel_commands": 67, "scalar_bytes": 72,
               "logical_allocations": 74}
-# Two fused attention forwards in the two-layer CPU fixture.
-OPTIMIZED_CEILINGS = {"kernel_commands": 43, "scalar_bytes": 72,
-                      "logical_allocations": 45}
+# Two fused residual projections per layer in the two-layer CPU fixture.
+OPTIMIZED_CEILINGS = {"kernel_commands": 39, "scalar_bytes": 72,
+                      "logical_allocations": 41}
 
 
 def write_json(path, value):
@@ -156,8 +156,8 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
                    for p in receipt["profiles"])
         expected_counts = GPU_COUNTS if receipt["is_gpu"] else OPTIMIZED_CEILINGS
         for p in receipt["profiles"]:
-            # Private attention fusion removes one dispatch and one
-            # statistics allocation per layer, without dropping a validation read.
+            # Private residual fusion removes one dispatch and one
+            # projected tensor per residual, with every validation read retained.
             for key, count in expected_counts.items():
                 assert p[key] == count, (key, p[key], count)
         actual = load_file(output.with_suffix(".safetensors"))
@@ -191,8 +191,9 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
                 if receipt["is_gpu"]:
                     assert after["allocated_bytes"] == before["allocated_bytes"]
                 else:
-                    # Two floats per query head/row, two layers, B=2,Hq=4.
-                    assert before["allocated_bytes"]-after["allocated_bytes"] == 2*8*2*4
+                    # Two residual projections per layer, two layers,
+                    # B=2, modelDim=24, four bytes per coefficient.
+                    assert before["allocated_bytes"]-after["allocated_bytes"] == 2*2*2*24*4
                 paired.append({"cache": mode, "step": after["step"],
                                "before": before, "after": after})
         observations.append(actual)
@@ -208,7 +209,7 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
               "minimum_reference_argmax_margin": margin,
               "weights_sha256": digest(directory / "model.safetensors"),
               "config_sha256": digest(directory / "config.json"), "results": rows,
-              "paired_lot114_profiles": paired,
+              "paired_lot115_profiles": paired,
               "baseline_bitwise": baseline_worker is not None}
     write_json(directory / "comparison.json", result)
     print("PASS", name, "greedy tokens and logits", rows, flush=True)

@@ -477,7 +477,8 @@ try:
     # A zero prefill is safe even with the huge (finite) weights.
     for cacheOn in [false,true]:
       setBufferCacheLimit(ctx,if cacheOn: 1024*1024 else: 0)
-      for fault in ["qkv","key","value","rope","gate","up","down","attention_score"]:
+      for fault in ["qkv","key","value","rope","gate","up","down","attention_score",
+                    "residual_sum","down_sum"]:
         let c=openClDecoderConfig(16,2,1,12,16,4)
         var w=makeWeights(c,2)
         for i in 0..<2:
@@ -513,6 +514,17 @@ try:
           w.layers[1].wq=full([16,16],1e20'f32)
           w.layers[1].wk=full([16,8],1e20'f32)
           w.layers[1].wv=full([16,8],0.25'f32)
+        of "residual_sum":
+          # Finite projected result, but adding it to a large finite skip
+          # overflows. Identity first layer stages its suffix successfully.
+          for f in 0..<16: badHost.basePtr[f]=3e38'f32
+          for f in 0..<8: w.layers[1].wv.basePtr[f*8+f]=0.25'f32
+          w.layers[1].wo=full([16,16],1e38'f32)
+        of "down_sum":
+          for f in 0..<16: badHost.basePtr[f]=3e38'f32
+          w.layers[1].gate.basePtr[0]=1'f32
+          w.layers[1].up.basePtr[0]=1'f32
+          for f in 0..<16: w.layers[1].down.basePtr[f]=1e38'f32
         of "gate":
           w.layers[1].gate=full([16,12], -3e38'f32)
         of "up":
@@ -681,7 +693,7 @@ try:
     "multi_layer_atomic_commit":true,"cache_on_off":true,
     "deferred_validation_faults":20,"vector_projection_faults":14,"direct_finite_boundary":[4095,4096,4097],"singleton_layouts":true,
     "fused_projection_dispatch_boundary":[7,8,9],
-    "fused_rms_small_rows":true,"fused_attention_score_faults":2,
+    "fused_rms_small_rows":true,"fused_attention_score_faults":2,"fused_residual_sum_faults":4,
     "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
   let path=getEnv("NIMML_OPENCL_DECODER_REPORT")
   if path.len>0: writeFile(path,$report)

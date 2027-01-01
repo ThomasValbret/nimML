@@ -264,6 +264,40 @@ proc decoderMatmul(a,b: OpenClTensor): OpenClTensor =
     close(result)
     raise
 
+proc nativeDecoderResidual(a,b,skip: ptr NativeBuffer; rows,inner,cols: cint;
+    output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_residual",header:decoderHeader,raises:[].}
+
+proc decoderResidualProjection(a: OpenClTensor; w,skip: OpenClTensor): OpenClTensor =
+  ## Consumes only a fresh private intermediate. skip remains unchanged.
+  ## The CPU small-row kernel preserves ordered dot FMA then FP32 add.
+  ## A finite residual cannot hide a nonfinite projection, and a nonfinite
+  ## sum is rejected at exactly the existing validation boundary.
+  requirePair(a,w)
+  requirePair(a,skip)
+  decoderRequire(a.dims.len==2 and w.dims.len==2 and
+    a.dims[1]==w.dims[0] and skip.dims == @[a.dims[0],w.dims[1]],
+    "Decoder residual projection geometry")
+  let (rows,inner,cols)=(a.dims[0],a.dims[1],w.dims[1])
+  try:
+    if not a.owner.info.isGpu and rows in 1..7 and inner>0 and cols>0:
+      var error: ErrorBuffer
+      result=outputTensor(a.owner,skip.dims)
+      checked(nativeDecoderResidual(a.native,w.native,skip.native,cint(rows),
+        cint(inner),cint(cols),addr result.native,addr error[0],csize_t(error.len)),error)
+      close(a)
+    else:
+      let projected=decoderMatmul(a,w)
+      try:
+        # Preserve the old lifetime: projection input released before add.
+        close(a)
+        result=add(skip,projected)
+      finally: close(projected)
+    decoderFinite(result)
+  except:
+    close(result)
+    raise
+
 proc decoderInput(m: OpenClDecoder; x: OpenClTensor; embedded: bool;
                   batchExpected=0; remaining=0): tuple[batch,tokens:int] =
   requireDecoder(m)
@@ -300,8 +334,8 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
   ## x is [B*T,D]. No layer publishes its cache length.
   let c=m.config
   let hd=c.modelDim div c.queryHeads
-  var norm,q,k,v,qh,kh,vh,rq,rk,attended,merged,projected,residual,
-      norm2,gate,up,gated,down: OpenClTensor
+  var norm,q,k,v,qh,kh,vh,rq,rk,attended,merged,residual,
+      norm2,gate,up,gated: OpenClTensor
   try:
     # x is the checked embedding (or previous checked residual), and
     # norm weights are private finite copies checked at model construction.
@@ -336,13 +370,7 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
       attended=stageKvAttention(cache,rq,rk,vh,decoderChecks=true)
     close(rq); close(rk); close(vh)
     merged=takeHeadLayout(attended,batch,tokens,c.queryHeads,hd,true)
-    projected=decoderMatmul(merged,l.wo)
-    close(merged)
-    # IEEE FP32 addition with a finite residual cannot hide NaN or Inf.
-    # Check the residual sum instead of scanning the projection twice.
-    residual=add(x,projected)
-    close(projected)
-    decoderFinite(residual)
+    residual=decoderResidualProjection(merged,l.wo,x)
     norm2=normForward(residual,l.norm2,nil,c.epsilon,1,inputsValidated=true)
     if smallRows:
       gated=fusedDecoderGateUp(m,l,norm2,batch*tokens)
@@ -353,17 +381,13 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
       close(norm2)
       gated=decoderGate(gate,up)
       close(gate); close(up)
-    down=decoderMatmul(gated,l.down)
-    close(gated)
-    # Same nonfinite-propagation argument for the second residual.
-    result=add(residual,down)
-    decoderFinite(result)
+    result=decoderResidualProjection(gated,l.down,residual)
   except:
     close(result)
     raise
   finally:
-    for t in [norm,q,k,v,qh,kh,vh,rq,rk,attended,merged,projected,residual,
-              norm2,gate,up,gated,down]: close(t)
+    for t in [norm,q,k,v,qh,kh,vh,rq,rk,attended,merged,residual,
+              norm2,gate,up,gated]: close(t)
 
 proc decoderRun(m: OpenClDecoder; x: OpenClTensor; batch,tokens,offset: int;
                 embedded: bool; caches: openArray[OpenClKvCache]): OpenClTensor =
