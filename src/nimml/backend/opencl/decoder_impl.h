@@ -109,9 +109,9 @@ static int decoder_fused_weight(nml_cl_buffer *x,nml_cl_buffer *w,int inner,int 
   size_t count=0;
   return w && w->owner==x->owner && product(inner,cols,&count) && w->count==count;
 }
-int nml_cl_decoder_qkv(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
+static int decoder_qkv_impl(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
     nml_cl_buffer *wv,nml_cl_buffer *rope,int batch,int tokens,int hq,int hkv,
-    int width,int positions,int offset,nml_cl_buffer **out_q,nml_cl_buffer **out_k,
+    int width,int positions,int offset,int vector4,nml_cl_buffer **out_q,nml_cl_buffer **out_k,
     nml_cl_buffer **out_v,char *err,size_t cap) {
   if(!out_q || !out_k || !out_v || out_q==out_k || out_q==out_v || out_k==out_v)
     return fail(err,cap,NML_CL_INVALID,"Distinct fused QKV outputs required");
@@ -139,11 +139,14 @@ int nml_cl_decoder_qkv(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
   if(!status) status=allocate(c,kc,&k,err,cap);
   if(!status) status=allocate(c,kc,&v,err,cap);
   if(!status) {
-    kernel=decode_kernel(c,"decoder_fused_qkv",&status,err,cap);
+    /* Each group of four pairs must fit within a single half-head. */
+    vector4=vector4 && width%8==0;
+    kernel=decode_kernel(c,vector4?"decoder_fused_qkv4":"decoder_fused_qkv",&status,err,cap);
     if(!status) {
       I rc=0,t=tokens,h=hq,kh=hkv,d=width,m=inner,n=kv_width,o=offset;
-      UL qp=qc/2,kp=kc/2,vc=kc;
-      size_t global=qc/2+kc/2+kc;
+      size_t lanes=vector4?4:1;
+      UL qp=qc/2/lanes,kp=kc/2/lanes,vc=kc/lanes;
+      size_t global=qc/2/lanes+kc/2/lanes+kc/lanes;
       ARG(kernel,0,x->memory); ARG(kernel,1,wq->memory); ARG(kernel,2,wk->memory);
       ARG(kernel,3,wv->memory); ARG(kernel,4,rope->memory);
       ARG(kernel,5,q->memory); ARG(kernel,6,k->memory); ARG(kernel,7,v->memory);
@@ -162,8 +165,20 @@ int nml_cl_decoder_qkv(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
   } else { *out_q=q; *out_k=k; *out_v=v; }
   pthread_mutex_unlock(&c->lock); return status;
 }
-int nml_cl_decoder_gate_up(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *up,
-    int rows,int inner,int hidden,nml_cl_buffer **out,char *err,size_t cap) {
+int nml_cl_decoder_qkv(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
+    nml_cl_buffer *wv,nml_cl_buffer *rope,int batch,int tokens,int hq,int hkv,
+    int width,int positions,int offset,nml_cl_buffer **q,nml_cl_buffer **k,
+    nml_cl_buffer **v,char *err,size_t cap) {
+  return decoder_qkv_impl(x,wq,wk,wv,rope,batch,tokens,hq,hkv,width,positions,offset,0,q,k,v,err,cap);
+}
+int nml_cl_decoder_qkv4(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
+    nml_cl_buffer *wv,nml_cl_buffer *rope,int batch,int tokens,int hq,int hkv,
+    int width,int positions,int offset,nml_cl_buffer **q,nml_cl_buffer **k,
+    nml_cl_buffer **v,char *err,size_t cap) {
+  return decoder_qkv_impl(x,wq,wk,wv,rope,batch,tokens,hq,hkv,width,positions,offset,1,q,k,v,err,cap);
+}
+static int decoder_gate_impl(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *up,
+    int rows,int inner,int hidden,int vector4,nml_cl_buffer **out,char *err,size_t cap) {
   if(!out) return fail(err,cap,NML_CL_INVALID,"Nil fused gate output");
   *out=NULL; size_t xc=0,count=0;
   if(!x || rows<=0 || rows>=8 || inner<=0 || hidden<=0 ||
@@ -176,18 +191,29 @@ int nml_cl_decoder_gate_up(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *u
   int status=live(c,err,cap); nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,count,&y,err,cap);
   if(!status) {
-    kernel=decode_kernel(c,"decoder_fused_gate",&status,err,cap);
+    vector4=vector4 && hidden%4==0;
+    kernel=decode_kernel(c,vector4?"decoder_fused_gate4":"decoder_fused_gate",&status,err,cap);
     if(!status) {
-      I rc=0,d=inner,f=hidden; UL total=count;
+      size_t global=vector4?count/4:count;
+      I rc=0,d=inner,f=hidden; UL total=global;
       ARG(kernel,0,x->memory); ARG(kernel,1,gate->memory); ARG(kernel,2,up->memory);
       ARG(kernel,3,y->memory); ARG(kernel,4,total); ARG(kernel,5,d); ARG(kernel,6,f);
       status=native(rc,"clSetKernelArg(fused Gate/Up)",err,cap);
-      if(!status) status=execute(c,kernel,1,&count,NULL,err,cap);
+      if(!status) status=execute(c,kernel,1,&global,NULL,err,cap);
     }
   }
   if(kernel) c->api.release_kernel(kernel);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
+}
+
+int nml_cl_decoder_gate_up(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *up,
+    int rows,int inner,int hidden,nml_cl_buffer **out,char *err,size_t cap) {
+  return decoder_gate_impl(x,gate,up,rows,inner,hidden,0,out,err,cap);
+}
+int nml_cl_decoder_gate_up4(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *up,
+    int rows,int inner,int hidden,nml_cl_buffer **out,char *err,size_t cap) {
+  return decoder_gate_impl(x,gate,up,rows,inner,hidden,1,out,err,cap);
 }
 
 int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
@@ -215,6 +241,37 @@ int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
       ARG(kernel,3,m); ARG(kernel,4,k); ARG(kernel,5,n); ARG(kernel,6,pad);
       size_t global[2]={((size_t)cols+3)/4,((size_t)rows+3)/4};
       status=native(rc,"clSetKernelArg(prefill GEMM4)",err,cap);
+      if(!status) status=execute(c,kernel,2,global,NULL,err,cap);
+    }
+  }
+  if(kernel) c->api.release_kernel(kernel);
+  if(status && y) free_locked(y); else *out=y;
+  pthread_mutex_unlock(&c->lock); return status;
+}
+
+int nml_cl_decoder_small_matmul4(nml_cl_buffer *a,nml_cl_buffer *b,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap) {
+  if(!out) return fail(err,cap,NML_CL_INVALID,"Nil small projection output");
+  *out=NULL; size_t ac=0,bc=0,oc=0;
+  if(!a || !b || a->owner!=b->owner || !product(rows,inner,&ac) ||
+     !product(inner,cols,&bc) || !product(rows,cols,&oc) ||
+     a->count!=ac || b->count!=bc)
+    return fail(err,cap,NML_CL_INVALID,"Invalid small projection geometry");
+  if(rows<1 || rows>=8 || inner<1 || cols<4 || cols%4)
+    return nml_cl_matmul(a,b,rows,inner,cols,out,err,cap);
+  nml_cl_context *c=a->owner;
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap);
+  nml_cl_buffer *y=NULL; H kernel=NULL;
+  if(!status) status=allocate(c,oc,&y,err,cap);
+  if(!status) {
+    kernel=decode_kernel(c,"decoder_small_gemm4",&status,err,cap);
+    if(!status) {
+      I rc=0,m=rows,k=inner,n=cols;
+      size_t global[2]={(size_t)cols/4,(size_t)rows};
+      ARG(kernel,0,a->memory); ARG(kernel,1,b->memory); ARG(kernel,2,y->memory);
+      ARG(kernel,3,m); ARG(kernel,4,k); ARG(kernel,5,n);
+      status=native(rc,"clSetKernelArg(small GEMM4)",err,cap);
       if(!status) status=execute(c,kernel,2,global,NULL,err,cap);
     }
   }

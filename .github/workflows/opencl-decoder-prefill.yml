@@ -1,4 +1,4 @@
-name: Paired OpenCL prefill GEMM benchmark
+name: Paired OpenCL decoder projection benchmark
 on:
   pull_request:
     paths:
@@ -6,6 +6,8 @@ on:
       - 'src/nimml/backend/opencl/**'
       - 'tests/test_opencl_prefill_matmul.c'
       - 'tools/ci/test_opencl_prefill_matmul.sh'
+      - 'tests/test_opencl_decode_projection4.c'
+      - 'tools/ci/test_opencl_decode_projection4.sh'
       - 'tools/bench_decoder_latency.*'
       - 'tools/test_bench_decoder_latency.py'
       - 'tools/opencl_llama_requirements.txt'
@@ -59,38 +61,42 @@ jobs:
         run: |
           cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
           taskset -c "$cpus" bash tools/ci/test_opencl_prefill_matmul.sh build/prefill-environment/gemm4.json
+      - name: Actual CPU OpenCL small-row vector projection correctness and paired timings
+        run: |
+          cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
+          taskset -c "$cpus" bash tools/ci/test_opencl_decode_projection4.sh build/prefill-environment/projection4.json
       - uses: actions/checkout@v4
         with:
-          ref: 7c3d8eee29f9bef5881a869f6b5c1d7b51ae3424
-          path: .bench108
+          ref: 6a0a6a6ceb50c0b765f7bd44ecf1eba30781558f
+          path: .bench110
           persist-credentials: false
-      - name: Compile identical benchmark source against lot 108 and current checkout
+      - name: Compile identical benchmark source against lot 110 and current checkout
         run: |
           set -euo pipefail
-          test "$(git -C .bench108 rev-parse HEAD)" = 7c3d8eee29f9bef5881a869f6b5c1d7b51ae3424
+          test "$(git -C .bench110 rev-parse HEAD)" = 6a0a6a6ceb50c0b765f7bd44ecf1eba30781558f
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cp tools/bench_decoder_latency.nim .bench108/tools/bench_decoder_latency.nim
-          cmp tools/bench_decoder_latency.nim .bench108/tools/bench_decoder_latency.nim
+          cp tools/bench_decoder_latency.nim .bench110/tools/bench_decoder_latency.nim
+          cmp tools/bench_decoder_latency.nim .bench110/tools/bench_decoder_latency.nim
           (
-            cd .bench108
+            cd .bench110
             nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
-              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-108 \
-              -o:../build/prefill-bench-108 tools/bench_decoder_latency.nim
+              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-110 \
+              -o:../build/prefill-bench-110 tools/bench_decoder_latency.nim
           )
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
             --passC:-O3 --passL:-lm --nimcache:build/prefill-nimcache-current \
             -o:build/prefill-bench-current tools/bench_decoder_latency.nim
           sha256sum tools/bench_decoder_latency.nim tools/bench_decoder_latency.py \
-            build/prefill-bench-108 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
-      - name: Paired end-to-end prefill and decode latency
+            build/prefill-bench-110 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
+      - name: Paired end-to-end prefill and decode latency versus merged lot 110
         run: |
           python tools/bench_decoder_latency.py campaign \
-            --lot108 build/prefill-bench-108 --candidate build/prefill-bench-current \
+            --lot110 build/prefill-bench-110 --candidate build/prefill-bench-current \
             --output build/prefill-report --fixtures build/prefill-fixtures
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: prefill-gemm4-report-${{ github.run_attempt }}
+          name: decoder-projection4-report-${{ github.run_attempt }}
           path: |
             build/prefill-report/
             build/prefill-environment/
@@ -98,6 +104,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: prefill-gemm4-fixtures-${{ github.run_attempt }}
+          name: decoder-projection4-fixtures-${{ github.run_attempt }}
           path: build/prefill-fixtures/
           if-no-files-found: warn

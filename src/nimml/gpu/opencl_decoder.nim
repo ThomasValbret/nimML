@@ -187,9 +187,18 @@ proc nativeDecoderQkv(x,wq,wk,wv,rope: ptr NativeBuffer;
     q,k,v: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_decoder_qkv",header:decoderHeader,raises:[].}
 
+proc nativeDecoderQkv4(x,wq,wk,wv,rope: ptr NativeBuffer;
+    batch,tokens,hq,hkv,width,positions,offset: cint;
+    q,k,v: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_qkv4",header:decoderHeader,raises:[].}
+
 proc nativeDecoderGateUp(x,gate,up: ptr NativeBuffer; rows,inner,hidden: cint;
     output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_decoder_gate_up",header:decoderHeader,raises:[].}
+
+proc nativeDecoderGateUp4(x,gate,up: ptr NativeBuffer; rows,inner,hidden: cint;
+    output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_gate_up4",header:decoderHeader,raises:[].}
 
 proc fusedDecoderQkv(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
                      batch,tokens,offset: int): tuple[q,k,v:OpenClTensor] =
@@ -203,7 +212,8 @@ proc fusedDecoderQkv(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
     result.q=outputTensor(m.owner,[batch,c.queryHeads,tokens,hd])
     result.k=outputTensor(m.owner,[batch,c.kvHeads,tokens,hd])
     result.v=outputTensor(m.owner,[batch,c.kvHeads,tokens,hd])
-    checked(nativeDecoderQkv(x.native,l.wq.native,l.wk.native,l.wv.native,
+    let project=if m.owner.info.isGpu: nativeDecoderQkv else: nativeDecoderQkv4
+    checked(project(x.native,l.wq.native,l.wk.native,l.wv.native,
       m.rope.table.native,cint(batch),cint(tokens),cint(c.queryHeads),cint(c.kvHeads),
       cint(hd),cint(m.rope.positions),cint(offset),addr result.q.native,
       addr result.k.native,addr result.v.native,addr error[0],csize_t(error.len)),error)
@@ -217,7 +227,8 @@ proc fusedDecoderGateUp(m: OpenClDecoder; l: DecoderLayerDev;
   var error: ErrorBuffer
   try:
     result=outputTensor(m.owner,[rows,c.hiddenDim])
-    checked(nativeDecoderGateUp(x.native,l.gate.native,l.up.native,cint(rows),
+    let project=if m.owner.info.isGpu: nativeDecoderGateUp else: nativeDecoderGateUp4
+    checked(project(x.native,l.gate.native,l.up.native,cint(rows),
       cint(c.modelDim),cint(c.hiddenDim),addr result.native,
       addr error[0],csize_t(error.len)),error)
     requireFinite(result)
@@ -229,21 +240,25 @@ proc nativeDecoderPrefillMatmul(a,b: ptr NativeBuffer; rows,inner,cols: cint;
     output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_decoder_prefill_matmul",header:decoderHeader,raises:[].}
 
+proc nativeDecoderSmallMatmul4(a,b: ptr NativeBuffer; rows,inner,cols: cint;
+    output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
+  {.cdecl,importc:"nml_cl_decoder_small_matmul4",header:decoderHeader,raises:[].}
+
 proc decoderMatmul(a,b: OpenClTensor): OpenClTensor =
-  ## The CPU OpenCL diagnostic identified prefill arithmetic as the bottleneck.
-  ## Use the CPU-test register-blocked path only for eligible decoder GEMMs.
-  ## Public matmul, the small-row fused path and physical GPU behavior stay
-  ## unchanged until separate hardware qualification.
+  ## CPU-test register blocks for prefill, contiguous four-column vectors
+  ## for eligible small projections. Public matmul and GPU paths unchanged.
   requirePair(a,b)
   decoderRequire(a.dims.len==2 and b.dims.len==2 and a.dims[1]==b.dims[0],
                  "Decoder matrix geometry")
   let (rows,inner,cols)=(a.dims[0],a.dims[1],b.dims[1])
-  if a.owner.info.isGpu or rows<8 or inner<1 or cols<8:
+  if a.owner.info.isGpu or rows==0 or inner<1 or
+      (if rows<8: cols<4 or cols mod 4!=0 else: cols<8):
     return matmul(a,b)
   var error: ErrorBuffer
   try:
     result=outputTensor(a.owner,[rows,cols])
-    checked(nativeDecoderPrefillMatmul(a.native,b.native,cint(rows),cint(inner),
+    let project=if rows<8: nativeDecoderSmallMatmul4 else: nativeDecoderPrefillMatmul
+    checked(project(a.native,b.native,cint(rows),cint(inner),
       cint(cols),addr result.native,addr error[0],csize_t(error.len)),error)
   except:
     close(result)

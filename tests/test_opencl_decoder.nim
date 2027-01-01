@@ -280,6 +280,11 @@ try:
     # (non-multiple-of-eight inner and hidden widths). Also B=2,T=3/4.
     testModel(openClDecoderConfig(18,3,1,13,19,26),1,2,@[7,1,8,1,9],cacheOn)
     testModel(openClDecoderConfig(16,4,2,13,19,8),2,2,@[3,4,1],cacheOn)
+    # Lot 111: all three small-row vector projection paths, mixed batch
+    # and chunk sizes, prefill/decode transitions, GQA/MQA/MHA.
+    testModel(openClDecoderConfig(64,4,2,32,36,12),2,2,@[1,3,4,1,1],cacheOn)
+    testModel(openClDecoderConfig(48,3,1,28,40,9),1,2,@[7,1,1],cacheOn)
+    testModel(openClDecoderConfig(32,2,2,24,28,10),1,2,@[8,1,1],cacheOn)
     if cacheOn: doAssert bufferCacheSnapshot(ctx).reuses>0
     trimBufferCache(ctx)
     doAssert bufferCacheSnapshot(ctx).reservedBytes==0
@@ -390,6 +395,92 @@ try:
         let s=newOpenClDecoderSession(m,1,4)
         let twin=newOpenClDecoderSession(m,1,4)
         let good=toDevice(ctx,zeros([1,1,4]))
+        let bad=toDevice(ctx,badHost)
+        close(decodeEmbeddings(s,good))
+        close(decodeEmbeddings(twin,good))
+        var keys,vals: seq[Tensor]
+        for i in 0..<2:
+          let prefix=decoderCacheSnapshot(s,i)
+          keys.add(toCpu(prefix.key)); vals.add(toCpu(prefix.value))
+          close(prefix.key); close(prefix.value)
+        let before=deviceBytes(ctx)
+        var failed=false
+        try: close(decodeEmbeddings(s,bad))
+        except OpenClNumericalError: failed=true
+        doAssert failed,"Expected overflow rejection at " & fault
+        doAssert decoderLength(s)==1 and deviceBytes(ctx)==before
+        for i in 0..<2:
+          let prefix=decoderCacheSnapshot(s,i)
+          exact(toCpu(prefix.key),keys[i]); exact(toCpu(prefix.value),vals[i])
+          close(prefix.key); close(prefix.value)
+        let recovered=decodeEmbeddings(s,good)
+        let expected=decodeEmbeddings(twin,good)
+        exact(toCpu(recovered),toCpu(expected))
+        doAssert decoderLength(s)==2
+        for i in 0..<2:
+          let a=decoderCacheSnapshot(s,i)
+          let b=decoderCacheSnapshot(twin,i)
+          exact(toCpu(a.key),toCpu(b.key)); exact(toCpu(a.value),toCpu(b.value))
+          for t in [a.key,a.value,b.key,b.value]: close(t)
+        exact(toCpu(bad),badHost)
+        for t in [recovered,expected,good,bad]: close(t)
+        close(s); close(twin); close(m)
+        doAssert deviceBytes(ctx)==0
+        inc cases
+      trimBufferCache(ctx)
+      doAssert bufferCacheSnapshot(ctx).reservedBytes==0
+    setBufferCacheLimit(ctx,0)
+
+  block vectorProjectionRollback:
+    # Aligned headDim=8 and hidden=12 select vector kernels on CPU OpenCL.
+    # First layer stages a suffix before second-layer projection rejection.
+    # A zero prefill is safe even with the huge (finite) weights.
+    for cacheOn in [false,true]:
+      setBufferCacheLimit(ctx,if cacheOn: 1024*1024 else: 0)
+      for fault in ["qkv","key","value","rope","gate","up","down"]:
+        let c=openClDecoderConfig(16,2,1,12,16,4)
+        var w=makeWeights(c,2)
+        for i in 0..<2:
+          w.layers[i].norm1=ones([16])
+          w.layers[i].norm2=ones([16])
+          w.layers[i].wq=zeros([16,16])
+          w.layers[i].wk=zeros([16,8])
+          w.layers[i].wv=zeros([16,8])
+          w.layers[i].wo=zeros([16,16])
+          w.layers[i].gate=zeros([16,12])
+          w.layers[i].up=zeros([16,12])
+          w.layers[i].down=zeros([12,16])
+        # Make the first layer's newly staged keys/values nonzero for
+        # nonzero inputs, while its residual stays an identity.
+        w.layers[0].wk=full([16,8],0.125'f32)
+        w.layers[0].wv=full([16,8],0.25'f32)
+        let badHost=ones([1,1,16])
+        case fault
+        of "qkv":
+          w.layers[1].wq=full([16,16],3e38'f32)
+        of "key":
+          w.layers[1].wk=full([16,8],3e38'f32)
+        of "value":
+          w.layers[1].wv=full([16,8],3e38'f32)
+        of "rope":
+          # At position one, Q is finite before rotation; cos(1)+sin(1)
+          # makes the second component overflow. K/V remain zero.
+          for j in 0..<16: w.layers[1].wq.basePtr[j*16+j]=3e38'f32
+        of "gate":
+          w.layers[1].gate=full([16,12], -3e38'f32)
+        of "up":
+          # Gate is zero: an unguarded fused activation could conceal an
+          # invalid up projection. The explicit operand check must reject.
+          w.layers[1].up=full([16,12],3e38'f32)
+        of "down":
+          w.layers[1].gate=ones([16,12])
+          w.layers[1].up=ones([16,12])
+          w.layers[1].down=full([12,16],3e38'f32)
+        else: doAssert false
+        let m=newOpenClDecoder(ctx,c,w)
+        let s=newOpenClDecoderSession(m,1,4)
+        let twin=newOpenClDecoderSession(m,1,4)
+        let good=toDevice(ctx,zeros([1,1,16]))
         let bad=toDevice(ctx,badHost)
         close(decodeEmbeddings(s,good))
         close(decodeEmbeddings(twin,good))
@@ -541,7 +632,7 @@ try:
     "is_gpu":info.isGpu,"hardware_qualified":info.isGpu,
     "independent_fp64_logits_and_kv":true,"chunked_vs_full_bitwise":true,
     "multi_layer_atomic_commit":true,"cache_on_off":true,
-    "deferred_validation_faults":20,"singleton_layouts":true,
+    "deferred_validation_faults":20,"vector_projection_faults":14,"singleton_layouts":true,
     "fused_projection_dispatch_boundary":[7,8,9],
     "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
   let path=getEnv("NIMML_OPENCL_DECODER_REPORT")

@@ -29,4 +29,14 @@ int nml_cl_decoder_gate_up(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *u
  * Other geometries delegate to the existing native matmul. */
 int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
     int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap);
+/* CPU-test small-row SIMD variants. Scalar fallback for unsupported
+ * geometry. Same ordered per-coefficient FP32 FMA, no packed weights. */
+int nml_cl_decoder_qkv4(nml_cl_buffer *x,nml_cl_buffer *wq,nml_cl_buffer *wk,
+    nml_cl_buffer *wv,nml_cl_buffer *rope,int batch,int tokens,int hq,int hkv,
+    int width,int positions,int offset,nml_cl_buffer **q,nml_cl_buffer **k,
+    nml_cl_buffer **v,char *err,size_t cap);
+int nml_cl_decoder_gate_up4(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *up,
+    int rows,int inner,int hidden,nml_cl_buffer **out,char *err,size_t cap);
+int nml_cl_decoder_small_matmul4(nml_cl_buffer *a,nml_cl_buffer *b,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap);
 #endif

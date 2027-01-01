@@ -137,3 +137,50 @@ All measurements, including regressions, are retained. The dedicated
 opencl-decoder-prefill.yml workflow archives raw reports and fixtures.
 This validates CPU OpenCL only; it is not evidence that the kernel
 improves a physical GPU.
+
+## Lot 110 results and lot 111 — vectorize small-row projections
+
+The lot 110 paired campaign ran on PoCL CPU AMD EPYC 9V45 with two
+allowed logical CPUs. Its 900 ordinary timings and 80 diagnostic
+scopes passed; the report archive 18373728552 has SHA256
+cebc8285b9785ff06f8ad3042a8c3ca923fbd8d440c34eaa106f3a7bd47c016c
+and 142 verified internal hashes. All native observations matched bitwise,
+and the fixed PyTorch tolerances and generated IDs passed. Cache-on
+paired round median prefill speedups versus 108 were 2.32x, 3.50x, 5.20x,
+5.87x for the four workloads; pooled prefill medians fell from
+6.019/37.130/109.613/226.866 to 2.539/10.672/21.120/38.403 ms.
+The decode path was unchanged and measured medians were essentially stable
+(1.799/1.755/5.317/8.294 ms). The isolated prefill GEMMs sped up
+6.53x–11.17x on the five larger shapes, 1.06x on the small shape.
+These are same-runner observations, not a physical GPU result.
+
+Lot 111 targets the small-row projections: 1–7 flattened rows, CPU OpenCL
+only. New QKV/RoPE and Gate/Up/SwiGLU kernels accumulate four independent
+contiguous output columns in float4 registers. Q/K rotate four pairs
+within one half-head (head dimension divisible by 8); V writes four
+contiguous values. Gate/Up and other small decoder matrix projections
+use vector lanes when output width is divisible by 4, otherwise retain
+the old scalar path. The Q/K and Gate/Up guards and scalar rotary/SiLU
+expressions are preserved, with no horizontal reductions or changed
+per-coefficient FMA order. No extra storage or public API. Lot 110
+prefill and the physical GPU dispatch remain unchanged.
+
+The actual CPU OpenCL isolated C qualification compares all three
+vector paths and scalar fallbacks against the previous kernels,
+including signed zeros and nonfinite classes, multiple batch/chunk
+geometries, head layouts and overflow. Independent FP64 output GEMM
+and end-to-end decoder oracles, bitwise full/chunk parity, native
+failure injection, and 14 extra aligned-vector rollback cases maintain
+the prior safety checks. Twelve isolated timing groups (four geometries,
+three operations) use three warmup pairs and seven alternating measured
+pairs, no event profiling or new native allocation in measured scopes.
+The existing prefill GEMM4 qualification also stays enabled.
+
+The benchmark driver additionally accepts --lot110 and --candidate,
+with the exact merged commit 6a0a6a6ceb50c0b765f7bd44ecf1eba30781558f.
+The historical lot 109 and 108-candidate modes remain usable.
+The projection workflow compares 110 and the exact current checkout
+on the same runner, using the same four workloads, 900 primary timings
+and 80 diagnostic measurements; require bitwise native parity and
+unchanged PyTorch tolerances. No timing pass threshold. Keep slower
+results and report the scope of any observed speedup.
