@@ -30,11 +30,11 @@ PROMPT = [[1, 7, 3, 11, 1], [2, 9, 4, 9, 6]]
 CHUNKS = [2, 1, 2]
 STEPS = 6
 # Exact previous lot, not a moving branch. Counts are structural, not timing.
-BASELINE_COMMIT = "68efa07772243fab48b4f11820b214e7454b1f3a"
-BASELINE_COUNTS = {"kernel_commands": 136, "scalar_bytes": 168,
-                   "logical_allocations": 139}
-OPTIMIZED_CEILINGS = {"kernel_commands": 83, "scalar_bytes": 80,
-                      "logical_allocations": 86}
+BASELINE_COMMIT = "c6662bf0dd8d0e6bc7451dc2835848d35f7e3786"
+BASELINE_COUNTS = {"kernel_commands": 83, "scalar_bytes": 80,
+                   "logical_allocations": 86}
+OPTIMIZED_CEILINGS = {"kernel_commands": 67, "scalar_bytes": 72,
+                      "logical_allocations": 74}
 
 
 def write_json(path, value):
@@ -197,7 +197,7 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
               "minimum_reference_argmax_margin": margin,
               "weights_sha256": digest(directory / "model.safetensors"),
               "config_sha256": digest(directory / "config.json"), "results": rows,
-              "paired_lot106_profiles": paired,
+              "paired_lot107_profiles": paired,
               "baseline_bitwise": baseline_worker is not None}
     write_json(directory / "comparison.json", result)
     print("PASS", name, "greedy tokens and logits", rows, flush=True)

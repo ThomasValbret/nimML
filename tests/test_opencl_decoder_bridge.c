@@ -22,6 +22,80 @@ static nml_cl_buffer *upload(nml_cl_context *c,float *data,size_t count) {
 #define GATE() nml_cl_swiglu(x,u,&y,err,sizeof(err))
 #define EMBED() nml_cl_embedding(ids,w,5,6,&y,err,sizeof(err))
 #define GREEDY() nml_cl_greedy_last(x,2,2,6,&y,err,sizeof(err))
+/* Non-computing ABI checks for independently owned fused results. */
+#define FUSED_QKV() nml_cl_decoder_qkv(x,wq,wk,wv,table,2,3,2,1,2,10,7,&q,&k,&v,err,sizeof(err))
+#define FUSED_GATE() nml_cl_decoder_gate_up(x,gate,up,6,4,3,&y,err,sizeof(err))
+static void test_fused(const char *lib) {
+  float host[30],observed[30]; for(int i=0;i<30;++i) host[i]=(float)i;
+  const size_t limits[]={400,496,544,0};
+  for(int mode=0;mode<4;++mode) {
+    nml_cl_context *c=openctx(lib,limits[mode]);
+    nml_cl_buffer *x=upload(c,host,24),*wq=upload(c,host,16),
+      *wk=upload(c,host,8),*wv=upload(c,host,8),*table=upload(c,host,20),
+      *gate=upload(c,host,12),*up=upload(c,host,12);
+    nml_cl_buffer *q=NULL,*k=NULL,*v=NULL,*y=NULL;
+    size_t used=nml_cl_used(c); int before=live_count(); assert(used==400);
+    if(mode<3) {
+      /* First, second and third output allocation, respectively. */
+      assert(FUSED_QKV()==NML_CL_MEMORY && !q && !k && !v);
+      if(mode==0) assert(FUSED_GATE()==NML_CL_MEMORY && !y);
+    } else {
+      const char *faults[]={"NIMML_MOCK_ARG_FAIL","NIMML_MOCK_ALLOC_FAIL",
+        "NIMML_MOCK_RUN_FAIL","NIMML_MOCK_DECODER_CREATE_FAIL"};
+      for(int i=0;i<4;++i) {
+        setenv(faults[i],"1",1);
+        assert(FUSED_QKV()!=0 && !q && !k && !v);
+        assert(FUSED_GATE()!=0 && !y);
+        unsetenv(faults[i]);
+        assert(nml_cl_used(c)==used && live_count()==before);
+      }
+      assert(nml_cl_decoder_qkv(x,wq,wk,wv,table,2,3,2,1,2,10,7,
+             &q,&q,&v,err,sizeof(err))==NML_CL_INVALID);
+      const int invalid[][7]={
+        {0,3,2,1,2,10,7},{2,0,2,1,2,10,7},{2,4,2,1,2,10,6},
+        {2,3,0,1,2,10,7},{2,3,2,0,2,10,7},{2,3,3,2,2,10,7},
+        {2,3,2,1,1,10,7},{2,3,2,1,0,10,7},{2,3,2,1,2,0,0},
+        {2,3,2,1,2,10,-1},{2,3,2,1,2,10,8},{2,3,2,1,2,9,6},
+        {2,3,INT_MAX,1,2,10,7},{2,3,1,1,2,10,7}
+      };
+      for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);++i) {
+        const int *s=invalid[i];
+        assert(nml_cl_decoder_qkv(x,wq,wk,wv,table,s[0],s[1],s[2],s[3],s[4],s[5],s[6],
+          &q,&k,&v,err,sizeof(err))==NML_CL_INVALID && !q && !k && !v);
+      }
+      assert(nml_cl_decoder_qkv(x,wq,wq,wv,table,2,3,2,1,2,10,7,
+        &q,&k,&v,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_gate_up(x,gate,up,8,4,3,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_gate_up(x,gate,up,6,4,2,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_gate_up(x,gate,up,6,0,3,&y,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_context *other=openctx(lib,0);
+      nml_cl_buffer *foreign=upload(other,host,8);
+      assert(nml_cl_decoder_qkv(x,wq,foreign,wv,table,2,3,2,1,2,10,7,
+        &q,&k,&v,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_gate_up(x,foreign,up,6,4,3,&y,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_buffer_release(foreign); nml_cl_release(other);
+      assert(FUSED_QKV()==0 && q && k && v && q!=k && q!=v && k!=v);
+      assert(nml_cl_used(c)==used+192);
+      nml_cl_buffer_release(q); nml_cl_buffer_release(k); nml_cl_buffer_release(v);
+      q=k=v=NULL;
+      assert(FUSED_GATE()==0 && y && nml_cl_used(c)==used+72);
+      nml_cl_buffer_release(y); y=NULL;
+      assert(nml_cl_download(x,observed,24,err,sizeof(err))==0 && memcmp(host,observed,96)==0);
+      assert(nml_cl_close(c,err,sizeof(err))==0);
+      assert(FUSED_QKV()==NML_CL_INVALID && !q && !k && !v);
+      assert(FUSED_GATE()==NML_CL_INVALID && !y);
+    }
+    assert(nml_cl_used(c)==used && live_count()==before);
+    nml_cl_release(c);
+    nml_cl_buffer_release(x); nml_cl_buffer_release(wq); nml_cl_buffer_release(wk);
+    nml_cl_buffer_release(wv); nml_cl_buffer_release(table);
+    nml_cl_buffer_release(gate); nml_cl_buffer_release(up);
+    assert(live_count()==0);
+  }
+  puts("PASS native fused QKV and Gate/Up allocation, geometry and ownership (NON-COMPUTING mock)");
+}
+#undef FUSED_QKV
+#undef FUSED_GATE
 int main(int argc,char **argv) {
   assert(argc==2);
   void *stub=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); assert(stub);
@@ -94,6 +168,7 @@ int main(int argc,char **argv) {
     nml_cl_buffer_release(ids); nml_cl_buffer_release(w);
     assert(live_count()==0);
   }
+  test_fused(argv[1]);
   dlclose(stub);
   puts("PASS native decoder layout, SwiGLU, embedding ownership and errors (NON-COMPUTING mock)");
   return 0;
