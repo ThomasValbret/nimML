@@ -95,3 +95,45 @@ NIMML_OPENCL_TEST_DEVICE=cpu python tools/bench_decoder_latency.py campaign \
   --lot106 build/bench-106 --lot107 build/bench-107 --lot108 build/bench-108 \
   --output build/decoder-bench-report --fixtures build/decoder-bench-fixtures
 ```
+
+## Lot 110 — compare a prefill candidate to lot 108
+
+Lot 109 measurements on a two-logical-CPU PoCL AMD EPYC 7763 runner:
+with the allocator cache enabled, lot 106 to 108 paired median decode
+speedups 1.84x, 1.82x, 1.65x, 1.49x (the four workloads above).
+Lot 108 median prefill 10.83, 67.83, 203.59, 399.28 ms;
+PyTorch CPU 2.58, 4.12, 8.74, 13.24 ms. Kernel event sums were
+96.7% and 98.3% of profiled wall prefill for the two medium workloads.
+These aggregate durations do not attribute individual kernels, but
+motivate directly benchmarking projection arithmetic. Cached steady
+state required zero new native allocations on the sampled decode calls.
+
+Lot 110 adds a private CPU OpenCL decoder-only 4x4 register-blocked
+matrix projection. It uses FP32 float4 FMA with four row accumulators,
+reuses a four-column weight vector, and avoids local barriers. The
+existing tile8 accumulation order, including zero FMA padding at the
+inner tail when tile8 would have been selected, is preserved. Tail rows
+and columns are guarded. Only eligible decoder projections with at least
+eight rows and columns are changed. All physical GPU execution, public
+matmul, small-row fusion, cache transaction and finite-check contracts
+are unchanged. No extra persistent or scratch device allocation.
+
+The isolated actual CPU OpenCL C qualification compares old and new
+outputs (including signed zeros, odd tails, empty/small fallback,
+NaN/Inf classes and overflowing products) with allocator cache off/on.
+Finite cases also compare an independent FP64 scalar oracle. The
+non-computing native ASan/UBSan mock adds failure ownership tests.
+Six isolated resident shapes use three warmup pairs and seven alternating
+timed pairs, cache on, input transfers and validation readbacks excluded.
+No new physical allocation during the measured scope; no timing threshold.
+
+The candidate mode of the same benchmark driver preserves the historical
+three-version mode. Supply --lot108 and --candidate (without 106/107).
+The current checkout SHA and exact baseline, separate binaries, same
+fixtures, cache modes, CPU affinity, interleaved rounds, PyTorch reference
+and bitwise native parity are required. Five participants, 900 primary
+timings and 80 separate diagnostic timings across the same four workloads.
+All measurements, including regressions, are retained. The dedicated
+opencl-decoder-prefill.yml workflow archives raw reports and fixtures.
+This validates CPU OpenCL only; it is not evidence that the kernel
+improves a physical GPU.

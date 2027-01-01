@@ -96,6 +96,49 @@ static void test_fused(const char *lib) {
 }
 #undef FUSED_QKV
 #undef FUSED_GATE
+static void test_prefill_matmul(const char *lib) {
+  /* 9x11 * 11x13 exercises all three tails. Native mock does not calculate. */
+  float host[143], observed[143];
+  for(int i=0;i<143;++i) host[i]=(float)i/32.0f;
+  for(int mode=0;mode<2;++mode) {
+    nml_cl_context *c=openctx(lib,mode==0?968:0);
+    nml_cl_buffer *a=upload(c,host,99),*b=upload(c,host,143),*y=NULL;
+    size_t used=nml_cl_used(c); int before=live_count(); assert(used==968);
+    if(mode==0) {
+      assert(nml_cl_decoder_prefill_matmul(a,b,9,11,13,&y,err,sizeof(err))==NML_CL_MEMORY && !y);
+    } else {
+      const char *faults[]={"NIMML_MOCK_ARG_FAIL","NIMML_MOCK_ALLOC_FAIL",
+        "NIMML_MOCK_RUN_FAIL","NIMML_MOCK_DECODER_CREATE_FAIL"};
+      for(int i=0;i<4;++i) {
+        setenv(faults[i],"1",1);
+        assert(nml_cl_decoder_prefill_matmul(a,b,9,11,13,&y,err,sizeof(err))!=0 && !y);
+        unsetenv(faults[i]);
+        assert(nml_cl_used(c)==used && live_count()==before);
+      }
+      assert(nml_cl_decoder_prefill_matmul(a,b,-1,11,13,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_prefill_matmul(a,b,9,10,13,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_prefill_matmul(a,b,9,11,12,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_prefill_matmul(a,b,INT_MAX,INT_MAX,INT_MAX,&y,err,sizeof(err))==NML_CL_INVALID);
+      assert(nml_cl_decoder_prefill_matmul(a,b,9,11,13,NULL,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_context *other=openctx(lib,0);
+      nml_cl_buffer *foreign=upload(other,host,143);
+      assert(nml_cl_decoder_prefill_matmul(a,foreign,9,11,13,&y,err,sizeof(err))==NML_CL_INVALID);
+      nml_cl_buffer_release(foreign); nml_cl_release(other);
+      assert(nml_cl_decoder_prefill_matmul(a,b,9,11,13,&y,err,sizeof(err))==0 && y);
+      assert(nml_cl_used(c)==used+468);
+      nml_cl_buffer_release(y); y=NULL;
+      assert(nml_cl_download(a,observed,99,err,sizeof(err))==0 && memcmp(host,observed,396)==0);
+      assert(nml_cl_download(b,observed,143,err,sizeof(err))==0 && memcmp(host,observed,572)==0);
+      assert(nml_cl_close(c,err,sizeof(err))==0);
+      assert(nml_cl_decoder_prefill_matmul(a,b,9,11,13,&y,err,sizeof(err))==NML_CL_INVALID && !y);
+    }
+    assert(nml_cl_used(c)==used && live_count()==before);
+    nml_cl_release(c);
+    nml_cl_buffer_release(a); nml_cl_buffer_release(b);
+    assert(live_count()==0);
+  }
+  puts("PASS native prefill GEMM4 allocation, geometry and ownership (NON-COMPUTING mock)");
+}
 int main(int argc,char **argv) {
   assert(argc==2);
   void *stub=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); assert(stub);
@@ -169,6 +212,7 @@ int main(int argc,char **argv) {
     assert(live_count()==0);
   }
   test_fused(argv[1]);
+  test_prefill_matmul(argv[1]);
   dlclose(stub);
   puts("PASS native decoder layout, SwiGLU, embedding ownership and errors (NON-COMPUTING mock)");
   return 0;

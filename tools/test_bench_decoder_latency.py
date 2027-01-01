@@ -1,8 +1,10 @@
 """Reject malformed measurements before aggregation."""
 import copy
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from bench_decoder_latency import (
-    STEPS,WARMUP,REPEATS,ROUNDS,LABELS,distribution,validate_phase,paired_ratios,order,compare,
+    STEPS,WARMUP,REPEATS,ROUNDS,LABELS,COMMITS,distribution,validate_phase,paired_ratios,order,compare,engine_selection,
 )
 
 
@@ -74,6 +76,29 @@ class BenchmarkContracts(unittest.TestCase):
         samples["a"].pop()
         with self.assertRaises(AssertionError):
             paired_ratios(samples,"a","b")
+
+    def test_candidate_selection(self):
+        args=SimpleNamespace(candidate=Path("candidate"),lot108=Path("108"),
+                             lot106=None,lot107=None)
+        commit="b"*40
+        commits,workers,participants,pairs=engine_selection(args,commit)
+        self.assertEqual(commits,{"108":COMMITS["108"],"candidate":commit})
+        self.assertEqual(set(workers),set(commits))
+        self.assertEqual(pairs,[("108","candidate")])
+        self.assertEqual(len(participants),5)
+        for i in range(ROUNDS):
+            self.assertEqual(sorted(order(i,0,participants)),sorted(participants))
+        with self.assertRaises(AssertionError):
+            engine_selection(args,COMMITS["108"])
+        with self.assertRaises(AssertionError):
+            engine_selection(args,"not-a-commit")
+        args.lot106=Path("106")
+        with self.assertRaises(AssertionError):
+            engine_selection(args,commit)
+        args.candidate=None
+        args.lot107=Path("107")
+        self.assertEqual(engine_selection(args,commit)[0],COMMITS)
+        self.assertEqual(engine_selection(args,commit)[2],LABELS)
 
     def test_reference_contract(self):
         import torch

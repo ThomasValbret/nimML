@@ -189,3 +189,36 @@ int nml_cl_decoder_gate_up(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *u
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
 }
+
+int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap) {
+  if(!out) return fail(err,cap,NML_CL_INVALID,"Nil prefill projection output");
+  *out=NULL;
+  size_t ac=0,bc=0,oc=0;
+  if(!a || !b || a->owner!=b->owner ||
+     !product(rows,inner,&ac) || !product(inner,cols,&bc) ||
+     !product(rows,cols,&oc) || a->count!=ac || b->count!=bc)
+    return fail(err,cap,NML_CL_INVALID,"Invalid prefill projection geometry");
+  /* Keep the established zero/small-row behavior and small output widths. */
+  if(rows<8 || inner<1 || cols<8)
+    return nml_cl_matmul(a,b,rows,inner,cols,out,err,cap);
+  nml_cl_context *c=a->owner;
+  pthread_mutex_lock(&c->lock);
+  int status=live(c,err,cap);
+  nml_cl_buffer *y=NULL; H kernel=NULL;
+  if(!status) status=allocate(c,oc,&y,err,cap);
+  if(!status) {
+    kernel=decode_kernel(c,"decoder_prefill_gemm4",&status,err,cap);
+    if(!status) {
+      I rc=0,m=rows,k=inner,n=cols,pad=c->tiled;
+      ARG(kernel,0,a->memory); ARG(kernel,1,b->memory); ARG(kernel,2,y->memory);
+      ARG(kernel,3,m); ARG(kernel,4,k); ARG(kernel,5,n); ARG(kernel,6,pad);
+      size_t global[2]={((size_t)cols+3)/4,((size_t)rows+3)/4};
+      status=native(rc,"clSetKernelArg(prefill GEMM4)",err,cap);
+      if(!status) status=execute(c,kernel,2,global,NULL,err,cap);
+    }
+  }
+  if(kernel) c->api.release_kernel(kernel);
+  if(status && y) free_locked(y); else *out=y;
+  pthread_mutex_unlock(&c->lock); return status;
+}
