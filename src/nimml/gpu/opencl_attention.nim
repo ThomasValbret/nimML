@@ -40,22 +40,28 @@ proc attentionSpec(q,k,v: OpenClTensor; causal: bool; queryOffset: int): NativeA
     causal:cint(ord(causal)),query_offset:cint(queryOffset),
     scale:float32(1.0/sqrt(float64(width))))
 
-proc scaledDotProductAttention*(q,k,v: OpenClTensor; causal=false;
-                               queryOffset=0): OpenClTensor =
-  ## Output shape Q. K and V share heads and width; Hq divisible by Hkv.
-  ## Noncausal rectangular or causal prefix with explicit query position offset.
-  ## All inputs/results finite; only scalar flags cross the host boundary.
+proc attentionForward(q,k,v: OpenClTensor; causal:bool; queryOffset:int;
+                      decoderChecks=false): OpenClTensor =
   var spec=attentionSpec(q,k,v,causal,queryOffset)
-  requireFiniteGroup([q,k,v])
+  if decoderChecks: decoderFiniteGroup([q,k,v])
+  else: requireFiniteGroup([q,k,v])
   var error: ErrorBuffer
   try:
     result=outputTensor(q.owner,q.dims)
     checked(nativeAttention(q.native,k.native,v.native,addr spec,
       addr result.native,addr error[0],csize_t(error.len)),error)
-    requireFinite(result)
+    if decoderChecks: decoderFinite(result)
+    else: requireFinite(result)
   except:
     close(result)
     raise
+
+proc scaledDotProductAttention*(q,k,v: OpenClTensor; causal=false;
+                               queryOffset=0): OpenClTensor =
+  ## Output shape Q. K and V share heads and width; Hq divisible by Hkv.
+  ## Noncausal rectangular or causal prefix with explicit query position offset.
+  ## All inputs/results finite; only scalar flags cross the host boundary.
+  attentionForward(q,k,v,causal,queryOffset)
 
 proc scaledDotProductAttentionBackward*(q,k,v,upstream: OpenClTensor; causal=false;
                                        queryOffset=0): OpenClAttentionGrads =

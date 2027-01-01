@@ -177,7 +177,7 @@ proc decoderGate(gate,up: OpenClTensor): OpenClTensor =
     result=outputTensor(gate.owner,gate.dims)
     checked(nativeSwiGlu(gate.native,up.native,addr result.native,
       addr error[0],csize_t(error.len)),error)
-    requireFinite(result)
+    decoderFinite(result)
   except:
     close(result)
     raise
@@ -231,7 +231,7 @@ proc fusedDecoderGateUp(m: OpenClDecoder; l: DecoderLayerDev;
     checked(project(x.native,l.gate.native,l.up.native,cint(rows),
       cint(c.modelDim),cint(c.hiddenDim),addr result.native,
       addr error[0],csize_t(error.len)),error)
-    requireFinite(result)
+    decoderFinite(result)
   except:
     close(result)
     raise
@@ -290,7 +290,7 @@ proc embedDecoder(m: OpenClDecoder; ids: OpenClTensor; batch,tokens: int): OpenC
     result=outputTensor(m.owner,[batch*tokens,m.config.modelDim])
     checked(nativeEmbedding(ids.native,m.embedding.native,cint(m.config.vocabSize),
       cint(m.config.modelDim),addr result.native,addr error[0],csize_t(error.len)),error)
-    requireFinite(result)
+    decoderFinite(result)
   except:
     close(result)
     raise
@@ -318,7 +318,7 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
       q=decoderMatmul(norm,l.wq)
       k=decoderMatmul(norm,l.wk)
       v=decoderMatmul(norm,l.wv)
-      requireFiniteGroup([q,k,v])
+      decoderFiniteGroup([q,k,v])
       close(norm)
       qh=takeHeadLayout(q,batch,tokens,c.queryHeads,hd,false)
       kh=takeHeadLayout(k,batch,tokens,c.kvHeads,hd,false)
@@ -331,9 +331,9 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
       close(kh)
     # Both paths check all three results BEFORE attention/KV staging.
     if cache==nil:
-      attended=scaledDotProductAttention(rq,rk,vh,true)
+      attended=attentionForward(rq,rk,vh,true,0,decoderChecks=true)
     else:
-      attended=stageKvAttention(cache,rq,rk,vh)
+      attended=stageKvAttention(cache,rq,rk,vh,decoderChecks=true)
     close(rq); close(rk); close(vh)
     merged=takeHeadLayout(attended,batch,tokens,c.queryHeads,hd,true)
     projected=decoderMatmul(merged,l.wo)
@@ -342,7 +342,7 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
     # Check the residual sum instead of scanning the projection twice.
     residual=add(x,projected)
     close(projected)
-    requireFinite(residual)
+    decoderFinite(residual)
     norm2=normForward(residual,l.norm2,nil,c.epsilon,1,inputsValidated=true)
     if smallRows:
       gated=fusedDecoderGateUp(m,l,norm2,batch*tokens)
@@ -357,7 +357,7 @@ proc decoderBlock(m: OpenClDecoder; l: DecoderLayerDev; x: OpenClTensor;
     close(gated)
     # Same nonfinite-propagation argument for the second residual.
     result=add(residual,down)
-    requireFinite(result)
+    decoderFinite(result)
   except:
     close(result)
     raise
@@ -370,7 +370,7 @@ proc decoderRun(m: OpenClDecoder; x: OpenClTensor; batch,tokens,offset: int;
   var hidden,normal,logits: OpenClTensor
   try:
     if embedded:
-      requireFinite(x)
+      decoderFinite(x)
       hidden=reshapeCopy(x,[batch*tokens,m.config.modelDim])
     else:
       hidden=embedDecoder(m,x,batch,tokens)
@@ -383,7 +383,7 @@ proc decoderRun(m: OpenClDecoder; x: OpenClTensor; batch,tokens,offset: int;
     close(hidden)
     logits=decoderMatmul(normal,m.lmHead)
     close(normal)
-    requireFinite(logits)
+    decoderFinite(logits)
     # Own the only handle. Retag the fresh logits without a vocabulary-sized
     # device copy. Host shape allocation still precedes the session commit.
     result=takeOwnedShape(logits,[batch,tokens,m.config.vocabSize])

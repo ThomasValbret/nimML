@@ -1,4 +1,4 @@
-name: Paired OpenCL decoder projection benchmark
+name: Paired OpenCL decoder finite validation benchmark
 on:
   pull_request:
     paths:
@@ -8,6 +8,11 @@ on:
       - 'tools/ci/test_opencl_prefill_matmul.sh'
       - 'tests/test_opencl_decode_projection4.c'
       - 'tools/ci/test_opencl_decode_projection4.sh'
+      - 'tests/test_opencl_direct_finite.c'
+      - 'tests/test_opencl_finite_bridge.c'
+      - 'tests/support/opencl_finite_mock.c'
+      - 'tools/ci/test_opencl_direct_finite.sh'
+      - 'tools/ci/test_opencl_finite_bridge.sh'
       - 'tools/bench_decoder_latency.*'
       - 'tools/test_bench_decoder_latency.py'
       - 'tools/opencl_llama_requirements.txt'
@@ -57,6 +62,7 @@ jobs:
         run: |
           python tools/test_bench_decoder_latency.py
           bash tools/ci/test_opencl_decoder_bridge.sh
+          bash tools/ci/test_opencl_finite_bridge.sh
       - name: Actual CPU OpenCL GEMM4 correctness and paired timings
         run: |
           cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
@@ -65,38 +71,42 @@ jobs:
         run: |
           cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
           taskset -c "$cpus" bash tools/ci/test_opencl_decode_projection4.sh build/prefill-environment/projection4.json
+      - name: Actual CPU OpenCL direct finite validation and paired timings
+        run: |
+          cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
+          taskset -c "$cpus" bash tools/ci/test_opencl_direct_finite.sh build/prefill-environment/direct-finite.json
       - uses: actions/checkout@v4
         with:
-          ref: 6a0a6a6ceb50c0b765f7bd44ecf1eba30781558f
-          path: .bench110
+          ref: b31f0e506408ae9f69e8612366c0258328e5f90e
+          path: .bench111
           persist-credentials: false
-      - name: Compile identical benchmark source against lot 110 and current checkout
+      - name: Compile identical benchmark source against lot 111 and current checkout
         run: |
           set -euo pipefail
-          test "$(git -C .bench110 rev-parse HEAD)" = 6a0a6a6ceb50c0b765f7bd44ecf1eba30781558f
+          test "$(git -C .bench111 rev-parse HEAD)" = b31f0e506408ae9f69e8612366c0258328e5f90e
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cp tools/bench_decoder_latency.nim .bench110/tools/bench_decoder_latency.nim
-          cmp tools/bench_decoder_latency.nim .bench110/tools/bench_decoder_latency.nim
+          cp tools/bench_decoder_latency.nim .bench111/tools/bench_decoder_latency.nim
+          cmp tools/bench_decoder_latency.nim .bench111/tools/bench_decoder_latency.nim
           (
-            cd .bench110
+            cd .bench111
             nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
-              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-110 \
-              -o:../build/prefill-bench-110 tools/bench_decoder_latency.nim
+              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-111 \
+              -o:../build/prefill-bench-111 tools/bench_decoder_latency.nim
           )
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
             --passC:-O3 --passL:-lm --nimcache:build/prefill-nimcache-current \
             -o:build/prefill-bench-current tools/bench_decoder_latency.nim
           sha256sum tools/bench_decoder_latency.nim tools/bench_decoder_latency.py \
-            build/prefill-bench-110 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
-      - name: Paired end-to-end prefill and decode latency versus merged lot 110
+            build/prefill-bench-111 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
+      - name: Paired end-to-end prefill and decode latency versus merged lot 111
         run: |
           python tools/bench_decoder_latency.py campaign \
-            --lot110 build/prefill-bench-110 --candidate build/prefill-bench-current \
+            --lot111 build/prefill-bench-111 --candidate build/prefill-bench-current \
             --output build/prefill-report --fixtures build/prefill-fixtures
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-projection4-report-${{ github.run_attempt }}
+          name: decoder-direct-finite-report-${{ github.run_attempt }}
           path: |
             build/prefill-report/
             build/prefill-environment/
@@ -104,6 +114,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-projection4-fixtures-${{ github.run_attempt }}
+          name: decoder-direct-finite-fixtures-${{ github.run_attempt }}
           path: build/prefill-fixtures/
           if-no-files-found: warn

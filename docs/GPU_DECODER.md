@@ -199,3 +199,17 @@ FMA sequence and original scalar activation/rotation arithmetic.
 The CPU prefill GEMM4, physical GPU path, public matmul and transaction
 boundaries do not change. No extra buffers or weight packing. See the
 [benchmark protocol](GPU_DECODER_BENCHMARK.md).
+
+## Lot 112 — bounded single-dispatch finite check
+
+Only the private decoder uses the CPU OpenCL direct finite scan when
+1–3 tensors together contain at most 4096 coefficients. It writes one
+owned scalar flag in one dispatch (vector groups and scalar tails),
+then reads the scalar synchronously. All numerical validation
+boundaries, nonfinite rejection, immutable operands and atomic KV
+publication are unchanged. Public primitives, GPU dispatch and larger
+groups retain the original two-stage parallel reduction. No additional
+model storage or mutable session state; a lazily cached kernel belongs
+to the context, and the temporary flag is released on success/error.
+The threshold bounds serial work, not a measured optimum. See
+[paired benchmark](GPU_DECODER_BENCHMARK.md) for the exact protocol.

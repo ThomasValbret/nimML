@@ -30,11 +30,11 @@ PROMPT = [[1, 7, 3, 11, 1], [2, 9, 4, 9, 6]]
 CHUNKS = [2, 1, 2]
 STEPS = 6
 # Exact previous lot, not a moving branch. Counts are structural, not timing.
-BASELINE_COMMIT = "c6662bf0dd8d0e6bc7451dc2835848d35f7e3786"
-BASELINE_COUNTS = {"kernel_commands": 83, "scalar_bytes": 80,
-                   "logical_allocations": 86}
-OPTIMIZED_CEILINGS = {"kernel_commands": 67, "scalar_bytes": 72,
-                      "logical_allocations": 74}
+BASELINE_COMMIT = "b31f0e506408ae9f69e8612366c0258328e5f90e"
+BASELINE_COUNTS = {"kernel_commands": 67, "scalar_bytes": 72,
+                   "logical_allocations": 74}
+OPTIMIZED_CEILINGS = {"kernel_commands": 50, "scalar_bytes": 72,
+                      "logical_allocations": 57}
 
 
 def write_json(path, value):
@@ -151,9 +151,12 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
         assert len(receipt["profiles"]) == STEPS
         assert all(p["uploads"] == 0 and p["scalar_bytes"] > 0
                    for p in receipt["profiles"])
+        expected_counts = BASELINE_COUNTS if receipt["is_gpu"] else OPTIMIZED_CEILINGS
         for p in receipt["profiles"]:
-            for key, ceiling in OPTIMIZED_CEILINGS.items():
-                assert 0 < p[key] <= ceiling, (key, p[key], ceiling)
+            # The CPU-only optimization retains every scalar validation
+            # read and replaces exactly one dispatch/allocation per small check.
+            for key, count in expected_counts.items():
+                assert p[key] == count, (key, p[key], count)
         actual = load_file(output.with_suffix(".safetensors"))
         err = compare(expected, actual)
         if baseline_worker is not None:
@@ -180,8 +183,14 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
                 assert before["uploads"] == after["uploads"] == 0
                 for key, count in BASELINE_COUNTS.items():
                     assert before[key] == count, (key, before[key], count)
-                    assert after[key] < before[key], key
-                assert after["allocated_bytes"] < before["allocated_bytes"]
+                    assert after[key] == expected_counts[key], key
+                if receipt["is_gpu"]:
+                    assert after["allocated_bytes"] == before["allocated_bytes"]
+                else:
+                    assert after["kernel_commands"] < before["kernel_commands"]
+                    assert after["logical_allocations"] < before["logical_allocations"]
+                    assert after["scalar_bytes"] == before["scalar_bytes"]
+                    assert after["allocated_bytes"] < before["allocated_bytes"]
                 paired.append({"cache": mode, "step": after["step"],
                                "before": before, "after": after})
         observations.append(actual)
@@ -197,7 +206,7 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
               "minimum_reference_argmax_margin": margin,
               "weights_sha256": digest(directory / "model.safetensors"),
               "config_sha256": digest(directory / "config.json"), "results": rows,
-              "paired_lot107_profiles": paired,
+              "paired_lot111_profiles": paired,
               "baseline_bitwise": baseline_worker is not None}
     write_json(directory / "comparison.json", result)
     print("PASS", name, "greedy tokens and logits", rows, flush=True)

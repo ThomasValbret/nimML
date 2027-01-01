@@ -290,6 +290,46 @@ try:
     doAssert bufferCacheSnapshot(ctx).reservedBytes==0
   setBufferCacheLimit(ctx,0)
 
+  block directValidationBoundary:
+    # Same model except vocabulary width. Exactly one validation group
+    # crosses 4096; every other boundary and command count is unchanged.
+    for cacheOn in [false,true]:
+      setBufferCacheLimit(ctx,if cacheOn: 2*1024*1024 else: 0)
+      var kernelCounts,allocCounts,scalarCounts: seq[uint64]
+      for vocab in [4095,4096,4097]:
+        let c=openClDecoderConfig(8,2,1,11,vocab,4)
+        let w=makeWeights(c,1)
+        let ids=idsFixture(1,1,vocab,2)
+        let m=newOpenClDecoder(ctx,c,w)
+        let s=newOpenClDecoderSession(m,1,4)
+        let x=toDevice(ctx,ids)
+        try:
+          resetProfile(ctx)
+          let y=decode(s,x)
+          let p=profileSnapshot(ctx)
+          kernelCounts.add(p.kernels.commands)
+          allocCounts.add(p.allocations)
+          scalarCounts.add(p.downloads.commands)
+          doAssert p.timingsComplete and p.uploads.commands==0
+          doAssert p.downloads.bytes==4*p.downloads.commands
+          check(toCpu(y),oracle(c,w,ids).logits)
+          close(y)
+          doAssert decoderLength(s)==1
+        finally:
+          close(x); close(s); close(m)
+        doAssert deviceBytes(ctx)==0
+        inc cases
+      doAssert scalarCounts[0]==scalarCounts[1] and scalarCounts[1]==scalarCounts[2]
+      doAssert kernelCounts[0]==kernelCounts[1] and allocCounts[0]==allocCounts[1]
+      if kind==oclCpuTest:
+        doAssert kernelCounts[2]==kernelCounts[1]+1
+        doAssert allocCounts[2]==allocCounts[1]+1
+      else:
+        doAssert kernelCounts[2]==kernelCounts[1] and allocCounts[2]==allocCounts[1]
+      trimBufferCache(ctx)
+      doAssert bufferCacheSnapshot(ctx).reservedBytes==0
+    setBufferCacheLimit(ctx,0)
+
   block lateLogitFailure:
     # Two layers stage real KV writes. Residual identity guarantees that
     # only the final projection overflows on an all-ones input.
@@ -632,7 +672,7 @@ try:
     "is_gpu":info.isGpu,"hardware_qualified":info.isGpu,
     "independent_fp64_logits_and_kv":true,"chunked_vs_full_bitwise":true,
     "multi_layer_atomic_commit":true,"cache_on_off":true,
-    "deferred_validation_faults":20,"vector_projection_faults":14,"singleton_layouts":true,
+    "deferred_validation_faults":20,"vector_projection_faults":14,"direct_finite_boundary":[4095,4096,4097],"singleton_layouts":true,
     "fused_projection_dispatch_boundary":[7,8,9],
     "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
   let path=getEnv("NIMML_OPENCL_DECODER_REPORT")

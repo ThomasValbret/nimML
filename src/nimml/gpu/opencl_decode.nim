@@ -139,7 +139,8 @@ proc resetKvCache*(c: OpenClKvCache) =
   requireCache(c)
   c.committed=0
 
-proc stageKvAttention(c: OpenClKvCache; q,k,v: OpenClTensor): OpenClTensor =
+proc stageKvAttention(c: OpenClKvCache; q,k,v: OpenClTensor;
+                      decoderChecks=false): OpenClTensor =
   ## Private staging: writes only the uncommitted suffix, never advances
   ## committed. The caller must exclusively own the cache across the step.
   requireCache(c)
@@ -149,7 +150,8 @@ proc stageKvAttention(c: OpenClKvCache; q,k,v: OpenClTensor): OpenClTensor =
       k.dims[1]!=c.heads or tokens<=0 or k.dims[2]!=tokens or
       tokens>c.capacity-c.committed:
     raise newException(OpenClError,"Invalid KV chunk or capacity exceeded")
-  requireFiniteGroup([q,k,v])
+  if decoderChecks: decoderFiniteGroup([q,k,v])
+  else: requireFiniteGroup([q,k,v])
   let next=c.committed+tokens
   spec.keys=cint(next)
   spec.query_offset=cint(c.committed)
@@ -159,7 +161,8 @@ proc stageKvAttention(c: OpenClKvCache; q,k,v: OpenClTensor): OpenClTensor =
     checked(nativeKvStep(q.native,k.native,v.native,c.keys.native,c.values.native,
       addr spec,cint(c.capacity),addr result.native,addr error[0],
       csize_t(error.len)),error)
-    requireFinite(result)
+    if decoderChecks: decoderFinite(result)
+    else: requireFinite(result)
   except:
     close(result)
     raise

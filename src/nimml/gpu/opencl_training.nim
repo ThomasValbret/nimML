@@ -125,6 +125,43 @@ proc requireFiniteGroup(values: openArray[OpenClTensor]) =
   if not allFiniteGroup(values):
     raise newException(OpenClNumericalError,"Nonfinite OpenCL training value")
 
+const decoderFiniteLimit=4096
+proc nativeFiniteDirect(a,b,d: ptr NativeBuffer; output: ptr ptr NativeBuffer;
+                        err: ptr char; cap: csize_t): cint
+  {.cdecl,header:finiteGroupHeader,importc:"nml_cl_finite_direct",raises:[].}
+
+proc decoderFiniteGroup(values: openArray[OpenClTensor]) =
+  ## Private decoder-only path. Every validation boundary is retained.
+  ## On CPU OpenCL, small groups need only one flag buffer and one dispatch.
+  ## Larger groups and physical GPUs keep the parallel public reduction.
+  if values.len notin 1..3:
+    raise newException(OpenClError,"Finite group requires 1..3 tensors")
+  var remaining=decoderFiniteLimit
+  var eligible=true
+  var nonempty=false
+  for value in values:
+    requirePair(values[0],value)
+    nonempty=nonempty or value.count!=0
+    if value.count>remaining: eligible=false
+    else: remaining-=value.count
+  if not nonempty: return
+  if values[0].owner.info.isGpu or not eligible:
+    requireFiniteGroup(values)
+    return
+  let second=if values.len>=2: values[1].native else: nil
+  let third=if values.len==3: values[2].native else: nil
+  let flag=outputTensor(values[0].owner,[1])
+  var error: ErrorBuffer
+  try:
+    checked(nativeFiniteDirect(values[0].native,second,third,
+      addr flag.native,addr error[0],csize_t(error.len)),error)
+    if readScalar(flag)!=0'f32:
+      raise newException(OpenClNumericalError,"Nonfinite OpenCL training value")
+  finally: close(flag)
+
+proc decoderFinite(x: OpenClTensor) =
+  decoderFiniteGroup([x])
+
 include ./opencl_classification
 
 proc checkRate(rate: float32) =
