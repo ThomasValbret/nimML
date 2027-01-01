@@ -582,3 +582,68 @@ allocated bytes stay unchanged. No timing threshold and all regressions
 retained. Require unchanged bitwise native parity and PyTorch
 tolerances. The old small Llama import fixture remains and compares
 to exact lot 117 with unchanged 39/41/18 counts.
+
+## Lot 118 results and lot 119 — aligned GEMM8 register blocking
+
+All fifteen lot 118 workflows passed. Report artifact 18429309029
+(9270467 bytes) has SHA256
+1a2784adbbbfb99d6897e83bab367c05afb2468f13b1259e0552849b7690bca1,
+valid ZIP CRC and all 212 internal hashes verified. Exact merged lot
+117 and candidate ran on the same PoCL CPU AMD EPYC 7763 runner,
+1350 primary timings and 120 separate diagnostic scopes. Bitwise
+native parity and PyTorch thresholds passed; max absolute logit
+error 1.3709068298e-6. Cached median paired prefill speedup across
+six workloads: 1.0354x/1.3951x/1.1496x/1.1621x/1.7499x/1.4760x.
+Pooled prefill medians (ms) 3.6616→3.5458, 18.7200→13.3674,
+35.2162→30.5921, 62.7073→54.2954, 132.1998→75.5051,
+195.5899→132.9441. Corresponding PyTorch prefill medians
+2.4531/4.0765/8.7149/12.8880/20.2241/34.5074 ms, different KV
+allocation policies. Six isolated prefill attention shapes: 1.858x–
+2.582x, 38 forward and 16 KV additions. Decode paired ratios
+0.9747x/1.0226x/0.9984x/1.0035x/1.0005x/1.0100x; retain
+all slowdowns. No comparison across runners and no physical GPU.
+
+Lot 119 targets the existing GEMM4 CPU OpenCL decoder prefill path.
+A second aligned kernel computes 8 rows by 8 columns per work item
+with eight independent float8 accumulators and reused contiguous
+weight vectors. Each coefficient keeps the previous ordered explicit
+FP32 FMA, including the exact tile8 zero FMA padding when enabled.
+No horizontal reduction, reassociation, fast math, local barriers,
+packed weights, persistent additional model storage or global scratch.
+Dispatch only for CPU-test context with rows>=16, cols>=16,
+inner>=32 and rows/cols divisible by 8. Other shapes retain GEMM4
+or the existing public fallback. The prior private GEMM4 native
+entrypoint remains as an isolated reference. The decoder registry
+adds one fixed slot (16 total). All validation/rollback/commit,
+public GEMM, small-row decode and physical GPU behavior unchanged.
+The shape policy is a bounded implementation choice, not a measured
+optimum or guarantee of better vector code generation.
+
+The previous 44 GEMM4 correctness groups and six timing shapes
+remain. Add 48 actual CPU OpenCL GEMM8 vs GEMM4 groups, including
+non-dyadic coefficients, odd inner padding, aligned and fallback
+dimensions, empty outputs, signed zero, NaN/Inf and overflow,
+both buffer-cache modes, exact finite bits and independent FP64
+oracle, input ownership and zero outstanding tensor storage.
+Five profiled geometry comparisons assert one dispatch/allocation,
+unchanged output payload and exact cache-entry accounting.
+Eight isolated paired shapes (including one fallback control)
+compare 4x4 and 8x8, both with kernel and buffer caches active,
+three warmup and fifteen alternating measured pairs. Native
+non-computing mock verifies dispatch selection via named failures,
+full rebind, allocation/creation/arg/run errors and lifecycle.
+Four new model scenarios exercise aligned and unaligned chunks
+and odd hidden width, FP64 oracle, bitwise full/chunk parity.
+Previous failure and rollback regressions remain active.
+
+The paired driver adds --lot118 --candidate --long-prefill,
+comparing exact merged lot 118 101dbec251e7e5f84597c679b760b30eeb69e460 against current
+checkout on the same six workloads and runner (1350 ordinary
+samples and 120 diagnostic scopes). All structural counters for
+kernels, logical allocations, allocated bytes and scalar transfers
+must be identical, including decode. Native outputs must match
+bitwise and PyTorch thresholds stay unchanged. Old benchmark modes
+are retained. The small Llama fixture compares to lot 118 and
+retains 39/41/18 counts. All previous isolated tests remain; no
+timing pass threshold. Actual timings are needed before attributing
+any speedup, and no physical GPU qualification is implied.

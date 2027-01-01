@@ -275,14 +275,15 @@ proc fusedDecoderGateUp(m: OpenClDecoder; l: DecoderLayerDev;
 
 proc nativeDecoderPrefillMatmul(a,b: ptr NativeBuffer; rows,inner,cols: cint;
     output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
-  {.cdecl,importc:"nml_cl_decoder_prefill_matmul",header:decoderHeader,raises:[].}
+  {.cdecl,importc:"nml_cl_decoder_prefill_matmul8",header:decoderHeader,raises:[].}
 
 proc nativeDecoderSmallMatmul4(a,b: ptr NativeBuffer; rows,inner,cols: cint;
     output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
   {.cdecl,importc:"nml_cl_decoder_small_matmul4",header:decoderHeader,raises:[].}
 
 proc decoderMatmul(a,b: OpenClTensor): OpenClTensor =
-  ## CPU-test register blocks for prefill, contiguous four-column vectors
+  ## CPU-test aligned 8x8 or fallback 4x4 prefill register blocks,
+  ## contiguous four-column vectors
   ## for eligible small projections. Public matmul and GPU paths unchanged.
   requirePair(a,b)
   decoderRequire(a.dims.len==2 and b.dims.len==2 and a.dims[1]==b.dims[0],

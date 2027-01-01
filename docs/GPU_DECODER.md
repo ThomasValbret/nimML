@@ -293,3 +293,15 @@ transactional suffix publication remain. Unsupported geometries,
 small-query generation, public attention/backward/append and physical
 GPU retain their previous dispatch. The bounded decoder kernel cache
 now has 15 fixed names. See [benchmark](GPU_DECODER_BENCHMARK.md).
+
+## Lot 119 — aligned CPU prefill GEMM8
+
+Private CPU decoder GEMM selects 8x8 register blocks when rows and
+columns are multiples of eight and both at least sixteen, with
+inner>=32. Eight float8 accumulators reuse each weight vector;
+ordered explicit per-coefficient FMA and tile8 zero padding remain
+identical. No additional device buffers or packed weights. GEMM4
+and public fallbacks handle all other geometries; public matmul,
+small-row decode and GPU path are unchanged. The fixed kernel
+registry has sixteen entries. All numerical checks and KV commit
+semantics are preserved. See [benchmark protocol](GPU_DECODER_BENCHMARK.md).

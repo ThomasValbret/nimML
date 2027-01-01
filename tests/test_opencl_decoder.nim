@@ -289,6 +289,10 @@ try:
     # A full 521-token forward uses the old path; chunks reach exactly
     # 512 and then exceed it with an eight-token fragment.
     testModel(openClDecoderConfig(8,2,1,11,13,521),1,1,@[7,8,113,384,8,1],cacheOn)
+    # Aligned output blocks and unaligned chunks exercise GEMM8/GEMM4
+    # switching in one model, including padding of an odd inner width.
+    testModel(openClDecoderConfig(32,2,1,33,40,41),1,2,@[16,17,8],cacheOn)
+    testModel(openClDecoderConfig(64,4,2,48,72,17),2,2,@[8,1,8],cacheOn)
     if cacheOn: doAssert bufferCacheSnapshot(ctx).reuses>0
     trimBufferCache(ctx)
     doAssert bufferCacheSnapshot(ctx).reservedBytes==0
@@ -331,7 +335,7 @@ try:
         doAssert not now.blocked and not now.countersSaturated
         doAssert now.creationFailures==0 and now.releaseErrors==0
         if kind==oclCpuTest:
-          doAssert now.enabled and now.entries in 1'u64..15'u64
+          doAssert now.enabled and now.entries in 1'u64..16'u64
           if round==0: warmed=now
           else:
             doAssert now.creates==warmed.creates and now.createCalls==warmed.createCalls
@@ -753,6 +757,7 @@ try:
     "fused_projection_dispatch_boundary":[7,8,9],
     "fused_rms_small_rows":true,"fused_attention_score_faults":2,"fused_residual_sum_faults":4,
     "prefill_score_cache_boundary":[511,512,513],"prefill_score_faults":2,
+    "gemm8_aligned_and_tail_models":4,
     "kernel_cache_interleaved_models":true,
     "decode_profiles":profiles,"outstanding_device_bytes":deviceBytes(ctx)}
   report["decoder_kernel_cache"] = %decoderKernelCacheSnapshot(ctx)

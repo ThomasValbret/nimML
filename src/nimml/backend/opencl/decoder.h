@@ -44,4 +44,9 @@ int nml_cl_decoder_small_matmul4(nml_cl_buffer *a,nml_cl_buffer *b,
  * Rows 1..7, positive inner/cols; caller validates output finitude. */
 int nml_cl_decoder_residual(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *skip,
     int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap);
+/* Private CPU decoder GEMM8: aligned 8x8 output blocks, ordered FP32
+ * accumulation and historical tile8 padding. Noneligible shapes retain
+ * the existing GEMM4 or public fallback. No extra tensor storage. */
+int nml_cl_decoder_prefill_matmul8(nml_cl_buffer *a,nml_cl_buffer *b,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap);
 #endif

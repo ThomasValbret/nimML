@@ -3,7 +3,7 @@
 #include "bridge.h"
 /* Private fixed-name cache, independent of cl_mem reuse and profiling.
  * No compiled source or argument data is cached across contexts. */
-#define NML_CL_DECODER_KERNEL_SLOTS 15
+#define NML_CL_DECODER_KERNEL_SLOTS 16
 typedef struct nml_cl_decoder_kernel_stats {
   uint64_t enabled,blocked,entries,create_calls,creates,hits,
            creation_failures,release_calls,release_errors,counter_overflow;

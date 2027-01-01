@@ -216,8 +216,8 @@ int nml_cl_decoder_gate_up4(nml_cl_buffer *x,nml_cl_buffer *gate,nml_cl_buffer *
   return decoder_gate_impl(x,gate,up,rows,inner,hidden,1,out,err,cap);
 }
 
-int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
-    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap) {
+static int decoder_prefill_matmul_impl(nml_cl_buffer *a,nml_cl_buffer *b,
+    int rows,int inner,int cols,int wide,nml_cl_buffer **out,char *err,size_t cap) {
   if(!out) return fail(err,cap,NML_CL_INVALID,"Nil prefill projection output");
   *out=NULL;
   size_t ac=0,bc=0,oc=0;
@@ -234,19 +234,31 @@ int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
   nml_cl_buffer *y=NULL; H kernel=NULL;
   if(!status) status=allocate(c,oc,&y,err,cap);
   if(!status) {
-    kernel=decoder_kernel_get(c,"decoder_prefill_gemm4",&status,err,cap);
+    wide=wide && c->cpu_test && rows>=16 && cols>=16 && inner>=32 &&
+         rows%8==0 && cols%8==0;
+    kernel=decoder_kernel_get(c,wide?"decoder_prefill_gemm8":"decoder_prefill_gemm4",&status,err,cap);
     if(!status) {
       I rc=0,m=rows,k=inner,n=cols,pad=c->tiled;
       ARG(kernel,0,a->memory); ARG(kernel,1,b->memory); ARG(kernel,2,y->memory);
       ARG(kernel,3,m); ARG(kernel,4,k); ARG(kernel,5,n); ARG(kernel,6,pad);
-      size_t global[2]={((size_t)cols+3)/4,((size_t)rows+3)/4};
-      status=native(rc,"clSetKernelArg(prefill GEMM4)",err,cap);
+      size_t block=wide?8u:4u;
+      size_t global[2]={((size_t)cols+block-1)/block,((size_t)rows+block-1)/block};
+      status=native(rc,"clSetKernelArg(prefill GEMM)",err,cap);
       if(!status) status=execute(c,kernel,2,global,NULL,err,cap);
     }
   }
   decoder_kernel_done(c,kernel,status);
   if(status && y) free_locked(y); else *out=y;
   pthread_mutex_unlock(&c->lock); return status;
+}
+
+int nml_cl_decoder_prefill_matmul(nml_cl_buffer *a,nml_cl_buffer *b,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap) {
+  return decoder_prefill_matmul_impl(a,b,rows,inner,cols,0,out,err,cap);
+}
+int nml_cl_decoder_prefill_matmul8(nml_cl_buffer *a,nml_cl_buffer *b,
+    int rows,int inner,int cols,nml_cl_buffer **out,char *err,size_t cap) {
+  return decoder_prefill_matmul_impl(a,b,rows,inner,cols,1,out,err,cap);
 }
 
 int nml_cl_decoder_small_matmul4(nml_cl_buffer *a,nml_cl_buffer *b,
