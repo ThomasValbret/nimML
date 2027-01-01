@@ -30,11 +30,13 @@ PROMPT = [[1, 7, 3, 11, 1], [2, 9, 4, 9, 6]]
 CHUNKS = [2, 1, 2]
 STEPS = 6
 # Exact previous lot, not a moving branch. Counts are structural, not timing.
-BASELINE_COMMIT = "b31f0e506408ae9f69e8612366c0258328e5f90e"
-BASELINE_COUNTS = {"kernel_commands": 67, "scalar_bytes": 72,
-                   "logical_allocations": 74}
-OPTIMIZED_CEILINGS = {"kernel_commands": 50, "scalar_bytes": 72,
-                      "logical_allocations": 57}
+BASELINE_COMMIT = "0f39904d1f78e0bf920a8553f74ebf320cf829b4"
+BASELINE_COUNTS = {"kernel_commands": 50, "scalar_bytes": 72,
+                   "logical_allocations": 57}
+GPU_COUNTS = {"kernel_commands": 67, "scalar_bytes": 72,
+              "logical_allocations": 74}
+# The dependent blocking read removes clFinish, not a counted kernel or read.
+OPTIMIZED_CEILINGS = dict(BASELINE_COUNTS)
 
 
 def write_json(path, value):
@@ -151,10 +153,10 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
         assert len(receipt["profiles"]) == STEPS
         assert all(p["uploads"] == 0 and p["scalar_bytes"] > 0
                    for p in receipt["profiles"])
-        expected_counts = BASELINE_COUNTS if receipt["is_gpu"] else OPTIMIZED_CEILINGS
+        expected_counts = GPU_COUNTS if receipt["is_gpu"] else OPTIMIZED_CEILINGS
         for p in receipt["profiles"]:
-            # The CPU-only optimization retains every scalar validation
-            # read and replaces exactly one dispatch/allocation per small check.
+            # Every kernel, scalar read, and allocation remains counted.
+            # The native mock separately verifies eliminated clFinish calls.
             for key, count in expected_counts.items():
                 assert p[key] == count, (key, p[key], count)
         actual = load_file(output.with_suffix(".safetensors"))
@@ -181,16 +183,10 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
             for before, after in zip(old["profiles"], receipt["profiles"], strict=True):
                 assert before["step"] == after["step"]
                 assert before["uploads"] == after["uploads"] == 0
-                for key, count in BASELINE_COUNTS.items():
+                for key, count in expected_counts.items():
                     assert before[key] == count, (key, before[key], count)
-                    assert after[key] == expected_counts[key], key
-                if receipt["is_gpu"]:
-                    assert after["allocated_bytes"] == before["allocated_bytes"]
-                else:
-                    assert after["kernel_commands"] < before["kernel_commands"]
-                    assert after["logical_allocations"] < before["logical_allocations"]
-                    assert after["scalar_bytes"] == before["scalar_bytes"]
-                    assert after["allocated_bytes"] < before["allocated_bytes"]
+                    assert after[key] == count, key
+                assert after["allocated_bytes"] == before["allocated_bytes"]
                 paired.append({"cache": mode, "step": after["step"],
                                "before": before, "after": after})
         observations.append(actual)
@@ -206,7 +202,7 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
               "minimum_reference_argmax_margin": margin,
               "weights_sha256": digest(directory / "model.safetensors"),
               "config_sha256": digest(directory / "config.json"), "results": rows,
-              "paired_lot111_profiles": paired,
+              "paired_lot112_profiles": paired,
               "baseline_bitwise": baseline_worker is not None}
     write_json(directory / "comparison.json", result)
     print("PASS", name, "greedy tokens and logits", rows, flush=True)
@@ -240,6 +236,7 @@ def main():
         "baseline_commit": BASELINE_COMMIT if baseline else None,
         "baseline_worker_sha256": digest(baseline) if baseline else None,
         "baseline_counts": BASELINE_COUNTS,
+        "gpu_counts": GPU_COUNTS,
         "optimized_count_ceilings": OPTIMIZED_CEILINGS,
         "origin": "seeded untrained Transformers models, serialized then reloaded",
     })

@@ -126,9 +126,9 @@ proc requireFiniteGroup(values: openArray[OpenClTensor]) =
     raise newException(OpenClNumericalError,"Nonfinite OpenCL training value")
 
 const decoderFiniteLimit=4096
-proc nativeFiniteDirect(a,b,d: ptr NativeBuffer; output: ptr ptr NativeBuffer;
-                        err: ptr char; cap: csize_t): cint
-  {.cdecl,header:finiteGroupHeader,importc:"nml_cl_finite_direct",raises:[].}
+proc nativeFiniteDirectRead(a,b,d: ptr NativeBuffer; value: ptr float32;
+                            err: ptr char; cap: csize_t): cint
+  {.cdecl,header:finiteGroupHeader,importc:"nml_cl_finite_direct_read",raises:[].}
 
 proc decoderFiniteGroup(values: openArray[OpenClTensor]) =
   ## Private decoder-only path. Every validation boundary is retained.
@@ -150,14 +150,14 @@ proc decoderFiniteGroup(values: openArray[OpenClTensor]) =
     return
   let second=if values.len>=2: values[1].native else: nil
   let third=if values.len==3: values[2].native else: nil
-  let flag=outputTensor(values[0].owner,[1])
+  var flag= -1'f32
   var error: ErrorBuffer
-  try:
-    checked(nativeFiniteDirect(values[0].native,second,third,
-      addr flag.native,addr error[0],csize_t(error.len)),error)
-    if readScalar(flag)!=0'f32:
-      raise newException(OpenClNumericalError,"Nonfinite OpenCL training value")
-  finally: close(flag)
+  # The native call owns the temporary flag until the dependent blocking
+  # read completes. No device handle escapes, no separate clFinish.
+  checked(nativeFiniteDirectRead(values[0].native,second,third,
+    addr flag,addr error[0],csize_t(error.len)),error)
+  if flag!=0'f32:
+    raise newException(OpenClNumericalError,"Nonfinite OpenCL training value")
 
 proc decoderFinite(x: OpenClTensor) =
   decoderFiniteGroup([x])

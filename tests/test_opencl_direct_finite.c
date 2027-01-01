@@ -62,6 +62,18 @@ static void check_case(nml_cl_context *c,const size_t count[3],int arity,
   assert(p.uploads.commands==0 && p.allocations==1 && p.frees==1);
   assert(p.allocated_bytes==4 && p.peak_bytes==used+4 && p.live_bytes==used);
   assert(!p.allocation_failures && !p.event_release_errors && !p.counter_overflow);
+  /* Same input, same classification, but event-dependent blocking read.
+   * Keep all old-path checks above; verify the new path independently. */
+  checked(nml_cl_profile_reset(c,err,sizeof(err)));
+  float combined=-99;
+  checked(nml_cl_finite_direct_read(x[0],x[1],x[2],&combined,err,sizeof(err)));
+  assert(combined==result && combined==(float)bad);
+  checked(nml_cl_profile_get(c,&p,err,sizeof(err)));
+  complete(p.kernels); complete(p.downloads); complete(p.uploads);
+  assert(p.kernels.commands==1 && p.downloads.commands==1 && p.downloads.bytes==4);
+  assert(p.uploads.commands==0 && p.allocations==1 && p.frees==1);
+  assert(p.allocated_bytes==4 && p.peak_bytes==used+4 && p.live_bytes==used);
+  assert(!p.allocation_failures && !p.event_release_errors && !p.counter_overflow);
   for(int j=0;j<arity;++j) {
     float *copy=data(count[j]);
     checked(nml_cl_download(x[j],copy,count[j],err,sizeof(err)));
@@ -73,7 +85,12 @@ static void check_case(nml_cl_context *c,const size_t count[3],int arity,
 static float read_flag(nml_cl_buffer *a,nml_cl_buffer *b,nml_cl_buffer *d,
                        int direct,size_t maximum) {
   nml_cl_buffer *flag=NULL,*partials=NULL;
-  if(direct) checked(nml_cl_finite_direct(a,b,d,&flag,err,sizeof(err)));
+  if(direct==2) {
+    float f=-1;
+    checked(nml_cl_finite_direct_read(a,b,d,&f,err,sizeof(err)));
+    return f;
+  }
+  if(direct==1) checked(nml_cl_finite_direct(a,b,d,&flag,err,sizeof(err)));
   else {
     checked(nml_cl_finite_group(a,b,d,&partials,err,sizeof(err)));
     int blocks=(int)((maximum+255)/256);
@@ -93,9 +110,10 @@ static void benchmark(nml_cl_context *c,FILE *out,size_t na,size_t nb,size_t nd,
   float *a=data(na),*b=data(nb),*d=data(nd);
   nml_cl_buffer *x=upload(c,a,na),*y=upload(c,b,nb),*z=upload(c,d,nd);
   size_t maximum=na>nb?na:nb; if(nd>maximum) maximum=nd;
-  uint64_t timings[2][15];
-  for(int i=-3;i<15;++i) for(int j=0;j<2;++j) {
-    int direct=(i+3+j)%2;
+  uint64_t timings[3][15];
+  /* Rotate all three paths, reverse every other round. */
+  for(int i=-3;i<15;++i) for(int j=0;j<3;++j) {
+    int direct=((i+3)+((i+3)%2?2-j:j))%3;
     nml_cl_cache_stats before,after;
     checked(nml_cl_cache_get(c,&before,err,sizeof(err)));
     uint64_t start=now_ns();
@@ -113,6 +131,8 @@ static void benchmark(nml_cl_context *c,FILE *out,size_t na,size_t nb,size_t nd,
   for(int i=0;i<15;++i) fprintf(out,"%s%" PRIu64,i?",":"",timings[0][i]);
   fputs("],\"direct_ns\":[",out);
   for(int i=0;i<15;++i) fprintf(out,"%s%" PRIu64,i?",":"",timings[1][i]);
+  fputs("],\"dependent_read_ns\":[",out);
+  for(int i=0;i<15;++i) fprintf(out,"%s%" PRIu64,i?",":"",timings[2][i]);
   fputs("]}",out);
   nml_cl_buffer_release(x); nml_cl_buffer_release(y); nml_cl_buffer_release(z);
   free(a); free(b); free(d);
@@ -151,10 +171,15 @@ int main(int argc,char **argv) {
     checked(nml_cl_finite_direct(a,a,a,&flag,err,sizeof(err)));
     float value=-1;
     checked(nml_cl_download(flag,&value,1,err,sizeof(err))); assert(value==0);
-    nml_cl_buffer_release(flag); nml_cl_buffer_release(a); free(host); ++cases;
+    nml_cl_buffer_release(flag);
+    value=-99;
+    checked(nml_cl_finite_direct_read(a,a,a,&value,err,sizeof(err))); assert(value==0);
+    nml_cl_buffer_release(a); free(host); ++cases;
     host=data(4097); a=upload(c,host,4097);
     flag=NULL;
     assert(nml_cl_finite_direct(a,NULL,NULL,&flag,err,sizeof(err))==NML_CL_INVALID && !flag);
+    value=99;
+    assert(nml_cl_finite_direct_read(a,NULL,NULL,&value,err,sizeof(err))==NML_CL_INVALID && value==-1);
     nml_cl_buffer_release(a); free(host); ++cases;
     checked(nml_cl_cache_trim(c,err,sizeof(err)));
     nml_cl_cache_stats stats;
@@ -179,6 +204,6 @@ int main(int argc,char **argv) {
   assert(stats.reserved_bytes==0);
   fputs("],\"outstanding_device_bytes\":0,\"reserved_bytes_after_trim\":0}\n",out);
   assert(fclose(out)==0); nml_cl_release(c);
-  printf("PASS CPU OpenCL direct finite: %d groups + six paired timing shapes on %s\n",cases,info.name);
+  printf("PASS CPU OpenCL direct finite: %d groups + six interleaved timing shapes on %s\n",cases,info.name);
   return 0;
 }

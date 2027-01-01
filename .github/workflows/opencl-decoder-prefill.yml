@@ -1,4 +1,4 @@
-name: Paired OpenCL decoder finite validation benchmark
+name: Paired OpenCL decoder dependent read benchmark
 on:
   pull_request:
     paths:
@@ -11,6 +11,8 @@ on:
       - 'tests/test_opencl_direct_finite.c'
       - 'tests/test_opencl_finite_bridge.c'
       - 'tests/support/opencl_finite_mock.c'
+      - 'tests/support/opencl_finite_read_mock.c'
+      - 'tests/test_opencl_finite_read_bridge.c'
       - 'tools/ci/test_opencl_direct_finite.sh'
       - 'tools/ci/test_opencl_finite_bridge.sh'
       - 'tools/bench_decoder_latency.*'
@@ -77,36 +79,36 @@ jobs:
           taskset -c "$cpus" bash tools/ci/test_opencl_direct_finite.sh build/prefill-environment/direct-finite.json
       - uses: actions/checkout@v4
         with:
-          ref: b31f0e506408ae9f69e8612366c0258328e5f90e
-          path: .bench111
+          ref: 0f39904d1f78e0bf920a8553f74ebf320cf829b4
+          path: .bench112
           persist-credentials: false
-      - name: Compile identical benchmark source against lot 111 and current checkout
+      - name: Compile identical benchmark source against lot 112 and current checkout
         run: |
           set -euo pipefail
-          test "$(git -C .bench111 rev-parse HEAD)" = b31f0e506408ae9f69e8612366c0258328e5f90e
+          test "$(git -C .bench112 rev-parse HEAD)" = 0f39904d1f78e0bf920a8553f74ebf320cf829b4
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cp tools/bench_decoder_latency.nim .bench111/tools/bench_decoder_latency.nim
-          cmp tools/bench_decoder_latency.nim .bench111/tools/bench_decoder_latency.nim
+          cp tools/bench_decoder_latency.nim .bench112/tools/bench_decoder_latency.nim
+          cmp tools/bench_decoder_latency.nim .bench112/tools/bench_decoder_latency.nim
           (
-            cd .bench111
+            cd .bench112
             nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
-              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-111 \
-              -o:../build/prefill-bench-111 tools/bench_decoder_latency.nim
+              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-112 \
+              -o:../build/prefill-bench-112 tools/bench_decoder_latency.nim
           )
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
             --passC:-O3 --passL:-lm --nimcache:build/prefill-nimcache-current \
             -o:build/prefill-bench-current tools/bench_decoder_latency.nim
           sha256sum tools/bench_decoder_latency.nim tools/bench_decoder_latency.py \
-            build/prefill-bench-111 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
-      - name: Paired end-to-end prefill and decode latency versus merged lot 111
+            build/prefill-bench-112 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
+      - name: Paired end-to-end prefill and decode latency versus merged lot 112
         run: |
           python tools/bench_decoder_latency.py campaign \
-            --lot111 build/prefill-bench-111 --candidate build/prefill-bench-current \
+            --lot112 build/prefill-bench-112 --candidate build/prefill-bench-current \
             --output build/prefill-report --fixtures build/prefill-fixtures
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-direct-finite-report-${{ github.run_attempt }}
+          name: decoder-dependent-read-report-${{ github.run_attempt }}
           path: |
             build/prefill-report/
             build/prefill-environment/
@@ -114,6 +116,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-direct-finite-fixtures-${{ github.run_attempt }}
+          name: decoder-dependent-read-fixtures-${{ github.run_attempt }}
           path: build/prefill-fixtures/
           if-no-files-found: warn

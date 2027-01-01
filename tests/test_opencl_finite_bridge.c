@@ -34,6 +34,14 @@ static void test_direct(const char *lib,int (*live_count)(void)) {
   assert(nml_cl_download(out,&scalar,1,error,sizeof(error))==0);
   nml_cl_buffer_release(out); out=NULL;
   int cached=live_count(); assert(cached==before+1);
+  /* This older mock exports no clReleaseEvent: native read must use the
+   * established finish/read fallback without requiring a new ICD symbol. */
+  scalar=-99;
+  assert(nml_cl_finite_direct_read(a,b,d,&scalar,error,sizeof(error))==0 && scalar==0);
+  assert(live_count()==cached && nml_cl_used(ctx)==used);
+  assert(nml_cl_finite_direct_read(large,NULL,NULL,&scalar,error,sizeof(error))==NML_CL_INVALID && scalar==-1);
+  assert(nml_cl_finite_direct_read(a,b,d,NULL,error,sizeof(error))==NML_CL_INVALID);
+
   for(int i=0;i<3;++i) {
     const char *keys[]={"NIMML_MOCK_ALLOC_FAIL","NIMML_MOCK_ARG_FAIL","NIMML_MOCK_RUN_FAIL"};
     setenv(keys[i],"1",1);

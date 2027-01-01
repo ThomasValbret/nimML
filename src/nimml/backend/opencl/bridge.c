@@ -44,7 +44,8 @@ typedef struct Api {
   I (*read)(H,H,U,size_t,size_t,void*,U,const H*,H*);
   I (*run)(H,H,U,const size_t*,const size_t*,const size_t*,U,const H*,H*);
   I (*finish)(H);
-  /* Resolved only for the explicit profiling factory. */
+  /* Event timestamps are profiling-only. Release may also be resolved
+   * lazily by the private blocking finite-read path. */
   I (*event_profile)(H,U,size_t,void*,size_t*);
   I (*release_event)(H);
 } Api;
@@ -57,7 +58,7 @@ struct nml_cl_context {
   H finite_group, finite_direct; /* lazily created, protected by queue mutex */
   size_t refs, used, limit;
   uint64_t max_alloc;
-  int closed, tiled, profiling;
+  int closed, tiled, profiling, finite_event_lookup;
   nml_cl_profile profile;
   CacheEntry cache[NML_CL_CACHE_SLOTS];
   size_t cached_bytes, cache_count, cache_limit;
