@@ -25,7 +25,8 @@ static unsigned arity(const char *name) {
   if(!strcmp(name,"decoder_small_gemm4")) return 6;
   if(!strcmp(name,"decoder_prefill_gemm8") || !strcmp(name,"decoder_prefill_gemm4")) return 7;
   if(!strcmp(name,"decoder_rms_affine")) return 6;
-  if(!strcmp(name,"attention_fused_forward") || !strcmp(name,"attention_prefill_scores")) return 14;
+  if(!strcmp(name,"attention_fused_forward") || !strcmp(name,"attention_prefill_scores") ||
+     !strcmp(name,"attention_prefill_scores4")) return 14;
   if(!strcmp(name,"kv_copy_pair")) return 10;
   return 0;
 }

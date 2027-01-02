@@ -13,7 +13,7 @@ proc nativeAttention(q,k,v: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
   {.cdecl,importc:"nml_cl_attention",header:attentionHeader,raises:[].}
 proc nativeDecoderAttention(q,k,v: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
     output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
-  {.cdecl,importc:"nml_cl_decoder_prefill_attention",header:attentionHeader,raises:[].}
+  {.cdecl,importc:"nml_cl_decoder_prefill_attention4",header:attentionHeader,raises:[].}
 
 proc nativeAttentionBackward(q,k,v,g: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
     dq,dk,dv: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint

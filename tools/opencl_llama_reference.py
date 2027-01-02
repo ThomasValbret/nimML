@@ -30,12 +30,12 @@ PROMPT = [[1, 7, 3, 11, 1], [2, 9, 4, 9, 6]]
 CHUNKS = [2, 1, 2]
 STEPS = 6
 # Exact previous lot, not a moving branch. Counts are structural, not timing.
-BASELINE_COMMIT = "101dbec251e7e5f84597c679b760b30eeb69e460"
+BASELINE_COMMIT = "c851c96b1e6439786d40fc4cb4f8996cf0f9e292"
 BASELINE_COUNTS = {"kernel_commands": 39, "scalar_bytes": 72,
                    "logical_allocations": 41}
 GPU_COUNTS = {"kernel_commands": 67, "scalar_bytes": 72,
               "logical_allocations": 74}
-# Wide prefill GEMM leaves this small-query generation fixture unchanged.
+# Vector prefill attention leaves this small-query generation fixture unchanged.
 OPTIMIZED_CEILINGS = dict(BASELINE_COUNTS)
 
 
@@ -203,7 +203,7 @@ def run_case(root, worker, case, source_commit, baseline_worker=None):
               "minimum_reference_argmax_margin": margin,
               "weights_sha256": digest(directory / "model.safetensors"),
               "config_sha256": digest(directory / "config.json"), "results": rows,
-              "paired_lot118_profiles": paired,
+              "paired_lot119_profiles": paired,
               "baseline_bitwise": baseline_worker is not None}
     write_json(directory / "comparison.json", result)
     print("PASS", name, "greedy tokens and logits", rows, flush=True)

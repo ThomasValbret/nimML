@@ -26,4 +26,10 @@ int nml_cl_decoder_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
 #define NML_CL_PREFILL_WIDTH_LIMIT 256
 int nml_cl_decoder_prefill_attention(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
     const nml_cl_attention_spec *s,nml_cl_buffer **out,char *err,size_t cap);
+/* Private CPU decoder: four independent visible key scores per vector,
+ * scaled query reused, ordered value accumulation. Same bounded
+ * prefill geometry as mode 2, width >=8 for vector dispatch.
+ * Other geometries retain the preceding decoder paths. */
+int nml_cl_decoder_prefill_attention4(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
+    const nml_cl_attention_spec *s,nml_cl_buffer **out,char *err,size_t cap);
 #endif

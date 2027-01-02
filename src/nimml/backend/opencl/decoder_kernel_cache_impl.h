@@ -6,7 +6,7 @@ static const char *const decoder_kernel_names[]={
   "decoder_head_layout","decoder_swiglu","decoder_embedding","decoder_greedy_last",
   "decoder_fused_qkv","decoder_fused_qkv4","decoder_fused_gate","decoder_fused_gate4",
   "decoder_prefill_gemm4","decoder_small_gemm4","decoder_residual_projection",
-  "decoder_rms_affine","attention_fused_forward","kv_copy_pair","attention_prefill_scores","decoder_prefill_gemm8"
+  "decoder_rms_affine","attention_fused_forward","kv_copy_pair","attention_prefill_scores","decoder_prefill_gemm8","attention_prefill_scores4"
 };
 _Static_assert(sizeof(decoder_kernel_names)/sizeof(decoder_kernel_names[0])==
                NML_CL_DECODER_KERNEL_SLOTS,"decoder cache slot count");

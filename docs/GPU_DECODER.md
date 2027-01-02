@@ -305,3 +305,18 @@ and public fallbacks handle all other geometries; public matmul,
 small-row decode and GPU path are unchanged. The fixed kernel
 registry has sixteen entries. All numerical checks and KV commit
 semantics are preserved. See [benchmark protocol](GPU_DECODER_BENCHMARK.md).
+
+## Lot 120 — ordered CPU prefill attention SIMD
+
+For the bounded prefill score-cache path with head width 8–256, the
+private CPU decoder calculates four independent key scores in
+float4 lanes, reusing a scaled FP32 query. No horizontal dot reduction.
+Value features accumulate in contiguous groups of four in the original
+key order, with scalar tails for both keys and features. The private
+scaled-query array is reused as accumulator (3 KiB total private
+scratch with the score array, possible driver spill). Same mask,
+maximum, denominator, finitude checks, separate KV suffix copy and
+all-layer transaction. Smaller head widths use the original scalar
+score cache. Other geometry, public APIs and GPU remain unchanged.
+The fixed kernel registry has seventeen entries.
+See [benchmark protocol](GPU_DECODER_BENCHMARK.md).

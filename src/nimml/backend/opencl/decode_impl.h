@@ -121,6 +121,11 @@ int nml_cl_decoder_prefill_kv_step(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buf
     int capacity,nml_cl_buffer **out,char *err,size_t cap) {
   return kv_step_impl(q,nk,nv,keys,values,s,capacity,2,out,err,cap);
 }
+int nml_cl_decoder_prefill_kv_step4(nml_cl_buffer *q,nml_cl_buffer *nk,nml_cl_buffer *nv,
+    nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
+    int capacity,nml_cl_buffer **out,char *err,size_t cap) {
+  return kv_step_impl(q,nk,nv,keys,values,s,capacity,3,out,err,cap);
+}
 int nml_cl_kv_snapshot(nml_cl_buffer *keys,nml_cl_buffer *values,int batch,int heads,
     int capacity,int width,int length,nml_cl_buffer **out_k,nml_cl_buffer **out_v,
     char *err,size_t cap) {

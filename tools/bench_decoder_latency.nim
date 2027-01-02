@@ -121,7 +121,7 @@ proc run(directory:string; ids:Tensor; steps:int; kind:OpenClDeviceKind;
     doAssert not ks.blocked and not ks.countersSaturated
     doAssert ks.creationFailures==0 and ks.releaseErrors==0
     if kind==oclCpuTest:
-      doAssert ks.enabled and ks.entries in 1'u64..16'u64
+      doAssert ks.enabled and ks.entries in 1'u64..17'u64
       doAssert ks.creates==warmedKernelStats.creates
       doAssert ks.createCalls==warmedKernelStats.createCalls
       doAssert ks.entries==warmedKernelStats.entries
