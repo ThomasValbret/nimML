@@ -4,8 +4,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from bench_decoder_latency import (
-    STEPS,WARMUP,REPEATS,ROUNDS,LABELS,COMMITS,LOT110_COMMIT,LOT111_COMMIT,LOT112_COMMIT,LOT113_COMMIT,LOT114_COMMIT,LOT115_COMMIT,LOT116_COMMIT,LOT117_COMMIT,distribution,validate_phase,paired_ratios,order,compare,engine_selection,
-    benchmark_cases,validate_prefill_score_profiles,
+    STEPS,WARMUP,REPEATS,ROUNDS,LABELS,COMMITS,LOT110_COMMIT,LOT111_COMMIT,LOT112_COMMIT,LOT113_COMMIT,LOT114_COMMIT,LOT115_COMMIT,LOT116_COMMIT,LOT117_COMMIT,LOT118_COMMIT,distribution,validate_phase,paired_ratios,order,compare,engine_selection,
+    benchmark_cases,validate_prefill_score_profiles,validate_gemm8_profiles,
 )
 
 
@@ -289,6 +289,43 @@ class BenchmarkContracts(unittest.TestCase):
         diagnostics["candidate-on"][1]["profile"]["allocations"]-=1
         with self.assertRaises(AssertionError):
             validate_prefill_score_profiles(diagnostics,geometry,1,16)
+
+    def test_lot118_candidate_selection(self):
+        args=SimpleNamespace(candidate=Path("candidate"),lot108=None,
+                             lot110=None,lot111=None,lot112=None,lot113=None,
+                             lot114=None,lot115=None,lot116=None,lot117=None,
+                             lot118=Path("118"),lot106=None,lot107=None)
+        commit="b"*40
+        commits,workers,participants,pairs=engine_selection(args,commit)
+        self.assertEqual(commits,{"118":LOT118_COMMIT,"candidate":commit})
+        self.assertEqual(set(workers),set(commits))
+        self.assertEqual(pairs,[("118","candidate")])
+        self.assertEqual(participants,["118-off","candidate-off","torch","candidate-on","118-on"])
+        with self.assertRaises(AssertionError):
+            engine_selection(args,LOT118_COMMIT)
+        args.lot117=Path("117")
+        with self.assertRaises(AssertionError):
+            engine_selection(args,commit)
+        args.lot117=None
+        args.candidate=None
+        with self.assertRaises(AssertionError):
+            engine_selection(args,commit)
+
+    def test_gemm8_profile_parity(self):
+        rows=phase(True)["samples"]
+        for row in rows:
+            row["profile"].update(allocatedBytes=4096,allocations=20)
+            row["profile"]["kernels"]["commands"]=30
+        diagnostics={}
+        for mode in ("off","on"):
+            for name in ("118","candidate"):
+                diagnostics[f"{name}-{mode}"]=copy.deepcopy(rows)
+        result=validate_gemm8_profiles(diagnostics)
+        self.assertEqual(len(result),2*(STEPS+1))
+        self.assertTrue(all(x["allocated_bytes"]==4096 for x in result))
+        diagnostics["candidate-off"][0]["profile"]["allocatedBytes"]+=4
+        with self.assertRaises(AssertionError):
+            validate_gemm8_profiles(diagnostics)
 
     def test_reference_contract(self):
         import torch

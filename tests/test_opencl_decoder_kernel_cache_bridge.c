@@ -209,12 +209,71 @@ static void release_failure(const char *lib) {
   nml_cl_buffer_release(a); nml_cl_buffer_release(w); nml_cl_buffer_release(skip);
   nml_cl_release(c); assert(live_count()==0 && releases()==before+1);
 }
+static int wide_matmul(nml_cl_buffer *a,nml_cl_buffer *b,int rows,int inner,int cols) {
+  nml_cl_buffer *y=NULL;
+  int rc=nml_cl_decoder_prefill_matmul8(a,b,rows,inner,cols,&y,err,sizeof(err));
+  if(rc) assert(!y);
+  else { assert(y && y!=a && y!=b); nml_cl_buffer_release(y); }
+  return rc;
+}
+static void wide_faults(const char *lib) {
+  nml_cl_context *c=openctx(lib);
+  nml_cl_buffer *a=upload(c,16*33),*b=upload(c,33*24);
+  size_t used=nml_cl_used(c);
+  int before=live_count();
+  enable(c,1);
+  /* Prove eligible geometry dispatches the new name, not GEMM4. */
+  setenv("NIMML_KCACHE_CREATE_FAIL","decoder_prefill_gemm8",1);
+  assert(wide_matmul(a,b,16,33,24)==NML_CL_RUNTIME);
+  unsetenv("NIMML_KCACHE_CREATE_FAIL");
+  assert(live_count()==before && !snapshot(c).entries);
+  assert(wide_matmul(a,b,16,33,24)==0);
+  assert(wide_matmul(a,b,16,33,24)==0);
+  nml_cl_decoder_kernel_stats s=snapshot(c);
+  assert(s.entries==1 && s.creates==1 && s.hits==1 && s.creation_failures==1);
+  setenv("NIMML_MOCK_ALLOC_FAIL","1",1);
+  assert(wide_matmul(a,b,16,33,24)==NML_CL_MEMORY);
+  unsetenv("NIMML_MOCK_ALLOC_FAIL");
+  assert(snapshot(c).hits==1 && snapshot(c).entries==1);
+  setenv("NIMML_KCACHE_ARG_FAIL","decoder_prefill_gemm8",1);
+  assert(wide_matmul(a,b,16,33,24)==NML_CL_RUNTIME);
+  unsetenv("NIMML_KCACHE_ARG_FAIL");
+  assert(!snapshot(c).entries && live_count()==before);
+  assert(wide_matmul(a,b,16,33,24)==0);
+  setenv("NIMML_KCACHE_RUN_FAIL","decoder_prefill_gemm8",1);
+  assert(wide_matmul(a,b,16,33,24)==NML_CL_RUNTIME);
+  unsetenv("NIMML_KCACHE_RUN_FAIL");
+  assert(snapshot(c).blocked && !snapshot(c).entries);
+  assert(wide_matmul(a,b,16,33,24)==0 && !snapshot(c).entries);
+  assert(wide_matmul(a,b,15,33,24)==NML_CL_INVALID);
+  assert(wide_matmul(a,b,16,32,24)==NML_CL_INVALID);
+  assert(wide_matmul(a,b,16,33,23)==NML_CL_INVALID);
+  assert(wide_matmul(a,b,-1,33,24)==NML_CL_INVALID);
+  nml_cl_context *other=openctx(lib);
+  nml_cl_buffer *foreign=upload(other,33*24);
+  assert(wide_matmul(a,foreign,16,33,24)==NML_CL_INVALID);
+  nml_cl_buffer_release(foreign); nml_cl_release(other);
+  assert(nml_cl_used(c)==used && live_count()==before);
+  assert(nml_cl_close(c,err,sizeof(err))==0);
+  assert(wide_matmul(a,b,16,33,24)==NML_CL_INVALID);
+  nml_cl_buffer_release(a); nml_cl_buffer_release(b); nml_cl_release(c);
+  assert(live_count()==0);
+  c=openctx(lib);
+  a=upload(c,17*33); b=upload(c,33*24); enable(c,1);
+  setenv("NIMML_KCACHE_CREATE_FAIL","decoder_prefill_gemm4",1);
+  assert(wide_matmul(a,b,17,33,24)==NML_CL_RUNTIME);
+  unsetenv("NIMML_KCACHE_CREATE_FAIL");
+  assert(wide_matmul(a,b,17,33,24)==0);
+  assert(snapshot(c).entries==1 && snapshot(c).creation_failures==1);
+  nml_cl_buffer_release(a); nml_cl_buffer_release(b); nml_cl_release(c);
+  assert(live_count()==0);
+}
 int main(int argc,char **argv) {
   assert(argc==2);
   void *mock=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); assert(mock);
   live_count=getter(mock,"nml_mock_live"); creates=getter(mock,"nml_mock_kernel_creates");
   releases=getter(mock,"nml_mock_kernel_releases"); runs=getter(mock,"nml_mock_kernel_runs");
-  normal(argv[1]); failures(argv[1]); nested(argv[1],0); nested(argv[1],1); release_failure(argv[1]);
+  normal(argv[1]); failures(argv[1]); nested(argv[1],0); nested(argv[1],1); release_failure(argv[1]); wide_faults(argv[1]);
   assert(creates()==releases() && live_count()==0);
   dlclose(mock);
   puts("PASS decoder kernel cache: lazy bounded reuse, full rebind, nested faults and close (NON-COMPUTING mock)");

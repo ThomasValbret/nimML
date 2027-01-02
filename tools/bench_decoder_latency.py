@@ -29,6 +29,7 @@ LOT114_COMMIT = "f7afde3eb31c557783c62090ac540990c25788a3"
 LOT115_COMMIT = "80a8a3871c2dc5ce4d77402a8b51254763ef04e9"
 LOT116_COMMIT = "2547625c07437d2db83051984aa723604dbf0dd8"
 LOT117_COMMIT = "7178411a5d14b24b673c72f09502dde914201662"
+LOT118_COMMIT = "101dbec251e7e5f84597c679b760b30eeb69e460"
 MODELS = {
     "small": dict(hidden_size=128, intermediate_size=256, num_hidden_layers=2,
                   num_attention_heads=4, num_key_value_heads=2, vocab_size=512),
@@ -242,7 +243,7 @@ def order(round_index, case_index, participants=LABELS):
 
 
 def engine_selection(args, current_commit):
-    """Preserve historical campaigns; compare exact 108, 110–117 to HEAD."""
+    """Preserve historical campaigns; compare exact 108, 110–118 to HEAD."""
     lot110 = getattr(args,"lot110",None)
     lot111 = getattr(args,"lot111",None)
     lot112 = getattr(args,"lot112",None)
@@ -251,6 +252,7 @@ def engine_selection(args, current_commit):
     lot115 = getattr(args,"lot115",None)
     lot116 = getattr(args,"lot116",None)
     lot117 = getattr(args,"lot117",None)
+    lot118 = getattr(args,"lot118",None)
     if args.candidate is not None:
         assert args.lot106 is None and args.lot107 is None
         selected = [(lot, commit, worker) for lot,commit,worker in (
@@ -258,7 +260,7 @@ def engine_selection(args, current_commit):
             ("111",LOT111_COMMIT,lot111),("112",LOT112_COMMIT,lot112),
             ("113",LOT113_COMMIT,lot113),("114",LOT114_COMMIT,lot114),
             ("115",LOT115_COMMIT,lot115),("116",LOT116_COMMIT,lot116),
-            ("117",LOT117_COMMIT,lot117))
+            ("117",LOT117_COMMIT,lot117),("118",LOT118_COMMIT,lot118))
             if worker is not None]
         assert len(selected)==1, "select exactly one baseline"
         lot,baseline_commit,baseline_worker=selected[0]
@@ -269,7 +271,7 @@ def engine_selection(args, current_commit):
         participants = [f"{lot}-off","candidate-off","torch","candidate-on",f"{lot}-on"]
         pairs = [(lot,"candidate")]
     else:
-        assert lot110 is None and lot111 is None and lot112 is None and lot113 is None and lot114 is None and lot115 is None and lot116 is None and lot117 is None
+        assert lot110 is None and lot111 is None and lot112 is None and lot113 is None and lot114 is None and lot115 is None and lot116 is None and lot117 is None and lot118 is None
         assert all(getattr(args,"lot"+lot) is not None for lot in COMMITS)
         commits = dict(COMMITS)
         workers = {key:getattr(args,"lot"+key).resolve() for key in commits}
@@ -305,6 +307,31 @@ def validate_prefill_score_profiles(diagnostics, geometry, batch, tokens):
             result.append({"buffer_cache":mode,"phase":before["phase"],"step":before["step"],
                            "kernels_saved":count,"allocations_saved":count,
                            "allocated_bytes_saved":saved_bytes})
+    return result
+
+
+def validate_gemm8_profiles(diagnostics):
+    """Lot 119: only projection arithmetic changes, never tensor traffic."""
+    result = []
+    for mode in ("off","on"):
+        old = diagnostics[f"118-{mode}"]
+        new = diagnostics[f"candidate-{mode}"]
+        assert len(old) == len(new) == STEPS+1
+        for before, after in zip(old,new,strict=True):
+            for key in ("phase","trial","step","prefix_tokens"):
+                assert before[key] == after[key], key
+            a,b = before["profile"],after["profile"]
+            for key in ("allocations","allocatedBytes"):
+                assert a[key] == b[key], key
+            for key in ("kernels","downloads","uploads"):
+                assert a[key]["commands"] == b[key]["commands"], key
+            assert a["downloads"]["bytes"] == b["downloads"]["bytes"]
+            assert a["uploads"]["commands"] == b["uploads"]["commands"] == 0
+            result.append({"buffer_cache":mode,"phase":before["phase"],
+                           "step":before["step"],"kernel_commands":a["kernels"]["commands"],
+                           "logical_allocations":a["allocations"],
+                           "allocated_bytes":a["allocatedBytes"],
+                           "read_bytes":a["downloads"]["bytes"]})
     return result
 
 
@@ -397,7 +424,7 @@ def run_campaign(args):
                 # Preserve raw JSON, logs and observation hash for every run;
                 # retain full observations once for CPU reference, lot108 and candidate.
                 observations[output.name]=digest(sample_file)
-                if round_index!=0 or label not in ("torch","108-on","110-on","111-on","112-on","113-on","114-on","115-on","116-on","117-on","candidate-on"):
+                if round_index!=0 or label not in ("torch","108-on","110-on","111-on","112-on","113-on","114-on","115-on","116-on","117-on","118-on","candidate-on"):
                     sample_file.unlink()
                 samples[label].extend(dict(row, round=round_index) for row in p["samples"])
                 setup.setdefault(label,[]).append({key:p[key] for key in
@@ -444,6 +471,8 @@ def run_campaign(args):
         if args.long_prefill and pairs == [("117","candidate")] and not result["device"][3]:
             result["prefill_score_profile_deltas"] = validate_prefill_score_profiles(
                 diagnostics, MODELS[model_name], batch, tokens)
+        if pairs == [("118","candidate")] and not result["device"][3]:
+            result["gemm8_profile_parity"] = validate_gemm8_profiles(diagnostics)
         dump(case_dir / "comparison.json",result)
         all_cases.append(result)
     for name in models:
@@ -492,10 +521,12 @@ def main():
                           help="exact merged lot 116 baseline for candidate mode")
     campaign.add_argument("--lot117",type=Path,
                           help="exact merged lot 117 baseline for candidate mode")
+    campaign.add_argument("--lot118",type=Path,
+                          help="exact merged lot 118 baseline for candidate mode")
     campaign.add_argument("--long-prefill",action="store_true",
                           help="add 256/512-token workloads; use 1024-position fixtures")
     campaign.add_argument("--candidate",type=Path,
-                          help="compare exact merged 108 or 110–117 against current HEAD")
+                          help="compare exact merged 108 or 110–118 against current HEAD")
     args=parser.parse_args()
     if args.command=="torch-worker":
         torch_worker(args.directory,args.output)

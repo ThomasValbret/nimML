@@ -1,4 +1,4 @@
-name: Paired OpenCL decoder prefill score reuse benchmark
+name: Paired OpenCL decoder aligned GEMM8 benchmark
 on:
   pull_request:
     paths:
@@ -91,7 +91,7 @@ jobs:
           bash tools/ci/test_opencl_norm_bridge.sh
           bash tools/ci/test_opencl_attention_bridge.sh
           bash tools/ci/test_opencl_decode_bridge.sh
-      - name: Actual CPU OpenCL GEMM4 correctness and paired timings
+      - name: Actual CPU OpenCL GEMM4 and GEMM8 correctness and paired timings
         run: |
           cpus=$(python -c 'import os; print(",".join(map(str,sorted(os.sched_getaffinity(0))[:2])))')
           taskset -c "$cpus" bash tools/ci/test_opencl_prefill_matmul.sh build/prefill-environment/gemm4.json
@@ -121,36 +121,36 @@ jobs:
           taskset -c "$cpus" bash tools/ci/test_opencl_decoder_kernel_cache.sh build/prefill-environment/decoder-kernel-cache.json
       - uses: actions/checkout@v4
         with:
-          ref: 7178411a5d14b24b673c72f09502dde914201662
-          path: .bench117
+          ref: 101dbec251e7e5f84597c679b760b30eeb69e460
+          path: .bench118
           persist-credentials: false
-      - name: Compile identical benchmark source against lot 117 and current checkout
+      - name: Compile identical benchmark source against lot 118 and current checkout
         run: |
           set -euo pipefail
-          test "$(git -C .bench117 rev-parse HEAD)" = 7178411a5d14b24b673c72f09502dde914201662
+          test "$(git -C .bench118 rev-parse HEAD)" = 101dbec251e7e5f84597c679b760b30eeb69e460
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cp tools/bench_decoder_latency.nim .bench117/tools/bench_decoder_latency.nim
-          cmp tools/bench_decoder_latency.nim .bench117/tools/bench_decoder_latency.nim
+          cp tools/bench_decoder_latency.nim .bench118/tools/bench_decoder_latency.nim
+          cmp tools/bench_decoder_latency.nim .bench118/tools/bench_decoder_latency.nim
           (
-            cd .bench117
+            cd .bench118
             nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
-              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-117 \
-              -o:../build/prefill-bench-117 tools/bench_decoder_latency.nim
+              --passC:-O3 --passL:-lm --nimcache:../build/prefill-nimcache-118 \
+              -o:../build/prefill-bench-118 tools/bench_decoder_latency.nim
           )
           nim c --hints:off --path:src --threads:on --mm:atomicArc -d:release \
             --passC:-O3 --passL:-lm --nimcache:build/prefill-nimcache-current \
             -o:build/prefill-bench-current tools/bench_decoder_latency.nim
           sha256sum tools/bench_decoder_latency.nim tools/bench_decoder_latency.py \
-            build/prefill-bench-117 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
-      - name: Paired end-to-end prefill and decode latency versus merged lot 117
+            build/prefill-bench-118 build/prefill-bench-current > build/prefill-environment/build-sha256.txt
+      - name: Paired end-to-end prefill and decode latency versus merged lot 118
         run: |
           python tools/bench_decoder_latency.py campaign \
-            --lot117 build/prefill-bench-117 --candidate build/prefill-bench-current --long-prefill \
+            --lot118 build/prefill-bench-118 --candidate build/prefill-bench-current --long-prefill \
             --output build/prefill-report --fixtures build/prefill-fixtures
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-prefill-score-report-${{ github.run_attempt }}
+          name: decoder-prefill-gemm8-report-${{ github.run_attempt }}
           path: |
             build/prefill-report/
             build/prefill-environment/
@@ -158,6 +158,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: decoder-prefill-score-fixtures-${{ github.run_attempt }}
+          name: decoder-prefill-gemm8-fixtures-${{ github.run_attempt }}
           path: build/prefill-fixtures/
           if-no-files-found: warn
