@@ -26,4 +26,8 @@ int nml_cl_decoder_kv_step(nml_cl_buffer *q,nml_cl_buffer *new_k,nml_cl_buffer *
 int nml_cl_decoder_prefill_kv_step(nml_cl_buffer *q,nml_cl_buffer *new_k,nml_cl_buffer *new_v,
     nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
     int capacity,nml_cl_buffer **out,char *err,size_t cap);
+/* Vectorized bounded prefill with the same staged suffix contract. */
+int nml_cl_decoder_prefill_kv_step4(nml_cl_buffer *q,nml_cl_buffer *new_k,nml_cl_buffer *new_v,
+    nml_cl_buffer *keys,nml_cl_buffer *values,const nml_cl_attention_spec *s,
+    int capacity,nml_cl_buffer **out,char *err,size_t cap);
 #endif

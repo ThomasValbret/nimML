@@ -20,7 +20,7 @@ proc nativeKvStep(q,nk,nv,k,v: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
   {.cdecl,importc:"nml_cl_kv_step",header:decodeHeader,raises:[].}
 proc nativeDecoderKvStep(q,nk,nv,k,v: ptr NativeBuffer; spec: ptr NativeAttentionSpec;
     capacity: cint; output: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint
-  {.cdecl,importc:"nml_cl_decoder_prefill_kv_step",header:decodeHeader,raises:[].}
+  {.cdecl,importc:"nml_cl_decoder_prefill_kv_step4",header:decodeHeader,raises:[].}
 
 proc nativeKvSnapshot(k,v: ptr NativeBuffer; batch,heads,capacity,width,length: cint;
     outK,outV: ptr ptr NativeBuffer; err: ptr char; cap: csize_t): cint

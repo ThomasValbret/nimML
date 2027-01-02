@@ -148,16 +148,26 @@ static int prefill_step(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
   else { assert(y); nml_cl_buffer_release(y); }
   return rc;
 }
+static int vector_step(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
+                        nml_cl_buffer *ck,nml_cl_buffer *cv) {
+  nml_cl_attention_spec s={1,2,1,8,8,8,1,0,0.35355339f};
+  nml_cl_buffer *y=NULL;
+  int rc=nml_cl_decoder_prefill_kv_step4(q,k,v,ck,cv,&s,10,&y,err,sizeof(err));
+  if(rc) assert(!y);
+  else { assert(y); nml_cl_buffer_release(y); }
+  return rc;
+}
 static void nested(const char *lib,int prefill) {
   for(int mode=0;mode<4;++mode) {
     nml_cl_context *c=openctx(lib);
-    int tokens=prefill?8:2, capacity=prefill?10:5;
-    nml_cl_buffer *q=upload(c,(size_t)tokens*4),*k=upload(c,(size_t)tokens*2),
-      *v=upload(c,(size_t)tokens*2),*ck=NULL,*cv=NULL;
-    assert(nml_cl_kv_create(c,1,1,capacity,2,&ck,&cv,err,sizeof(err))==0);
+    int tokens=prefill?8:2, capacity=prefill?10:5, width=prefill==2?8:2;
+    nml_cl_buffer *q=upload(c,(size_t)tokens*2*width),*k=upload(c,(size_t)tokens*width),
+      *v=upload(c,(size_t)tokens*width),*ck=NULL,*cv=NULL;
+    assert(nml_cl_kv_create(c,1,1,capacity,width,&ck,&cv,err,sizeof(err))==0);
     int (*step_fn)(nml_cl_buffer*,nml_cl_buffer*,nml_cl_buffer*,nml_cl_buffer*,nml_cl_buffer*)=
-      prefill?prefill_step:kv_step;
-    const char *attn_name=prefill?"attention_prefill_scores":"attention_fused_forward";
+      prefill==2?vector_step:prefill?prefill_step:kv_step;
+    const char *attn_name=prefill==2?"attention_prefill_scores4":
+                          prefill?"attention_prefill_scores":"attention_fused_forward";
     size_t used=nml_cl_used(c); int before=live_count();
     enable(c,1);
     if(mode==0) {
@@ -273,7 +283,7 @@ int main(int argc,char **argv) {
   void *mock=dlopen(argv[1],RTLD_NOW|RTLD_LOCAL); assert(mock);
   live_count=getter(mock,"nml_mock_live"); creates=getter(mock,"nml_mock_kernel_creates");
   releases=getter(mock,"nml_mock_kernel_releases"); runs=getter(mock,"nml_mock_kernel_runs");
-  normal(argv[1]); failures(argv[1]); nested(argv[1],0); nested(argv[1],1); release_failure(argv[1]); wide_faults(argv[1]);
+  normal(argv[1]); failures(argv[1]); nested(argv[1],0); nested(argv[1],1); nested(argv[1],2); release_failure(argv[1]); wide_faults(argv[1]);
   assert(creates()==releases() && live_count()==0);
   dlclose(mock);
   puts("PASS decoder kernel cache: lazy bounded reuse, full rebind, nested faults and close (NON-COMPUTING mock)");

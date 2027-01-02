@@ -4,6 +4,7 @@
 #include "../src/nimml/backend/opencl/decode.h"
 #include "../src/nimml/backend/opencl/profiling.h"
 #include "../src/nimml/backend/opencl/buffer_cache.h"
+#include "../src/nimml/backend/opencl/decoder_kernel_cache.h"
 #include <assert.h>
 #include <inttypes.h>
 #include <math.h>
@@ -34,12 +35,13 @@ static size_t kcount(nml_cl_attention_spec s) {
 static int eligible(nml_cl_attention_spec s,int mode) {
   if(!mode || s.batch<=0 || s.queries<=0) return 0;
   if(s.queries<=7/s.batch) return 1;
-  return mode==2 && s.keys>=8 && s.keys<=512 && s.width<=256;
+  return mode>=2 && s.keys>=8 && s.keys<=512 && s.width<=256;
 }
 static nml_cl_buffer *forward(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
     nml_cl_attention_spec s,int fused) {
   nml_cl_buffer *out=NULL;
-  checked(fused==2?nml_cl_decoder_prefill_attention(q,k,v,&s,&out,err,sizeof(err)):
+  checked(fused==3?nml_cl_decoder_prefill_attention4(q,k,v,&s,&out,err,sizeof(err)):
+          fused==2?nml_cl_decoder_prefill_attention(q,k,v,&s,&out,err,sizeof(err)):
           fused==1?nml_cl_decoder_attention(q,k,v,&s,&out,err,sizeof(err)):
                    nml_cl_attention(q,k,v,&s,&out,err,sizeof(err)));
   assert(out); return out;
@@ -47,7 +49,8 @@ static nml_cl_buffer *forward(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v
 static nml_cl_buffer *step(nml_cl_buffer *q,nml_cl_buffer *k,nml_cl_buffer *v,
     nml_cl_buffer *ck,nml_cl_buffer *cv,nml_cl_attention_spec s,int cap,int fused) {
   nml_cl_buffer *out=NULL;
-  checked(fused==2?nml_cl_decoder_prefill_kv_step(q,k,v,ck,cv,&s,cap,&out,err,sizeof(err)):
+  checked(fused==3?nml_cl_decoder_prefill_kv_step4(q,k,v,ck,cv,&s,cap,&out,err,sizeof(err)):
+          fused==2?nml_cl_decoder_prefill_kv_step(q,k,v,ck,cv,&s,cap,&out,err,sizeof(err)):
           fused==1?nml_cl_decoder_kv_step(q,k,v,ck,cv,&s,cap,&out,err,sizeof(err)):
                    nml_cl_kv_step(q,k,v,ck,cv,&s,cap,&out,err,sizeof(err)));
   assert(out); return out;
@@ -127,18 +130,31 @@ static void forward_case(nml_cl_context *c,nml_cl_attention_spec s,int special,i
     /* Raw ABI only: the public wrapper rejects nonfinite inputs. */
     for(int j=s.query_offset+s.queries;j<s.keys;++j)
       for(int f=0;f<s.width;++f) { k[(size_t)j*s.width+f]=NAN; v[(size_t)j*s.width+f]=INFINITY; }
+  } else if(special==6) {
+    /* First visible group contains an invalid key in lane 3. */
+    assert(s.query_offset>=3 && s.keys>=4);
+    k[3*(size_t)s.width]=INFINITY;
+  } else if(special==7) {
+    /* First visible scalar tail, after one complete group of four. */
+    assert(s.query_offset==4 && s.keys>=5);
+    k[4*(size_t)s.width]=NAN;
+  } else if(special==8) {
+    /* Nonfinite V at a visible key, raw ABI only. */
+    assert(s.keys>0);
+    v[0]=INFINITY;
   }
   nml_cl_buffer *dq=upload(c,q,nq),*dk=upload(c,k,nk),*dv=upload(c,v,nk);
   size_t initial=nml_cl_used(c);
   checked(nml_cl_profile_reset(c,err,sizeof(err)));
-  nml_cl_buffer *a=forward(dq,dk,dv,s,0); accounting(c,s,0,0,initial);
+  int reference=mode==3?2:0;
+  nml_cl_buffer *a=forward(dq,dk,dv,s,reference); accounting(c,s,reference,0,initial);
   checked(nml_cl_profile_reset(c,err,sizeof(err)));
   nml_cl_buffer *b=forward(dq,dk,dv,s,mode); accounting(c,s,mode,0,initial+4*nq);
   /* Saturated logits use strict prior-kernel parity rather than an
    * ill-conditioned absolute-error assertion on different arithmetic. */
   double *expected=(special<2||special==5)?oracle(s,q,k,v):NULL;
   compare(a,b,nq,expected); free(expected);
-  if(special==3||special==4) {
+  if(special==3||special==4||special==6||special==7) {
     float *out=data(nq,0);
     checked(nml_cl_download(b,out,nq,err,sizeof(err)));
     for(int f=0;f<s.width;++f) assert(isnan(out[f]));
@@ -169,7 +185,8 @@ static void kv_case(nml_cl_context *c,int batch,int hq,int hkv,int width,int cap
     nml_cl_buffer *dq=upload(c,q,nq),*dk=upload(c,k,nc),*dv=upload(c,v,nc);
     size_t initial=nml_cl_used(c);
     checked(nml_cl_profile_reset(c,err,sizeof(err)));
-    nml_cl_buffer *a=step(dq,dk,dv,ak,av,s,cap,0); accounting(c,s,0,1,initial);
+    int reference=mode==3?2:0;
+    nml_cl_buffer *a=step(dq,dk,dv,ak,av,s,cap,reference); accounting(c,s,reference,1,initial);
     checked(nml_cl_profile_reset(c,err,sizeof(err)));
     nml_cl_buffer *b=step(dq,dk,dv,bk,bv,s,cap,mode); accounting(c,s,mode,1,initial+4*nq);
     size_t nk=kcount(s);
@@ -212,7 +229,7 @@ static void bench(nml_cl_context *c,FILE *out,nml_cl_attention_spec s,int comma,
     nml_cl_cache_stats before,after;
     checked(nml_cl_cache_get(c,&before,err,sizeof(err)));
     uint64_t started=now_ns();
-    int chosen=fused?mode:(mode==2?1:0);
+    int chosen=fused?mode:mode-1;
     nml_cl_buffer *y=forward(dq,dk,dv,s,chosen);
     nml_cl_buffer_release(y);
     uint64_t elapsed=now_ns()-started;
@@ -233,6 +250,42 @@ static void bench(nml_cl_context *c,FILE *out,nml_cl_attention_spec s,int comma,
   nml_cl_buffer_release(dq); nml_cl_buffer_release(dk); nml_cl_buffer_release(dv);
   free(q); free(k); free(v); assert(nml_cl_used(c)==0);
 }
+/* Prove selection and caching of both names on actual OpenCL, independently
+ * of the equality of numerical results and dispatch/allocator counts. */
+static void vector_dispatch(void) {
+  nml_cl_context *c=NULL; nml_cl_info info;
+  checked(nml_cl_open_profiled(NULL,1,0,32*1024*1024,&c,&info,err,sizeof(err)));
+  assert(!info.is_gpu);
+  checked(nml_cl_decoder_kernel_cache_set(c,1,err,sizeof(err)));
+  const nml_cl_attention_spec shapes[]={
+    {1,2,1,8,9,8,1,1,1},{1,2,1,8,9,7,1,1,1},
+    {1,2,1,8,9,9,1,1,1},{2,2,1,4,11,13,1,7,1}};
+  for(size_t i=0;i<sizeof(shapes)/sizeof(shapes[0]);++i) {
+    nml_cl_attention_spec s=shapes[i];
+    s.scale=(float)(1.0/sqrt((double)s.width));
+    size_t nq=qcount(s),nk=kcount(s);
+    float *q=data(nq,3),*k=data(nk,5),*v=data(nk,7);
+    nml_cl_buffer *dq=upload(c,q,nq),*dk=upload(c,k,nk),*dv=upload(c,v,nk);
+    size_t initial=nml_cl_used(c);
+    checked(nml_cl_profile_reset(c,err,sizeof(err)));
+    nml_cl_buffer *a=forward(dq,dk,dv,s,2); accounting(c,s,2,0,initial);
+    checked(nml_cl_profile_reset(c,err,sizeof(err)));
+    nml_cl_buffer *b=forward(dq,dk,dv,s,3); accounting(c,s,3,0,initial+4*nq);
+    compare(a,b,nq,NULL);
+    nml_cl_decoder_kernel_stats st;
+    checked(nml_cl_decoder_kernel_cache_get(c,&st,err,sizeof(err)));
+    assert(st.entries==2 && st.creates==2 && st.create_calls==2 && st.hits==2*i);
+    assert(!st.creation_failures && !st.release_errors && !st.blocked && !st.counter_overflow);
+    nml_cl_buffer_release(a); nml_cl_buffer_release(b);
+    nml_cl_buffer_release(dq); nml_cl_buffer_release(dk); nml_cl_buffer_release(dv);
+    free(q); free(k); free(v); assert(nml_cl_used(c)==0);
+  }
+  checked(nml_cl_decoder_kernel_cache_set(c,0,err,sizeof(err)));
+  nml_cl_decoder_kernel_stats st;
+  checked(nml_cl_decoder_kernel_cache_get(c,&st,err,sizeof(err)));
+  assert(!st.entries && st.release_calls==2);
+  nml_cl_release(c);
+}
 int main(int argc,char **argv) {
   assert(argc==2);
   nml_cl_context *c=NULL; nml_cl_info info;
@@ -246,6 +299,7 @@ int main(int argc,char **argv) {
     {1,2,1,1,257,33,1,256,1},{0,2,1,2,3,4,1,1,1},
     {2,2,1,0,5,4,0,0,1},{2,2,1,0,0,4,0,0,1}};
   int forwards=0,kv_steps=0,prefill_forwards=0,prefill_kv_steps=0;
+  int vector_forwards=0,vector_kv_steps=0;
   const int a[]={3,1,2,1},b[]={7,8,1},d[]={4,2,1};
   /* Include both sides of each dispatcher boundary, rectangular attention,
    * distinct capacity stride, all head mappings and partial final rows. */
@@ -259,6 +313,17 @@ int main(int argc,char **argv) {
     {2,2,1,0,8,4,0,0,1}};
   const int long_chunks[]={8,496,8,8};
   const int mixed_chunks[]={3,4,1,8};
+  const nml_cl_attention_spec vector_shapes[]={
+    {1,2,1,7,9,8,1,2,1},{1,2,1,8,8,7,1,0,1},
+    {1,2,1,8,8,8,1,0,1},{1,2,2,9,9,9,1,0,1},
+    {2,4,2,4,11,13,1,7,1},{2,3,1,4,7,9,0,0,1},
+    {1,2,1,8,511,9,1,503,1},{1,2,1,8,512,9,1,504,1},
+    {1,2,1,8,513,9,1,505,1},{1,2,1,16,16,255,1,0,1},
+    {1,2,1,16,16,256,1,0,1},{1,2,1,16,16,257,1,0,1},
+    {1,4,2,128,128,32,1,0,1},{1,2,2,8,37,11,0,0,1},
+    {0,2,1,8,8,8,1,0,1},{2,2,1,0,8,8,0,0,1}};
+  const nml_cl_attention_spec invalid_lane={1,2,1,8,13,9,1,5,1};
+  const nml_cl_attention_spec invalid_tail={1,2,1,8,12,13,1,4,1};
   for(int cache=0;cache<2;++cache) {
     checked(nml_cl_cache_set_limit(c,cache?2*1024*1024:0,err,sizeof(err)));
     for(size_t i=0;i<sizeof(shapes)/sizeof(shapes[0]);++i) {
@@ -282,6 +347,19 @@ int main(int argc,char **argv) {
     ++prefill_forwards;
     kv_case(c,1,2,1,5,529,long_chunks,4,2); prefill_kv_steps+=4;
     kv_case(c,2,4,2,7,21,mixed_chunks,4,2); prefill_kv_steps+=4;
+    for(size_t i=0;i<sizeof(vector_shapes)/sizeof(vector_shapes[0]);++i) {
+      forward_case(c,vector_shapes[i],0,3); ++vector_forwards;
+    }
+    for(int special=1;special<=4;++special) {
+      forward_case(c,vector_shapes[4],special,3); ++vector_forwards;
+    }
+    forward_case(c,(nml_cl_attention_spec){1,2,1,8,512,9,1,500,1},5,3);
+    ++vector_forwards;
+    forward_case(c,invalid_lane,6,3); ++vector_forwards;
+    forward_case(c,invalid_tail,7,3); ++vector_forwards;
+    forward_case(c,invalid_tail,8,3); ++vector_forwards;
+    kv_case(c,1,2,1,9,529,long_chunks,4,3); vector_kv_steps+=4;
+    kv_case(c,2,4,2,13,21,mixed_chunks,4,3); vector_kv_steps+=4;
     checked(nml_cl_cache_trim(c,err,sizeof(err)));
     nml_cl_cache_stats s; checked(nml_cl_cache_get(c,&s,err,sizeof(err)));
     assert(s.reserved_bytes==0 && !s.blocked && !s.release_errors);
@@ -305,12 +383,24 @@ int main(int argc,char **argv) {
     {1,4,2,512,512,32,1,0,1},{1,8,2,256,256,32,1,0,1}};
   for(size_t i=0;i<sizeof(prefill_measured)/sizeof(prefill_measured[0]);++i)
     bench(c,out,prefill_measured[i],i!=0,2);
+  /* Same buffer and kernel cache policy for both vector/scalar paths. */
+  checked(nml_cl_decoder_kernel_cache_set(c,1,err,sizeof(err)));
+  fprintf(out,"],\"vector_forward_cases\":%d,\"vector_kv_steps\":%d,\"vector_rows\":[",
+          vector_forwards,vector_kv_steps);
+  for(size_t i=0;i<sizeof(prefill_measured)/sizeof(prefill_measured[0]);++i)
+    bench(c,out,prefill_measured[i],i!=0,3);
+  const nml_cl_attention_spec controls[]={
+    {1,2,1,32,32,7,1,0,1},{1,4,2,128,128,33,1,0,1}};
+  for(size_t i=0;i<sizeof(controls)/sizeof(controls[0]);++i)
+    bench(c,out,controls[i],1,3);
+  checked(nml_cl_decoder_kernel_cache_set(c,0,err,sizeof(err)));
   checked(nml_cl_cache_trim(c,err,sizeof(err)));
   nml_cl_cache_stats s; checked(nml_cl_cache_get(c,&s,err,sizeof(err)));
   assert(s.reserved_bytes==0);
   fputs("],\"outstanding_device_bytes\":0,\"reserved_bytes_after_trim\":0}\n",out);
   assert(fclose(out)==0); nml_cl_release(c);
-  printf("PASS fused attention: %d forward cases, %d KV steps; prefill %d forward cases, %d KV steps, twelve paired timing shapes on %s\n",
-    forwards,kv_steps,prefill_forwards,prefill_kv_steps,info.name);
+  vector_dispatch();
+  printf("PASS fused attention: %d forward cases, %d KV steps; prefill %d forward cases, %d KV steps; vector %d forward cases, %d KV steps; twenty paired timing shapes on %s\n",
+    forwards,kv_steps,prefill_forwards,prefill_kv_steps,vector_forwards,vector_kv_steps,info.name);
   return 0;
 }

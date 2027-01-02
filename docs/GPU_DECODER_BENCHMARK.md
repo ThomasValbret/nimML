@@ -647,3 +647,70 @@ are retained. The small Llama fixture compares to lot 118 and
 retains 39/41/18 counts. All previous isolated tests remain; no
 timing pass threshold. Actual timings are needed before attributing
 any speedup, and no physical GPU qualification is implied.
+
+## Lot 119 results and lot 120 — SIMD across independent attention scores
+
+All fifteen lot 119 workflows passed. Verified report artifact 18430473683
+(9271431 bytes, SHA256
+6b1d9d4143410588b1a8d2844fd518e7ff262c5408ded588b0f2da3886d44348,
+212 internal hashes), same-runner CPU OpenCL AMD EPYC 9V74.
+1350 primary timings and 120 separate diagnostics; native outputs
+bitwise and PyTorch thresholds passed. Cached median paired prefill
+speedups 1.1124x/1.2836x/1.5225x/1.5929x/1.1868x/1.4286x.
+Pooled prefill medians (ms) 2.7335→2.4609, 10.6629→8.2088,
+23.3619→15.3698, 41.4024→25.9488, 59.2215→49.8552,
+101.7749→71.1248; PyTorch CPU 1.8131/3.0585/6.7670/10.7704/
+16.3091/27.7415 ms, different KV allocation policies.
+Six larger GEMM shapes 2.2838x–3.1797x, small aligned 1.0479x,
+fallback control 0.9910x. Decode paired ratios
+1.0097/0.9871/0.9986/1.0130/1.0168/0.9929; retain regressions.
+All 60 paired diagnostic profiles retain identical dispatch,
+allocation, payload and readback counts. No physical GPU qualification
+or comparison between runners.
+
+Lot 120 adds a private CPU OpenCL prefill path for the same bounded
+score-reuse geometry (B*Tq>=8, 8<=Tk<=512), head width 8..256.
+One work item pre-scales its immutable query once in FP32, evaluates
+four independent visible key scores with a float4 accumulator
+(each lane traverses the head dimension in the original order),
+then processes remaining visible keys in a scalar tail. No horizontal
+dot-product reduction, reordered softmax maximum or denominator,
+fast math, online approximation or new global buffer. Four contiguous
+value features accumulate with explicit FMA, in increasing key order,
+and a scalar tail covers odd feature widths. Reuse the scaled-query
+array for the value accumulator. Private scratch is bounded at 3 KiB
+(512 scores + 256 floats), excluding driver overhead/spill. Every
+visible score is checked for finiteness; output validity and existing
+Nim checks still gate publication. Masked suffix never loaded.
+The prior scalar score cache handles width<8; other fallback,
+public API/backward, small-row decode, physical GPU and KV commit
+semantics unchanged. Retain the native lot 118 entrypoint for isolated
+comparison; kernel registry gains one fixed name (17 entries).
+SIMD lowering and strided key gathers may vary by CPU and driver.
+
+The existing actual OpenCL suite retains 34 small forward, 20 small KV,
+38 prefill forward and 16 prefill KV cases. Add 48 vector forward
+and 16 vector KV steps, both buffer-cache modes, width 7/8/9 and
+255/256/257, key limit 511/512/513, causal key/feature tails,
+MHA/GQA/MQA, offsets, empty/fallback geometry, signed zero, saturated
+scores, invalid Q and visible K lanes/tails, invalid V and masked
+future NaN/Inf. Compare mode 3 directly to mode 2 bitwise on finite
+values and nonfinite classes; independent FP64 oracle for ordinary
+inputs, exact prefixes and inputs, exact command/allocation counts.
+Four additional profiled dispatch comparisons prove two separately
+cached kernel names and unchanged producer payload. Eight paired
+timing shapes, including width-7 fallback control and odd width 33,
+3 warmup/15 alternating measured pairs, both buffer and kernel caches
+active. Native mock adds four nested KV failure groups using the new
+kernel, and model suite adds four aligned/tail/head-mapping cases.
+Existing prefill score-overflow rollback exercises mode 3, including
+both cache settings; all earlier regressions retained.
+
+The paired driver adds --lot119 --candidate --long-prefill, exact
+merged lot 119 c851c96b1e6439786d40fc4cb4f8996cf0f9e292, same
+six workloads and runner, 1350 primary timings and 120 diagnostic
+scopes, no timing threshold. Native bitwise and PyTorch tolerances
+unchanged; all 60 paired profiles must preserve dispatch, allocation,
+allocated bytes and scalar transfers. Small Llama fixture unchanged
+39/41/18 counts. CPU OpenCL only; no physical GPU or latency claim
+before measured results.
